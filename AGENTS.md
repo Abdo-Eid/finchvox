@@ -1,45 +1,41 @@
 # Working on Finchvox
 
-Instructions for AI coding agents (and humans) changing this repository. Finchvox is a local session replay for voice agents: a Python server (FastAPI plus an OTLP/gRPC collector) and a no-build-step web UI in `ui/`. Start with `README.md`; the guides are in `docs/`.
+Instructions for AI coding agents (and humans) changing this repository. Finchvox is a local session replay for voice agents: a Python server (FastAPI plus an OTLP/gRPC collector) and a no-build-step web UI in `ui/`. Start with [README.md](README.md). See [Architecture](docs/ARCHITECTURE.md) for how a call gets from the agent to replay.
 
-## Focus: LiveKit first, Pipecat kept working
+## How to work
 
-- **LiveKit is what this fork develops.** New features target LiveKit Agents.
-- **Pipecat is maintained, not extended.** Keep it working and fix what breaks, but don't add Pipecat-only features. Removing Pipecat to make Finchvox LiveKit-only is the planned next step, a long way off; until then, keep its code easy to delete.
-- **Platform logic lives in the adapters**: `src/finchvox/adapters/livekit.py` and `adapters/pipecat.py`. Shared code (`metrics.py`, `conversation.py`, the UI) reads the adapter's common `_normalized` fields; don't add `if platform == ...` branches there.
-- **Pipecat-only code stays in its own files**: `processor.py`, `adapters/pipecat.py`, the chunked-audio path (`audio_compressor.py`, `scheduler.py`), `examples/pipecat/`.
-- `tests/test_pipecat_session.py` checks a synthetic Pipecat session through the HTTP API on every run, without Pipecat installed. If a shared-code change breaks it, fix the shared code rather than the test.
-- Before a release or a merge from upstream, run the real Pipecat SDK tests once: `uv run --extra livekit --extra pipecat --extra dev pytest tests/test_processor.py tests/test_voice_sdk_compat.py tests/test_pipecat_session.py`. In a normal environment `test_processor.py` is skipped, because Pipecat is not installed.
+- Define what counts as done from the user's request. Make the smallest change that meets it, then stop. Report unrelated findings separately; don't fix them silently.
+- Prefer removing a workaround over adding another layer. Check official docs or the installed source before building something the framework may already provide.
+- Delete code only when it's in scope and you've checked for uses outside ordinary call sites, such as exported SDK functions or framework callbacks.
+- Say what was verified, what wasn't, and what failed. Commit or push only when explicitly asked for that action.
+
+## Focus: LiveKit first
+
+- New features target LiveKit Agents. Pipecat is maintenance-only: fix regressions, don't add Pipecat-only features, and keep its code separate.
+- Put platform-specific span interpretation in the [adapters](src/finchvox/adapters/). Shared conversation, metrics, and UI code use the common `_normalized` fields. Server-side upload handling and matching stay in the collector.
+- Keep the [synthetic Pipecat session test](tests/test_pipecat_session.py) in the standard suite. If shared code breaks an existing Pipecat workflow, fix the regression rather than weakening the test.
+  Before a release or a merge from upstream, also run the real Pipecat SDK checks in the [development guide](docs/DEVELOPMENT.md#tests).
 
 ## Setup and checks
 
 - Use `uv`, never `pip`: `uv sync --extra livekit --extra dev`.
-- Before calling a change done: `uv run pytest -q` and `uv run ruff check src tests`. After UI changes also run `for f in ui/js/*.js; do node --check "$f"; done`.
-- `docs/DEVELOPMENT.md` has the targeted test commands, the Docker smoke test and the browser checklist.
-
-## How to make a change
-
-- **Test first.** Add a failing test that shows the bug or the new behaviour, then make it pass. Every fix and feature gets a test.
-- **Check it for real.** Unit tests are not enough for anything a user sees: run the server, use the page or the endpoint, and say what you checked. If Finchvox runs in Docker, rebuild it (`docker compose up -d --build`) first, because the container serves the copy built into the image.
-- **Simplify before patching.** If a fix stacks a layer on top of a workaround, prefer removing the workaround. Delete code that nothing calls.
-- **Use what the framework gives you** (FastAPI, Starlette, Alpine.js, the LiveKit SDK) before writing your own. Check the official docs or the installed package source; don't guess from names.
-- **Stay in scope.** Note problems you find outside the task and report them; don't fix them silently.
-- **Report honestly.** Say what was verified, what was not, and any test that failed.
-- Commit or push only when asked.
+- For plain Markdown-only documentation changes, verify added or changed links and run `git diff --check`. Skip the Python suite and Ruff.
+- Prefer a focused failing test first for behaviour changes. If the problem only shows up in a browser or a running integration, reproduce it there first and add automated coverage where it can catch the problem.
+- Run focused tests while working and the [full Python suite and Ruff](docs/DEVELOPMENT.md#tests) when the code change is ready. Let pytest manage its temporary folders.
+- Verify the behaviour on the surface that changed. For example, check recording uploads through the collector and replay timing in the browser with a synthetic call. Rebuild Docker only if testing the container. Syntax-check changed JavaScript and check affected layouts at phone, tablet, and desktop widths.
 
 ## Code conventions
 
-- Keep `src/finchvox/ui_routes.py` and `collector_routes.py` thin. Put logic in classes such as `src/finchvox/session.py`.
-- LiveKit support starts at Agents 1.8.9. Take span and attribute names from the installed SDK, not from older releases or memory. LiveKit-specific rules belong in `src/finchvox/adapters/livekit.py`.
-- Code that runs inside the user's agent during a call or its shutdown (span processors, `on_session_end`) must log errors, never raise them: observability must not break the agent.
-- Log errors with `logger.exception(...)` (Loguru), not `exc_info=True`.
+- Keep HTTP routes thin; put application logic in the module that owns it.
+- Use span and attribute names from the supported LiveKit SDK. The minimum version is in [`pyproject.toml`](pyproject.toml).
+- Report observability failures where Finchvox hooks into a live call or its shutdown. Don't let those failures interrupt the agent.
+- Use the module's existing logger. Use `logger.exception()` when logging a caught exception, not for ordinary error messages.
 
 ## UI conventions
 
-- No build step and no CDN. `ui/css/local-utilities.css` is hand-written: a utility class used in HTML must be defined there.
+- The app UI has no build step and no CDN. `ui/css/local-utilities.css` is hand-written: a utility class used in HTML must be defined there.
 - Theme colours are CSS variables in `ui/css/app.css`; font sizes use `calc(<px> * var(--text-scale))`.
 - Icons come from `ui/images/icons.svg` (`<svg class="icon"><use href="/images/icons.svg#play"/></svg>`), not text symbols.
-- Check narrow widths (phone and tablet) as well as desktop.
 - Text shown with `x-text` must be plain text, never HTML.
 
 ## Privacy
@@ -48,6 +44,8 @@ Sessions contain transcripts, tool payloads and audio. Never commit real session
 
 ## Docs
 
-- Update `CHANGELOG.md` for every user-visible change, and the guide in `docs/` that describes it.
+- `docs-site/` owns user setup and operations. `docs/` holds contributor and release guidance and links from the old user guides.
+- Update `CHANGELOG.md` and the relevant user guide for every user-visible change.
+- Update [Architecture](docs/ARCHITECTURE.md) if a change makes its data flow or boundaries inaccurate. Describe what the code does today, not planned work.
 - Keep docs true to the code: when you change behaviour, search the docs for the old behaviour.
 - Write plainly: short sections, explain each technical term the first time it appears, and give one concrete example.

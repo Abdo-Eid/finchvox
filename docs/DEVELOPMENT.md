@@ -1,6 +1,8 @@
 # Development guide
 
-This fork makes the LiveKit Agents path a first-class local session debugger. Pipecat support is kept working but not extended, and is planned to be removed later; `AGENTS.md` ("Focus") has the rules that keep it cheap until then.
+Finchvox targets LiveKit Agents. Pipecat is maintenance-only: existing workflows are kept working, but no new Pipecat-only features are planned. See [project rules](../AGENTS.md#focus-livekit-first).
+
+See [Architecture](ARCHITECTURE.md) for how the server receives, stores, and replays a call.
 
 ## Environment
 
@@ -46,10 +48,16 @@ uv run --with watchfiles watchfiles --filter python "finchvox start --port 3200 
 
 ## Tests
 
-Run the full suite:
+While working, run the tests for the part you're changing. For example, when fixing recording uploads:
 
 ```bash
-uv run pytest -q
+uv run --locked --extra livekit --extra dev pytest -q tests/test_livekit_recording_upload.py
+```
+
+When the code change is ready, run the full suite. Keep both extras so pytest is installed and the tests that need the LiveKit SDK can run. `--locked` stops the command rather than updating `uv.lock` if it is out of date.
+
+```bash
+uv run --locked --extra livekit --extra dev pytest -q
 ```
 
 The Pipecat processor tests (`tests/test_processor.py`) skip themselves when the `pipecat` extra is not installed, so this also works on the LiveKit-only setup. The Pipecat side of the server and UI is still checked on every run: `tests/test_pipecat_session.py` reads a synthetic Pipecat session (spans, logs and audio chunks) through the HTTP API, with no Pipecat install needed.
@@ -62,12 +70,13 @@ uv run --extra livekit --extra pipecat --extra dev pytest tests/test_processor.p
 
 It passed against Pipecat 1.14.0 on 2026-11-10.
 
-Useful targeted tests for LiveKit work:
+Let [pytest create and rotate its own temporary folders](https://docs.pytest.org/en/stable/how-to/tmp_path.html#temporary-directory-location-and-retention). If you need those folders under the existing `Temp\opencode` directory on Windows, set this in the PowerShell session that will run the tests. Use the same pytest commands without `--basetemp`.
 
-```bash
-uv run pytest -q tests/test_adapters.py tests/test_livekit_*.py \
-  tests/test_conversation_livekit.py tests/test_metrics.py tests/test_ui_routes.py
+```powershell
+$env:PYTEST_DEBUG_TEMPROOT = Join-Path $env:LOCALAPPDATA 'Temp\opencode'
 ```
+
+If test runtime becomes a problem, add `--durations=10` to the full command once to see which tests take the most time.
 
 Lint:
 
@@ -75,10 +84,10 @@ Lint:
 uv run ruff check src tests
 ```
 
-JavaScript syntax check of every UI script:
+Run `node --check` on each changed JavaScript file. For example:
 
 ```bash
-for f in ui/js/*.js; do node --check "$f"; done
+node --check ui/js/conversation.js
 ```
 
 Browser-script tests (Node.js; no npm install required). `uv run pytest` runs these too, through `tests/test_browser_scripts.py`, and skips them when Node.js is not installed:

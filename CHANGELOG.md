@@ -56,7 +56,7 @@ This release merges the LiveKit insights fork into `main`, on top of upstream 0.
 - `import finchvox` no longer loads the Pipecat runtime; `FinchvoxProcessor` is imported on first use.
 - UI assets are local; session pages no longer require the Tailwind Play CDN.
 - Pipecat runtime packages moved to the optional `pipecat` extra so LiveKit-only installs stay smaller.
-- Pipecat support is now maintenance-only: kept working, with no new Pipecat features. Removing it to make Finchvox LiveKit-only is planned for later. `AGENTS.md` has the rules that keep its cost low until then.
+- Pipecat support is now maintenance-only: existing workflows are kept working, with no new Pipecat-only features.
 - Larger text throughout the UI (most small labels go from 9–11 px to 11–13 px; body text from 13 to 15 px).
 - Every theme colour and font size in the UI comes from CSS variables in `ui/css/app.css`, so themes and text size are one set of values each. The Insights look was checked to be unchanged element by element.
 - The Metrics charts follow the theme; in Insights they now use the Insights colours instead of the original orange, pink, purple and green.
