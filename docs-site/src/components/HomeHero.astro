@@ -1,21 +1,32 @@
 ---
-import { Icon, LinkButton } from '@astrojs/starlight/components';
-import ReplayPreview from './ReplayPreview.astro';
+import { Image } from 'astro:assets';
+import { LinkButton } from '@astrojs/starlight/components';
+import bird from '../../../ui/images/finchvox-logo.png';
+import screenshot from '../assets/livekit-replay-screenshot.png';
 
 const base = import.meta.env.BASE_URL;
 ---
 
 <section class="home-hero">
   <div class="intro">
-    <p class="eyebrow"><Icon name="seti:audio" size="1.12rem" /> FINCHVOX / DOCUMENTATION</p>
-    <h1 id="_top">Debug voice agents,<br class="desktop-break" /> <span>one call at a time.</span></h1>
+    <p class="eyebrow"><Image src={bird} width={32} alt="" /> FINCHVOX / DOCUMENTATION</p>
+    <h1 id="_top">Debug voice agents</h1>
     <p class="lede">Replay a LiveKit session with audio, transcripts, traces, and logs on one timeline. See what happened without leaving your machine.</p>
-    <div class="actions">
-      <LinkButton href={`${base}start/overview/`} icon="right-arrow">Start here</LinkButton>
-      <LinkButton href={`${base}start/replay/#try-a-synthetic-session`} variant="secondary">Explore a replay</LinkButton>
-    </div>
+    <LinkButton href={`${base}start/overview/`} icon="right-arrow">Start here</LinkButton>
   </div>
-  <ReplayPreview />
+  <figure class="replay-screenshot">
+    <a href={screenshot.src} aria-label="Open full Finchvox replay screenshot">
+      <Image
+        src={screenshot}
+        width={1000}
+        widths={[480, 720, 1000]}
+        sizes="(min-width: 58rem) 32rem, 100vw"
+        loading="eager"
+        alt="Finchvox Trace view with separate caller and agent waveforms and a 2.7-second language model span"
+      />
+    </a>
+    <figcaption>Screenshot from a synthetic call</figcaption>
+  </figure>
 </section>
 
 <style>
@@ -40,6 +51,8 @@ const base = import.meta.env.BASE_URL;
     letter-spacing: 0.12em;
   }
 
+  .eyebrow img { width: 2rem; height: auto; }
+
   h1 {
     margin: 0;
     max-width: 13ch;
@@ -51,9 +64,6 @@ const base = import.meta.env.BASE_URL;
     text-wrap: balance;
   }
 
-  h1 span { color: var(--sl-color-accent-high); }
-  .desktop-break { display: none; }
-
   .lede {
     max-width: 41ch;
     margin: 1.35rem 0 0;
@@ -62,18 +72,48 @@ const base = import.meta.env.BASE_URL;
     line-height: 1.6;
   }
 
-  .actions { display: flex; gap: 0.7rem; flex-wrap: wrap; margin-top: 1.6rem; }
-
-  .actions :global(a) {
+  .intro :global(.sl-link-button) {
+    margin-top: 1.6rem;
     border-radius: 0.55rem;
     padding: 0.6rem 1rem;
     font-size: 0.9rem;
     font-weight: 650;
   }
 
+  .replay-screenshot { min-width: 0; margin: 0; }
+
+  .replay-screenshot a {
+    display: block;
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 0.75rem;
+    overflow: hidden;
+    background: #0b0c0f;
+    box-shadow: var(--sl-shadow-md);
+  }
+
+  .replay-screenshot a:focus-visible {
+    outline: 2px solid var(--sl-color-accent);
+    outline-offset: 3px;
+  }
+
+  .replay-screenshot img {
+    display: block;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 2 / 1;
+    object-fit: cover;
+    object-position: top;
+  }
+
+  figcaption {
+    margin-top: 0.6rem;
+    color: var(--sl-color-gray-3);
+    font-size: 0.8rem;
+    text-align: center;
+  }
+
   @media (min-width: 58rem) {
     .home-hero { grid-template-columns: 1.04fr 1fr; gap: clamp(1.75rem, 4vw, 4rem); }
     h1 { max-width: none; text-wrap: initial; }
-    .desktop-break { display: initial; }
   }
 </style>

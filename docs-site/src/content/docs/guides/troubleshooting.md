@@ -25,4 +25,8 @@ For redirected room uploads, keep traces enabled. Finchvox matches a recording t
 
 Check whether both `LIVEKIT_OBSERVABILITY_URL` and `init_livekit()` are active. Pick one [integration](../../start/connect/#set-the-upload-url), restart the agent, and make a fresh test call.
 
-For deeper collector and SDK troubleshooting, see the [repository setup guide](https://github.com/Abdo-Eid/finchvox/blob/main/docs/LIVEKIT_LOCAL_SETUP.md).
+## The Python report upload returns 404
+
+Finchvox needs at least one stored span with the same LiveKit job or room identifier. The built-in session-end hook sends queued traces before uploading the report. If you send reports yourself, call `finchvox.flush_livekit()` before the upload. If a report still cannot be matched, pass the known 32-character trace ID to `upload_session_artifacts(trace_id=..., report=...)`.
+
+For redirected SDK uploads, see [how recordings match calls](../../reference/livekit-capture/#how-recordings-match-calls) instead.

@@ -21,7 +21,6 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2_grpc import (
     add_TraceServiceServicer_to_server,
 )
 
-from finchvox import telemetry
 from finchvox.collector.audio_handler import AudioHandler
 from finchvox.collector.collector_routes import register_collector_routes
 from finchvox.collector.config import (
@@ -173,8 +172,6 @@ class UnifiedServer:
 
     async def start(self):
         """Start both gRPC and HTTP servers concurrently."""
-        telemetry.send_event("server_start", dedupe=True)
-
         await self.start_grpc()
 
         from finchvox.scheduler import start_scheduler

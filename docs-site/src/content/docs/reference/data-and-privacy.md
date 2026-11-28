@@ -5,7 +5,7 @@ description: Know what is stored locally, what may still go to LiveKit Cloud, an
 
 ## What's in a session
 
-A session can contain audio, transcripts, tool inputs and results, traces, and Python logs. Treat the session directory and any downloaded zip as sensitive. By default the data directory is `~/.finchvox`; Compose uses a [named volume](../../examples/docker/#change-ports-or-back-up-sessions).
+A session can contain audio, transcripts, tool inputs and results, traces, and Python logs. Treat the session directory and any downloaded zip as sensitive. By default the data directory is `~/.finchvox`; Compose uses a [named volume](../../examples/docker/#back-up-or-move-sessions). Finchvox does not send product usage reports.
 
 Finchvox has no login and binds to `127.0.0.1` by default. Keep it on your machine. If access from other machines is needed, add authentication and TLS (encrypted transport) before making it reachable.
 

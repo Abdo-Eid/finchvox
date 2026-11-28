@@ -19,6 +19,7 @@ const pages = [
   'guides/troubleshooting/',
   'reference/settings/',
   'reference/data-and-privacy/',
+  'reference/livekit-capture/',
   'reference/pipecat/',
 ];
 
@@ -54,12 +55,52 @@ test('the quickstart starts with the published image and only the HTTP collector
   assert.match((await getPage('guides/python-install/')).replace(/<[^>]*>/g, ''), /uv tool install/);
 });
 
-test('the homepage links to all three entry points and the demo is labeled synthetic', async () => {
-  const home = await getPage('');
-  for (const route of ['start/overview/', 'examples/livekit-agent/', 'start/replay/']) {
-    assert.ok(home.includes(`href="${base}${route}"`), route);
+test('the site covers LiveKit uploads and Docker operations beyond the quickstart', async () => {
+  const connect = await getPage('start/connect/');
+  assert.match(connect, /href="[^"]*reference\/livekit-capture\/#redirected-sdk-uploads"/);
+  const capture = await getPage('reference/livekit-capture/');
+  for (const detail of [
+    '/observability/recordings/v0',
+    'id="how-recordings-match-calls"',
+    'id="python-exporter-and-session-uploads"',
+    'id="what-finchvox-shows"',
+  ]) {
+    assert.ok(capture.includes(detail), detail);
   }
-  assert.match(await getPage('start/replay/'), /synthetic session/i);
+
+  const docker = await getPage('examples/docker/');
+  for (const detail of [
+    'FINCHVOX_MAX_UPLOAD_MB',
+    'FINCHVOX_INSTALL_FFMPEG',
+    'id="notes-for-windows"',
+    'id="back-up-or-move-sessions"',
+  ]) {
+    assert.ok(docker.includes(detail), detail);
+  }
+});
+
+test('the homepage has only one main button, linking to the quickstart', async () => {
+  const home = await getPage('');
+  const setupLink = `href="${base}start/overview/"`;
+  assert.equal(home.match(/class="sl-link-button\b/g)?.length, 1, 'one main button');
+  assert.equal(home.split(setupLink).length - 1, 1, 'one link to the quickstart');
+  assert.match(home, new RegExp(`${setupLink}[^>]*>Start here`));
+  assert.ok(!home.includes('Pick your starting point'), 'no second choice section');
+  assert.ok(!home.includes(`href="${base}examples/docker/"`), 'no separate Docker entry on the homepage');
+});
+
+test('the homepage preserves the original bird and shows a real app screenshot', async () => {
+  const home = await getPage('');
+  const hero = home.match(/<section class="home-hero"[\s\S]*?<\/section>/)?.[0];
+  assert.ok(hero, 'homepage hero section');
+  assert.match(hero, /<img\b[^>]*src="[^"]*finchvox-logo[^"]*"/);
+  assert.match(hero, /<h1 id="_top"[^>]*>Debug voice agents<\/h1>/);
+  assert.match(hero, /<img\b[^>]*src="[^"]*livekit-replay-screenshot[^"]*"/);
+  assert.match(hero, /Screenshot from a synthetic call/);
+  assert.doesNotMatch(hero, /data-replay-preview/);
+  assert.match(await getPage('start/replay/'), /data-replay-preview/);
+  const siteTitle = home.match(/<a\b[^>]*class="site-title\b[^"]*"[^>]*>[\s\S]*?<\/a>/)?.[0];
+  assert.match(siteTitle ?? '', /<img\b[^>]*src="[^"]*finchvox-logo[^"]*"/);
 });
 
 test('internal links, anchors, and generated assets resolve under the project path', async () => {

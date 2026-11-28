@@ -9,7 +9,7 @@ export default defineConfig({
     starlight({
       title: 'Finchvox Docs',
       description: 'Replay and debug LiveKit agent sessions on your own machine.',
-      logo: { src: './src/assets/finchvox-mark.svg' },
+      logo: { src: '../ui/images/finchvox-logo.png' },
       favicon: '/favicon.svg',
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/Abdo-Eid/finchvox' }],
       editLink: { baseUrl: 'https://github.com/Abdo-Eid/finchvox/edit/main/docs-site/' },
@@ -30,7 +30,7 @@ export default defineConfig({
         },
         {
           label: 'Reference',
-          items: ['reference/settings', 'reference/data-and-privacy', 'reference/pipecat'],
+          items: ['reference/settings', 'reference/data-and-privacy', 'reference/livekit-capture', 'reference/pipecat'],
         },
       ],
     }),

@@ -85,7 +85,7 @@ class TestConfiguration:
     def test_build_context_leaves_out_unrelated_folders(self):
         ignored = (ROOT / ".dockerignore").read_text().split()
 
-        for entry in ("worker/", "docs/", "docs-site/", "**/.env", "**/.venv/"):
+        for entry in ("private/", "docs/", "docs-site/", "**/.env", "**/.venv/"):
             assert entry in ignored
 
 

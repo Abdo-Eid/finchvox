@@ -1,17 +1,10 @@
 # Running Finchvox in Docker
 
-The repository root has a `Dockerfile` and a `compose.yaml` for the Finchvox server: the UI, HTTP uploads and the OpenTelemetry collector. Your agent keeps running wherever it runs now; only Finchvox moves into a container.
+The documentation site now owns the user instructions. The links below open the Markdown source in this checkout, so they work even before a site deployment. This guide keeps the instructions for publishing and testing Finchvox images.
 
 ## Pull a prebuilt image
 
-For an existing room-based LiveKit agent on the same machine, the prebuilt image needs only the HTTP port:
-
-```sh
-docker pull ghcr.io/abdo-eid/finchvox:main
-docker run -d --name finchvox -p 127.0.0.1:3000:3000 -v finchvox-data:/data ghcr.io/abdo-eid/finchvox:main
-```
-
-Set `LIVEKIT_OBSERVABILITY_URL=http://localhost:3000` in the agent's environment and restart it with recording and traces enabled. End a call and open it at <http://localhost:3000>. This sends the SDK's observability uploads to Finchvox instead of LiveKit Cloud; it does not change the call's media or models. The Python hooks need the gRPC port as well: add `-p 127.0.0.1:4317:4317` when creating the container.
+See [Run Finchvox with Docker](../docs-site/src/content/docs/start/install.md).
 
 ## Publishing the image
 
@@ -21,75 +14,27 @@ On first publish, GitHub creates the package as private. In the package's settin
 
 ## Start and stop
 
-```bash
-docker compose up -d --build
-```
-
-Then open <http://localhost:3000>. Other everyday commands:
-
-```bash
-docker compose logs -f          # follow the server output
-docker compose restart          # restart the server
-docker compose down             # stop; sessions are kept
-```
-
-`docker compose down -v` also deletes the `finchvox-data` volume, and with it **every recorded session**. Back up first if you need them.
+See [Start Finchvox with Compose](../docs-site/src/content/docs/examples/docker.md#start-finchvox).
 
 ## Connecting an agent
 
-The container publishes the same ports Finchvox uses outside Docker, so an agent running on the same machine needs no changes:
-
-| Port | What it carries | Agent setting |
-|---|---|---|
-| `localhost:4317` | traces and logs (OTLP/gRPC) | `finchvox.init_livekit(endpoint="http://localhost:4317")` |
-| `localhost:3000` | UI, session reports and recordings | none: `finchvox.livekit.on_session_end` uses port 3000 on the same host |
-| `localhost:3000` | Everything, for the no-code hookup | `LIVEKIT_OBSERVABILITY_URL=http://localhost:3000` in the agent's `.env`, instead of the two lines ([setup guide, section 12](LIVEKIT_LOCAL_SETUP.md#12-no-code-hookup-with-livekit_observability_url)) |
-
-An agent running in **another** container cannot use `localhost`, because inside a container that means the container itself. With Docker Desktop, use `init_livekit(endpoint="http://host.docker.internal:4317")`; the session upload follows to port 3000 on that host.
+See [Connect your agent across Docker networks](../docs-site/src/content/docs/examples/docker.md#connect-your-agent).
 
 ## Privacy
 
-Finchvox has no login, and sessions can contain transcripts, tool payloads and audio. `compose.yaml` therefore publishes both ports on `127.0.0.1` only, so other devices on your network cannot reach them. Inside the container the server must listen on `0.0.0.0`, otherwise no traffic gets in; that part is handled by the image. Before exposing Finchvox beyond your machine, put it behind something that adds authentication and TLS.
+See [Data and privacy](../docs-site/src/content/docs/reference/data-and-privacy.md).
 
 ## Settings
 
-`compose.yaml` reads these variables from your environment or from a `.env` file next to it:
-
-| Variable | Default | Effect |
-|---|---|---|
-| `FINCHVOX_HTTP_PORT` | `3000` | Port for the UI and HTTP uploads on this machine |
-| `FINCHVOX_GRPC_PORT` | `4317` | Port for traces and logs on this machine |
-| `FINCHVOX_MAX_UPLOAD_MB` | `1024` | Largest session zip the UI accepts |
-| `FINCHVOX_INSTALL_FFMPEG` | `false` | `true` adds ffmpeg; rebuild with `--build` |
-
-If you change the ports, tell the agent too: `init_livekit(endpoint="http://localhost:<grpc port>", http_endpoint="http://localhost:<http port>")`.
-
-These are Compose variables: Compose turns them into ports and command-line flags. Finchvox itself is configured only by flags; see [Later: environment-variable configuration](#later-environment-variable-configuration).
-
-**ffmpeg** is only needed when sessions arrive as many small WAV chunks, which is how the Pipecat integration sends audio. Finchvox then compresses them into one `audio.opus`. LiveKit agents upload one finished recording instead, so they do not need it. The image is about 177 MB without ffmpeg and about 625 MB with it.
+See [Compose settings](../docs-site/src/content/docs/examples/docker.md#compose-settings) for ports, import size, and optional Pipecat audio compression.
 
 ## Your data
 
-Sessions are stored in a Docker named volume called `finchvox-data`, mounted at `/data` in the container. It survives restarts, rebuilds and `docker compose down`.
-
-- **Back up** all sessions to a folder on this machine:
-
-  ```bash
-  docker compose cp finchvox:/data ./finchvox-backup
-  ```
-
-- **Move sessions in** from another Finchvox: download each session as a zip from that Finchvox (the download icon on a session page), then use **Import session** on this one's sessions list.
-
-- **After changing Finchvox's code or UI**, run `docker compose up -d --build` again. The container serves the copy built into the image, not the files in this folder.
-
-- **Temporary files** for downloads, uploads and merged playback audio are written inside the container, under `/tmp`. They are deleted when each request finishes, but while one is in progress it can take up to the size of that session. On Docker Desktop that space comes from Docker's own virtual disk, not directly from `C:` or `D:`.
+See [Back up or move sessions](../docs-site/src/content/docs/examples/docker.md#back-up-or-move-sessions).
 
 ## Notes for Windows
 
-- **Check that port 3000 is really Finchvox's.** The container publishes its ports on `127.0.0.1`, IPv4 only. If another program, such as a Next.js or React dev server, listens on port 3000 over IPv6, Windows sends `http://localhost:3000` to that program, because `localhost` tries IPv6 first. Only `http://127.0.0.1:3000` reaches Finchvox, and agents uploading to `localhost:3000` fail. Check with `http://localhost:3000/collector/health`: Finchvox answers `{"status":"healthy","service":"finchvox-collector"}`. If something else answers, move Finchvox with `FINCHVOX_HTTP_PORT=3100` in a `.env` file next to `compose.yaml`, and give the agent `http_endpoint="http://localhost:3100"`.
-
-- **Use the named volume, not a Windows folder.** It is possible to mount a folder such as `D:\finchvox-data` at `/data` instead, but Docker Desktop then passes every file operation through its virtual machine to Windows. Finchvox opens the trace file for each span it receives, so a busy session would write noticeably slower. The named volume lives inside Docker's own Linux disk and avoids that.
-- **Replacing a recording while it plays.** On Windows without Docker, uploading a new recording while the old one is being played gets a `409`, and `upload_session_artifacts` retries for up to about 31 seconds. Inside the Linux container, replacing a file that is open is allowed, so this situation does not occur: the player keeps the old copy until it finishes and the upload succeeds at once.
+See [Notes for Windows](../docs-site/src/content/docs/examples/docker.md#notes-for-windows).
 
 ## Testing the image
 
@@ -103,9 +48,9 @@ In PowerShell, set the variable first with `$env:FINCHVOX_DOCKER_TESTS = "1"`.
 
 ## Image size
 
-**Historical comparison, 2026-11-07:** Building without Uvicorn's optional packages brought the image from 201 MB to 177 MB. Finchvox now installs plain Uvicorn by default, so the Docker build no longer needs a separate package exclusion list.
+**Historical comparison, 2026-11-07:** Building without Uvicorn's optional packages brought the image from 201 MB to 177 MB. Finchvox now installs plain Uvicorn by default, so the Docker build no longer needs a separate package exclusion list. A build with the optional ffmpeg package was about 625 MB. These are past measurements, not size guarantees for the published image.
 
-The image is built on `python:3.13-slim`, the official Python image on Debian 13 ("trixie"), currently Python 3.13.18. That base is about 118 MB of the image; Finchvox and its Python packages make up the rest. Four variants were built and checked on 2026-11-07. Each started, served the UI and turned a real span into a session:
+The tested base was `python:3.13-slim`, the official Python image on Debian 13 ("trixie"). It accounted for about 118 MB of the image. All four variants started, served the UI and turned a real span into a session:
 
 | Variant | What changes | Size | Ready in |
 |---|---|---|---|

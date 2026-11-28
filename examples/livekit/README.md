@@ -2,7 +2,7 @@
 
 This example shows the minimal integration for exporting **LiveKit Agents** telemetry to a Finchvox server running on your machine.
 
-For the complete explanation—including privacy, LiveKit Cloud vs self-hosted behavior, audio recording, Docker networking, and troubleshooting—see [`../../docs/LIVEKIT_LOCAL_SETUP.md`](../../docs/LIVEKIT_LOCAL_SETUP.md).
+For privacy, recording, and other ways to connect, see the [LiveKit guide index](../../docs/LIVEKIT_LOCAL_SETUP.md).
 
 ## 1. Create the example environment
 

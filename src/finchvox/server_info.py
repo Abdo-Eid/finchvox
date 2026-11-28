@@ -10,7 +10,6 @@ from dataclasses import asdict, dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-from finchvox import telemetry
 from finchvox.collector.config import BYTES_PER_MB
 
 FALLBACK_VERSION = "0.0.1"
@@ -40,7 +39,6 @@ class ServerInfo:
     http_port: int | None
     grpc_port: int | None
     max_upload_mb: int
-    telemetry_enabled: bool
     in_container: bool
 
     @classmethod
@@ -65,7 +63,6 @@ class ServerInfo:
             http_port=http_port,
             grpc_port=grpc_port,
             max_upload_mb=max_upload_bytes // BYTES_PER_MB,
-            telemetry_enabled=telemetry.is_enabled(),
             in_container=running_in_container(),
         )
 

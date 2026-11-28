@@ -2,6 +2,8 @@
 
 A static Astro Starlight site. It is built independently of the Python app and the UI in `../ui/`. Pages never connect to a local Finchvox server or include real session data.
 
+User-facing setup, operations, and reference guides live here. The repository's [`docs/`](../docs/) keeps [contributor instructions](../docs/DEVELOPMENT.md), [Docker publishing and testing](../docs/DOCKER.md), old guide entry points, and the root README screenshots.
+
 ## Work on the site
 
 Use Node.js 24 LTS and npm. From this directory:
@@ -14,6 +16,8 @@ npm run dev
 Open `http://localhost:4321/finchvox/`. Write guides under `src/content/docs/` as Markdown; use MDX (Markdown with components) for snippets and the replay illustration. `astro.config.mjs` defines the sidebar order, which also drives Previous and Next. Use relative links between Markdown pages and `import.meta.env.BASE_URL` in components so links work under the GitHub Pages project path.
 
 Use the existing runnable examples as the source of truth, and use only synthetic data for public demos and screenshots. The LiveKit example page pulls in `examples/livekit/agent.py` at build time rather than maintaining a duplicate snippet.
+
+The homepage shows a real Finchvox screenshot from a synthetic call. **Start here** opens the LiveKit quickstart. The interactive walkthrough is still available in the docs navigation under **Replay your first call**. The docs header and hero reuse the bird from `../ui/images/finchvox-logo.png`.
 
 ## Check and preview the build
 

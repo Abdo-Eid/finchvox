@@ -5,12 +5,14 @@ on:
     paths:
       - 'docs-site/**'
       - 'examples/livekit/agent.py'
+      - 'ui/images/finchvox-logo.png'
       - '.github/workflows/docs.yml'
   push:
     branches: [main]
     paths:
       - 'docs-site/**'
       - 'examples/livekit/agent.py'
+      - 'ui/images/finchvox-logo.png'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 

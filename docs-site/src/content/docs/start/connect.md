@@ -36,3 +36,5 @@ If the agent runs in a container, `localhost` points to that container, not the 
 :::note[SDK compatibility]
 LiveKit doesn't document `LIVEKIT_OBSERVABILITY_URL`. Finchvox tests the installed SDK's uploaders, but the setting could change in a future release. Use the [Python integration](../../guides/python-integration/) if you prefer documented SDK hooks.
 :::
+
+See [what the SDK uploads and how recordings attach to calls](../../reference/livekit-capture/#redirected-sdk-uploads).

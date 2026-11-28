@@ -1,0 +1,55 @@
+---
+title: LiveKit capture and uploads
+description: Look up the collector endpoints, how reports and recordings attach to calls, and what Finchvox displays.
+---
+
+Finchvox supports LiveKit Agents for Python 1.8.9 and newer. Choose [redirected SDK uploads](../../start/connect/) for an existing room agent or the [Python integration](../../guides/python-integration/) to send Finchvox a separate copy. Don't use both: the same trace steps can arrive twice.
+
+## Redirected SDK uploads
+
+Set `LIVEKIT_OBSERVABILITY_URL` to the Finchvox HTTP address, `http://localhost:3000` by default. This redirects the SDK's observability uploads, not its media or model requests. There is no need to open the separate gRPC port for this route.
+
+| SDK upload | HTTP POST path | What Finchvox does |
+|---|---|---|
+| Traces | `/observability/traces/otlp/v0` | Stores the steps LiveKit records for each call (spans). |
+| Logs | `/observability/logs/otlp/v0` | Associates logs with a call by trace ID or LiveKit job ID when available. |
+| Session report and recording | `/observability/recordings/v0` | Reads the summary, conversation history, and any audio; saves them for attachment to the call. |
+| Metrics | `/observability/metrics/otlp/v0` | Reports that raw data points were not stored. Replay metrics come from spans and the session report. |
+
+Finchvox does not check or store the authorization token LiveKit sends. The token is not access control for Finchvox. Keep the collector on a trusted interface; see [Data and privacy](../data-and-privacy/).
+
+### How recordings match calls
+
+LiveKit can send the recording before the last trace batch. Finchvox returns `202 Accepted` once it saves the upload, not once it attaches it. It looks for a call trace with the same LiveKit job ID, ignoring traces that contain only shutdown spans. If multiple call traces match, it keeps the upload pending rather than guessing.
+
+Pending uploads survive restarts. The queue holds up to eight uploads; a new upload gets `507` when there is no free slot. If there is still no unique match after 24 hours, Finchvox removes the pending upload and logs a warning. Keep traces enabled even if you only want the transcript and playback.
+
+### Choose what LiveKit uploads
+
+Use the project's recording setting on LiveKit Cloud or set `record=` on `session.start()` in your agent. A self-hosted LiveKit server has no Cloud project setting to fall back to. With redirected uploads, `record=True` enables recording and upload; a dictionary lets you select what to send. For example, `record={"audio": False}` omits audio, and `record={"redaction": True}` requests the SDK's conversation redaction. These are SDK settings; the Python exporter's `allow_pii` flag does not apply to this route.
+
+Terminal recording uses two switches: `lk agent console --record` writes a local audio file, and `record=True` enables the SDK upload. See the [terminal example](../../examples/terminal-recording/).
+
+## Python exporter and session uploads
+
+`init_livekit()` sends traces and, by default, Python logs to `localhost:4317` using OpenTelemetry's gRPC protocol. The session-end hook builds a `SessionReport` with LiveKit's final conversation, events, usage, and recording metadata. It sends queued traces and logs before uploading the report and finished audio over HTTP, then schedules one more send for spans that end during shutdown. Errors are logged without interrupting shutdown.
+
+| Artifact | HTTP POST path |
+|---|---|
+| Report matched by LiveKit job ID, room ID, or room name | `/collector/livekit/report` |
+| Report for a known trace | `/collector/livekit/{trace_id}/report` |
+| Final recording for a known trace | `/collector/livekit/{trace_id}/audio` |
+
+The HTTP address defaults to port `3000` on the same host as the gRPC address. A custom `http_endpoint=` also controls where the Environment tab's data is sent. `finalize_session()` returns the resolved trace ID or `None` on failure; `upload_session_artifacts()` can send a custom report or attach audio to a known trace. If a report cannot be matched, [flush and retry with a trace ID](../../guides/troubleshooting/#the-python-report-upload-returns-404).
+
+Audio is separate from a trace. The callback attaches the local file named by `audio_recording_path` when it exists. To attach your own recording, pass `audio_path=` to `finalize_session()`. Supported formats: WAV, MP3, OGG, FLAC, Opus, WebM, and M4A.
+
+For application messages to appear in a replay with the Python exporter, emit them through Python's `logging` module rather than `print()`. Logs emitted while a LiveKit span is active carry its identifiers; without a usable identifier, a log may not be assignable to a session. Check stored and rejected counts in the collector log if data is missing.
+
+## What Finchvox shows
+
+The trace groups SDK events by session, user turn, and agent turn. For example, `user_turn` can contain `user_speaking` and `eou_detection`; `agent_turn` can contain `llm_request`, `function_tool`, and `tts_request`. Finchvox also understands model fallback spans, streaming speech output, handoffs (`update_agent`), event loop stalls, answering-machine detection, and room connection and audio-track waits. Turn on **Show all spans** to inspect routine lifecycle steps such as `job_entrypoint`, `on_enter`, and `session_close` that the default view hides unless they fail.
+
+The Metrics tab can show end-to-end response time, transcription and end-of-turn delay, time to the language model's first output, time to the first synthesized audio, and job dispatch delay. If the SDK provides them, it also lists event loop stalls and per-model usage (tokens, characters, or audio seconds). The trace inspector can show tool arguments and results, interruption state, speech and generation IDs, exceptions, provider names, and job and room identifiers. Which data is available depends on the SDK, model, and recording settings.
+
+For SDK details, see LiveKit's guides to [tracing](https://docs.livekit.io/deploy/observability/tracing/) and [session reports](https://docs.livekit.io/deploy/observability/data/).

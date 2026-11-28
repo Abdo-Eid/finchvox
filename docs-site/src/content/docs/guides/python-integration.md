@@ -48,6 +48,20 @@ async def on_session_end(ctx: JobContext) -> None:
 
 Use `await finalize_session(ctx, audio_path="./recordings/call.ogg")` to attach your own finalized recording. If Finchvox runs on custom ports, pass `endpoint=` (gRPC) and `http_endpoint=` (HTTP) to `init_livekit()`.
 
+## Record room audio
+
+With the Python hooks, you can enable audio and transcript in a self-hosted LiveKit room without asking the SDK to export its own traces and logs. Finchvox's Python exporter handles those separately:
+
+```python
+await session.start(
+    agent=Assistant(),
+    room=ctx.room,
+    record={"audio": True, "transcript": True, "traces": False, "logs": False},
+)
+```
+
+On LiveKit Cloud, `record=True` can also send audio and transcripts to LiveKit Cloud. If you need those artifacts in Finchvox only, configure LiveKit not to upload them (for example, `record=False`) and use `finalize_session(ctx, audio_path=...)` with a recording you made locally. This doesn't change where your call media or models run.
+
 ## Decide what to capture
 
-Use `capture_logs=False` to turn off Finchvox's Python log export, or `allow_pii=False` to omit LiveKit conversation content from exported spans. That option does **not** redact logs, session reports, or recordings. See [Data and privacy](../../reference/data-and-privacy/) before using a real call.
+Log capture and span content are on by default. Use `capture_logs=False` to turn off Finchvox's Python log export, or `allow_pii=False` to omit LiveKit conversation content from exported spans. That option does **not** redact logs, session reports, or recordings. You can also pass `metadata={"environment": "local"}` to `init_livekit()` to label the telemetry. See [Data and privacy](../../reference/data-and-privacy/) before using a real call, or look up the [session upload endpoints](../../reference/livekit-capture/#python-exporter-and-session-uploads).

@@ -8,7 +8,6 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
 from loguru import logger
 
-from finchvox import telemetry
 from finchvox.adapters import get_adapter
 from finchvox.audio_utils import (
     combine_chunks_to_temp_file,
@@ -361,7 +360,6 @@ def register_ui_routes(
 
     @app.get("/sessions/{session_id}")
     async def session_detail_page(session_id: str):
-        telemetry.send_event("session_view")
         return page_response(UI_DIR / "session_detail.html")
 
     @app.get("/settings")

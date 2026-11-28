@@ -3,35 +3,35 @@
   --sl-font-mono: 'Cascadia Code', 'SFMono-Regular', Consolas, monospace;
   --sl-content-width: 46rem;
   --sl-sidebar-width: 17rem;
-  --sl-color-gray-1: #eaefe9;
-  --sl-color-gray-2: #c8d0c7;
-  --sl-color-gray-3: #a3afa3;
-  --sl-color-gray-4: #6f7d70;
-  --sl-color-gray-5: #323c34;
-  --sl-color-gray-6: #1b241e;
-  --sl-color-black: #101512;
-  --sl-color-accent-low: #202e23;
-  --sl-color-accent: #8fdb85;
-  --sl-color-accent-high: #c0f4b3;
-  --sl-color-text-invert: #132217;
-  --fx-glow: #2d542c6b;
+  --sl-color-gray-1: #eef4fb;
+  --sl-color-gray-2: #c8d5e3;
+  --sl-color-gray-3: #a6b6c9;
+  --sl-color-gray-4: #788ba2;
+  --sl-color-gray-5: #334358;
+  --sl-color-gray-6: #172332;
+  --sl-color-black: #0d1520;
+  --sl-color-accent-low: #153347;
+  --sl-color-accent: #4bc4e5;
+  --sl-color-accent-high: #9ee3f6;
+  --sl-color-text-invert: #0c2533;
+  --fx-glow: #20597966;
 }
 
 :root[data-theme='light'] {
-  --sl-color-gray-1: #223326;
-  --sl-color-gray-2: #34473a;
-  --sl-color-gray-3: #516659;
-  --sl-color-gray-4: #68796d;
-  --sl-color-gray-5: #bccabf;
-  --sl-color-gray-6: #e8f0e8;
-  --sl-color-gray-7: #f2f6f2;
-  --sl-color-white: #142418;
-  --sl-color-black: #f9fbf8;
-  --sl-color-accent-low: #e1f2dd;
-  --sl-color-accent: #286033;
-  --sl-color-accent-high: #1d4d29;
+  --sl-color-gray-1: #223449;
+  --sl-color-gray-2: #34495f;
+  --sl-color-gray-3: #4d6279;
+  --sl-color-gray-4: #657992;
+  --sl-color-gray-5: #bbcad9;
+  --sl-color-gray-6: #e7eff7;
+  --sl-color-gray-7: #f0f5fa;
+  --sl-color-white: #152538;
+  --sl-color-black: #f8fbfe;
+  --sl-color-accent-low: #e0f3fa;
+  --sl-color-accent: #116584;
+  --sl-color-accent-high: #0b5472;
   --sl-color-text-invert: #ffffff;
-  --fx-glow: #cbe9c8a3;
+  --fx-glow: #c3eaf6a3;
 }
 
 .site-title {
@@ -41,7 +41,7 @@
 
 .site-title img {
   width: 1.8rem;
-  height: 1.8rem;
+  height: auto;
 }
 
 .content-panel h1 {
@@ -61,10 +61,4 @@
 .sidebar-content [aria-current='page'] {
   background: var(--sl-color-accent-low);
   color: var(--sl-color-accent-high);
-}
-
-@media (min-width: 58rem) {
-  [data-finchvox-home] .card-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
 }

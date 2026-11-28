@@ -5,7 +5,6 @@ from pathlib import Path
 from google.protobuf.json_format import MessageToDict, SerializeToJsonError
 from loguru import logger
 
-from finchvox import telemetry
 from finchvox.collector.config import get_session_dir
 
 
@@ -42,7 +41,6 @@ class SpanWriter:
                 logger.info(
                     f"New session {trace_id_hex} - first span type: {span_name}"
                 )
-                telemetry.send_event("session_ingest")
 
             with trace_file.open("a") as f:
                 json.dump(span_dict, f)

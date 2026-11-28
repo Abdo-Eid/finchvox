@@ -18,18 +18,6 @@ Install Pipecat support too when working on the original processor integration:
 uv sync --extra livekit --extra pipecat --extra dev
 ```
 
-Install pre-commit hooks:
-
-```bash
-uv run pre-commit install
-```
-
-Run formatting/lint fixes:
-
-```bash
-uv run scripts/fix-ruff.sh
-```
-
 ## Run the local server
 
 ```bash
@@ -50,10 +38,10 @@ OTLP/gRPC:
 localhost:4317
 ```
 
-While working on the code, run it with automatic restarts instead. `watchfiles` comes with Uvicorn and restarts the server when a Python file under `src/` changes. UI files under `ui/` are read straight from the folder, so they only need a browser refresh. Other ports keep it out of the way of a Docker Finchvox on 3000/4317:
+For automatic restarts, use `watchfiles` as a standalone development tool. Finchvox installs plain Uvicorn, which doesn't require it. `uv run --with watchfiles` adds the tool for this command. Python changes under `src/` restart the server; UI changes only need a browser refresh. Other ports keep it out of the way of a Docker Finchvox on 3000/4317:
 
 ```bash
-uv run watchfiles --filter python "finchvox start --port 3200 --grpc-port 4327 --data-dir .finchvox-data" src
+uv run --with watchfiles watchfiles --filter python "finchvox start --port 3200 --grpc-port 4327 --data-dir .finchvox-data" src
 ```
 
 ## Tests
@@ -135,7 +123,7 @@ otel-cli span \
   --service livekit-smoke-test
 ```
 
-For a realistic LiveKit session, use [`examples/livekit/agent.py`](../examples/livekit/agent.py) and follow [`LIVEKIT_LOCAL_SETUP.md`](LIVEKIT_LOCAL_SETUP.md).
+For a realistic LiveKit session, follow the [runnable LiveKit example](../examples/livekit/README.md).
 
 The automated tests and smoke checks above use local fixtures and synthetic sessions. They do not exercise a real LiveKit room or the speech, LLM and TTS providers, which need credentials and network access. Before a release, run the example against your own LiveKit deployment as an end-to-end check.
 

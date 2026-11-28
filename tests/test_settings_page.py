@@ -1,12 +1,14 @@
 """The settings page, and the read-only server information it shows."""
 
 import importlib.metadata
+import sys
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import finchvox.server_info as server_info_module
+from finchvox.cli import main
 from finchvox.collector.config import BYTES_PER_MB
 from finchvox.server import UnifiedServer
 from finchvox.server_info import ServerInfo
@@ -47,7 +49,6 @@ def test_server_information_without_the_unified_server(client, tmp_path):
         "http_port": None,
         "grpc_port": None,
         "max_upload_mb": 256,
-        "telemetry_enabled": False,
         "in_container": server_info_module.running_in_container(),
     }
 
@@ -77,12 +78,17 @@ def test_unified_server_reports_its_startup_settings(tmp_path):
     assert info["data_dir"] == str(tmp_path)
 
 
-def test_telemetry_setting_is_reported(tmp_path, monkeypatch):
-    monkeypatch.setenv("FINCHVOX_TELEMETRY", "true")
+def test_settings_does_not_show_usage_reporting(client):
+    assert "<dt>Telemetry</dt>" not in client.get("/settings").text
 
-    info = ServerInfo.describe(data_dir=tmp_path, max_upload_bytes=BYTES_PER_MB)
 
-    assert info.telemetry_enabled is True
+def test_start_help_does_not_offer_usage_reporting(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["finchvox", "start", "--help"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    assert exc.value.code == 0
+    assert "--telemetry" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(

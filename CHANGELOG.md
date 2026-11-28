@@ -17,6 +17,7 @@ This release merges the LiveKit insights fork into `main`, on top of upstream 0.
 ### Added
 
 - Static Finchvox documentation for GitHub Pages, with a guided quickstart, LiveKit and Docker examples, and a synthetic replay walkthrough.
+- The docs landing page uses the original Finchvox bird, a blue-slate palette, and a real replay screenshot from a synthetic call. Its single **Start here** button links to the quickstart.
 - A GitHub Actions workflow for publishing tested Linux amd64 and arm64 Finchvox images to GitHub Container Registry.
 - The sessions list shows 50 sessions per page, with Previous and Next buttons and the range shown in its caption. The Sessions, LiveKit and Errors counts at the top still cover every session. `GET /api/sessions` takes `?page=` and returns the page details and `totals`.
 - Delete a saved session, including its recording, transcript, traces and logs, from the session page after confirming.
@@ -31,7 +32,7 @@ This release merges the LiveKit insights fork into `main`, on top of upstream 0.
 - `docs/LIVEKIT_LOCAL_SETUP.md` and a runnable `examples/livekit/agent.py`.
 - `--max-upload-mb` to configure the session upload limit (default 1024 MB). Unzipped size limits scale with it.
 - `finchvox.livekit.on_session_end`, so connecting a LiveKit agent takes two lines: `init_livekit()` and `@server.rtc_session(on_session_end=on_session_end)`. It flushes, uploads the session report and recording, and never raises during the job's shutdown. `finalize_session(ctx)` does the same from an agent's own callback. `flush_livekit()` no longer needs the provider passed in.
-- A no-code LiveKit hookup: with `LIVEKIT_OBSERVABILITY_URL=http://localhost:3000` in the agent's `.env`, the SDK sends the traces, logs, metrics, transcript and recording it normally uploads to LiveKit Cloud to Finchvox instead. Finchvox accepts OpenTelemetry over HTTP for this, matches the recording to its trace by job ID, ignores LiveKit's upload token, and does not store metrics yet. `init_livekit()` warns when both hookups are active. See `docs/LIVEKIT_LOCAL_SETUP.md`, section 12.
+- A no-code LiveKit hookup: with `LIVEKIT_OBSERVABILITY_URL=http://localhost:3000` in the agent's `.env`, the SDK sends the traces, logs, metrics, transcript and recording it normally uploads to LiveKit Cloud to Finchvox instead. Finchvox accepts OpenTelemetry over HTTP for this, matches the recording to its trace by job ID, ignores LiveKit's upload token, and does not store metrics yet. `init_livekit()` warns when both hookups are active. See [LiveKit capture and uploads](docs-site/src/content/docs/reference/livekit-capture.md).
 - A `Dockerfile` and `compose.yaml` for the Finchvox server, publishing its ports on this machine only and keeping sessions in a named volume. See `docs/DOCKER.md`.
 - LiveKit spans from Agents 1.8: `eou_detection`, `event_loop_blocked`, the LLM/TTS fallback and stream adapters, `amd`, and `wait_for_audio_track`. Lifecycle spans (`job_entrypoint`, `on_enter`, `session_close`, `rpc_call` and others) are hidden from the timeline unless they fail.
 - The Metrics tab shows blocked moments of the agent's event loop, job dispatch latency, and per-model usage from the `SessionReport`.
@@ -42,15 +43,15 @@ This release merges the LiveKit insights fork into `main`, on top of upstream 0.
   - 12- or 24-hour time;
   - the tab sessions open on, whether the Trace tab starts with all spans shown, which log levels show at first, and the "slow reply" threshold (default 2 s).
 
-  It also shows the server's startup settings (version, data folder, ports, upload limit, telemetry) read-only, from `GET /api/settings/server`. They stay command-line settings because Finchvox has no login.
+  It also shows the server's startup settings (version, data folder, ports, upload limit) read-only, from `GET /api/settings/server`. They stay command-line settings because Finchvox has no login.
 
 ### Changed
 
+- The documentation site is now the main home for LiveKit and Docker user guides, including upload and recording details, Compose settings, backups, and Windows troubleshooting. The repository keeps contributor and release guides and links from the old guide paths.
 - The quick start recommends the environment-variable hookup for room calls and documents the tested Python hookup for terminal mic replay without a LiveKit room server. The Python integration also supports sending a second copy to LiveKit Cloud.
 
 - FastAPI 0.165 now enforces the existing per-route HTTP upload limits directly. File and archive checks are unchanged.
 - Finchvox uses plain Uvicorn by default, both locally and in Docker. Docker no longer needs to exclude Uvicorn's optional packages during the build.
-- Finchvox anonymous product telemetry is disabled by default in this fork.
 - The server listens on `127.0.0.1` by default instead of `0.0.0.0`, so other machines cannot reach it unless you pass `--host 0.0.0.0`. The Docker image passes it and publishes its ports on this machine only.
 - `import finchvox` no longer loads the Pipecat runtime; `FinchvoxProcessor` is imported on first use.
 - UI assets are local; session pages no longer require the Tailwind Play CDN.
@@ -94,6 +95,10 @@ This release merges the LiveKit insights fork into `main`, on top of upstream 0.
 - Uploading a recording replaces the previous one only once the new copy is complete, keeps one recording per session, and returns `409` instead of failing if the current recording is being played. Playback, session size and audio status now agree on which recording is used.
 - `upload_session_artifacts` retries a recording upload for about 31 seconds when Finchvox answers `409` because the current recording is in use.
 - Error logs now include tracebacks, and logging an error containing `{` no longer raises `KeyError`.
+
+### Removed
+
+- Removed anonymous product usage reporting, its Cloudflare Worker, and the `finchvox start --telemetry` flag. If a launch command passes that flag, remove it. Agent traces, logs, and recording uploads are unchanged.
 
 ## [0.0.17] - 2026-4-10
 

@@ -7,11 +7,9 @@ Provides subcommands:
 """
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
-from finchvox import telemetry
 from finchvox.collector.config import BYTES_PER_MB, DEFAULT_MAX_UPLOAD_MB, GRPC_PORT
 from finchvox.server import UnifiedServer
 from finchvox.server_info import package_version
@@ -49,8 +47,6 @@ def cmd_version(args):
 
 def cmd_start(args):
     """Handle the 'start' subcommand."""
-    os.environ["FINCHVOX_TELEMETRY"] = args.telemetry.lower()
-
     if args.data_dir:
         data_dir = Path(args.data_dir).expanduser().resolve()
     else:
@@ -64,8 +60,6 @@ def cmd_start(args):
     print(f"gRPC Server:  {args.host}:{args.grpc_port}")
     print(f"Data Directory: {data_dir}")
     print(f"Max Upload: {args.max_upload_mb} MB")
-    if not telemetry.is_enabled():
-        print("Telemetry: Disabled")
     print("=" * 50)
 
     server = UnifiedServer(
@@ -127,13 +121,6 @@ Examples:
         help="Data directory for traces/logs/audio/exceptions (default: ~/.finchvox)",
     )
     add_max_upload_argument(start_parser)
-    start_parser.add_argument(
-        "--telemetry",
-        type=str,
-        choices=("true", "false"),
-        default="false",
-        help="Enable or disable anonymous usage telemetry (default: false)",
-    )
     start_parser.set_defaults(func=cmd_start)
 
     # 'version' subcommand
