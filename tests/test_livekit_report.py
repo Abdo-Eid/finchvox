@@ -21,7 +21,10 @@ def test_report_messages_preserve_metrics_and_pair_span_ids():
                     "content": ["Hello"],
                     "created_at": 1_700_000_000.0,
                     "transcript_confidence": 0.97,
-                    "metrics": {"transcription_delay": 0.12},
+                    "metrics": {
+                        "transcription_delay": 0.12,
+                        "started_speaking_at": 1_699_999_999.5,
+                    },
                 },
                 {
                     "id": "agent-1",
@@ -43,9 +46,12 @@ def test_report_messages_preserve_metrics_and_pair_span_ids():
     messages = report_messages(report, trace_messages)
 
     assert messages[0]["content"] == "Hello"
+    assert messages[0]["timestamp"] == 1_700_000_000_000_000_000
+    assert messages[0]["speech_start_time_unix_nano"] == 1_699_999_999_500_000_000
     assert messages[0]["transcript_confidence"] == 0.97
     assert messages[0]["span_ids"] == ["user-turn"]
     assert messages[1]["was_interrupted"] is True
+    assert "speech_start_time_unix_nano" not in messages[1]
     assert messages[1]["metrics"]["llm_node_ttft"] == 0.41
     assert messages[1]["span_ids"] == ["agent-turn", "llm"]
 

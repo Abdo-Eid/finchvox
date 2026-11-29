@@ -175,6 +175,38 @@ test('transcript and log seeks use the native player and shared session clock', 
     assert.equal(app.currentTime, 2);
 });
 
+test('replay uses the recording start and prefers speech time when available', () => {
+    const { app, player } = createAudioApp();
+    app.minTime = 1_000;
+    app.maxTime = 21_000;
+    app.traceStartTime = 1_000_000_000;
+    app.audioStartMs = 3_000;
+
+    app.seekToMessage({
+        timestamp: 6_000_000_000,
+        speech_start_time_unix_nano: 5_000_000_000,
+    });
+    assert.equal(player.getCurrentTime(), 2);
+    assert.equal(app.hoverMarker.time, 2);
+    assert.equal(app.getTracePlayheadStyle(), 'left: 20%');
+    const { left, width } = app.getWaveformSpanStyle({ startMs: 1_000, endMs: 9_000 });
+    assert.equal(left, '0%');
+    assert.equal(width, '5%');
+
+    app.seekToLog({ time_unix_nano: 2_000_000_000 });
+    assert.equal(app.currentTime, 0);
+    assert.equal(app.hoverMarker.visible, false);
+
+    app.seekToLog({ time_unix_nano: 5_000_000_000 });
+    assert.equal(app.currentTime, 2);
+    assert.equal(app.hoverMarker.time, 2);
+
+    player.playPause();
+    app.seekToMessage({ timestamp: 10_000_000_000 });
+    assert.equal(app.currentTime, 2);
+    assert.equal(app.hoverMarker.time, 7);
+});
+
 test('BFCache pagehide pauses, while final pagehide destroys and removes shortcuts', () => {
     const { app, player, context } = createAudioApp();
     app.initKeyboardShortcuts();

@@ -17,6 +17,8 @@ Open `http://localhost:4321/finchvox/`. Write guides under `src/content/docs/` a
 
 Use the existing runnable examples as the source of truth, and use only synthetic data for public demos and screenshots. The LiveKit example page pulls in `examples/livekit/agent.py` at build time rather than maintaining a duplicate snippet.
 
+Maintain the public docs index for AI agents in [`public/llms.txt`](public/llms.txt). The site links to `/finchvox/llms.txt`; Astro builds `/finchvox/llm.txt` from the same text for the alternate spelling.
+
 The homepage shows a real Finchvox screenshot from a synthetic call. **Start here** opens the LiveKit quickstart. The interactive walkthrough is still available in the docs navigation under **Replay your first call**. The docs header and hero reuse the bird from `../ui/images/finchvox-logo.png`.
 
 ## Check and preview the build
@@ -34,4 +36,4 @@ In `Abdo-Eid/finchvox`, select **Settings → Pages → Build and deployment →
 
 Before advertising the docs URL, follow the [image publishing checklist](../docs/DOCKER.md#publishing-the-image) and verify the quickstart image pulls without signing in.
 
-To use another repository or a custom domain, adjust `site` and `base` in `astro.config.mjs`, and update the deployment guard and URL assertions to match.
+To use another repository or a custom domain, adjust `site` and `base` in `astro.config.mjs`, and update the deployment guard, `llms.txt` links, and URL assertions to match.

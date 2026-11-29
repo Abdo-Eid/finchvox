@@ -25,7 +25,7 @@ function metricsViewMixin() {
             } finally {
                 this.metricsLoading = false;
             }
-        },
+    },
 
         shouldLoadMetrics() {
             if (this.selectedView !== 'metrics') return false;
@@ -206,9 +206,7 @@ function metricsViewMixin() {
         },
 
         showMarkerFromMetrics(timeSeconds) {
-            this.hoverMarker.time = timeSeconds;
-            this.hoverMarker.source = 'metrics';
-            this.hoverMarker.visible = true;
+            this.showAudioMarker(this.minTime + timeSeconds * 1000, 'metrics');
         },
 
         hideMarkerFromMetrics() {

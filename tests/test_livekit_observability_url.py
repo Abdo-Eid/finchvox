@@ -106,6 +106,11 @@ def test_the_sdks_own_uploads_become_a_complete_session(finchvox_url, tmp_path):
     assert "مرحبا" in json.dumps(conversation, ensure_ascii=False)
 
     assert (session / "audio.ogg").read_bytes() == AUDIO
+    with urllib.request.urlopen(f"{url}/api/sessions/{trace_id}/trace", timeout=5) as response:
+        trace = json.load(response)
+    assert trace["audio_start_time_unix_nano"] == int(
+        report["audio_recording_started_at"] * 1_000_000_000
+    )
     logs_url = f"{url}/api/sessions/{trace_id}/logs"
     deadline = time.monotonic() + 5
     while True:

@@ -115,10 +115,15 @@ async def upload_session_artifacts(
     report_dict = _report_to_dict(report) if report is not None else None
     if trace_id is None and report_dict is None:
         raise ValueError("report is required when trace_id is not provided")
-    if audio_path is None and report_dict:
-        audio_path = report_dict.get("audio_recording_path") or report_dict.get(
+    if report_dict:
+        report_audio_path = report_dict.get("audio_recording_path") or report_dict.get(
             "audioRecordingPath"
         )
+        if audio_path is None:
+            audio_path = report_audio_path
+        elif report_audio_path and Path(audio_path) != Path(report_audio_path):
+            # The SDK timestamp describes its own file, not the replacement.
+            report_dict = {**report_dict, "audio_recording_started_at": None}
 
     async with aiohttp.ClientSession() as session:
         if report_dict is not None:

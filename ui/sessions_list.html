@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Sessions - Finchvox</title>
+    <link rel="service-desc" href="/openapi.json" type="application/json">
     <script src="/js/preferences.js"></script>
     <link rel="stylesheet" href="/css/app.css">
     <script src="/js/time-utils.js"></script>
@@ -36,7 +37,9 @@
             <div>
                 <div class="sessions-eyebrow">SESSIONS</div>
                 <h1>Voice agent replays</h1>
-                <p>Audio, transcript, traces, logs, tools, handoffs, and latency on one local timeline.</p>
+                <p>Audio, transcript, traces, logs, tools, handoffs, and latency on one local timeline.
+                    <a class="sessions-id-link" href="/openapi.json">API reference (JSON)</a>
+                </p>
             </div>
             <div class="sessions-stat-strip" x-show="totals.sessions > 0">
                 <div><span>Sessions</span><strong x-text="totals.sessions"></strong></div>

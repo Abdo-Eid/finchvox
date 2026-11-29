@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +53,9 @@ def timestamp_to_unix_nano(value: Any) -> int:
 
     try:
         numeric = float(value)
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
+        return 0
+    if not isfinite(numeric):
         return 0
 
     magnitude = abs(numeric)
@@ -135,19 +138,22 @@ def report_messages(
         content = _text_content(item.get("content"))
         if not content:
             continue
-        messages.append(
-            {
-                "id": item.get("id"),
-                "role": role,
-                "content": content,
-                "timestamp": timestamp_to_unix_nano(item.get("created_at")),
-                "was_interrupted": bool(item.get("interrupted")),
-                "transcript_confidence": item.get("transcript_confidence"),
-                "metrics": item.get("metrics") if isinstance(item.get("metrics"), dict) else {},
-                "span_ids": [],
-                "source": "livekit_session_report",
-            }
-        )
+        metrics = item["metrics"] if isinstance(item.get("metrics"), dict) else {}
+        speech_start = timestamp_to_unix_nano(metrics.get("started_speaking_at"))
+        message = {
+            "id": item.get("id"),
+            "role": role,
+            "content": content,
+            "timestamp": timestamp_to_unix_nano(item.get("created_at")),
+            "was_interrupted": bool(item.get("interrupted")),
+            "transcript_confidence": item.get("transcript_confidence"),
+            "metrics": metrics,
+            "span_ids": [],
+            "source": "livekit_session_report",
+        }
+        if speech_start > 0:
+            message["speech_start_time_unix_nano"] = speech_start
+        messages.append(message)
 
     messages.sort(key=lambda message: int(message.get("timestamp") or 0))
     if trace_messages:

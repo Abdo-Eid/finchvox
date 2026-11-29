@@ -26,6 +26,7 @@ function sessionDetailApp() {
         playing: false,
         currentTime: 0,
         duration: 0,
+        audioStartMs: null,
         audioError: false,
 
         // Copy state
@@ -166,6 +167,9 @@ function sessionDetailApp() {
 
                 this.spans = data.spans.map(span => this.enrichSpan(span));
                 this.platform = data.platform || 'pipecat';
+                this.audioStartMs = data.audio_start_time_unix_nano
+                    ? Number(data.audio_start_time_unix_nano) / 1_000_000
+                    : null;
                 this.extractServiceName();
                 this.updateTimelineBounds();
                 this.buildWaterfallTree();
@@ -836,22 +840,29 @@ function sessionDetailApp() {
             }, 0);
         },
 
-        seekToSpan(span) {
-            // Show hover marker at span position
-            this.showMarkerAtSpan(span);
+        getAudioTime(timestampMs) {
+            return (timestampMs - (this.audioStartMs ?? this.minTime)) / 1000;
+        },
 
-            // Seek audio to span start time if audio is not playing
+        seekAudioToTimestamp(timestampMs) {
             const player = this.getAudioPlayer();
-            if (player && this.duration) {
-                const isPlaying = player.isPlaying();
-                if (!isPlaying) {
-                    const audioTime = (span.startMs - this.minTime) / 1000;
-                    const progress = audioTime / this.duration;
-                    player.seekTo(progress);
-                    // Update currentTime directly for immediate UI feedback
-                    this.currentTime = audioTime;
-                }
-            }
+            const time = this.getAudioTime(timestampMs);
+            if (!player || !this.duration || player.isPlaying() || !Number.isFinite(time)) return;
+
+            this.currentTime = Math.max(0, Math.min(this.duration, time));
+            player.seekTo(this.currentTime / this.duration);
+        },
+
+        showAudioMarker(timestampMs, source) {
+            const time = this.getAudioTime(timestampMs);
+            this.hoverMarker.time = time;
+            this.hoverMarker.source = source;
+            this.hoverMarker.visible = Boolean(this.duration) && time >= 0 && time <= this.duration;
+        },
+
+        seekToSpan(span) {
+            this.showMarkerAtSpan(span);
+            this.seekAudioToTimestamp(span.startMs);
 
             // Scroll the span into view
             setTimeout(() => {
@@ -1208,11 +1219,7 @@ function sessionDetailApp() {
 
         // Show hover marker at span start time (called from waterfall row hover)
         showMarkerAtSpan(span) {
-            // Calculate relative time from trace start (minTime is already in ms)
-            const relativeMs = span.startMs - this.minTime;
-            this.hoverMarker.time = relativeMs / 1000; // Convert to seconds
-            this.hoverMarker.source = 'waterfall';
-            this.hoverMarker.visible = true;
+            this.showAudioMarker(span.startMs, 'waterfall');
         },
 
         // Hide hover marker (called from waterfall row leave)
@@ -1306,7 +1313,7 @@ function sessionDetailApp() {
             );
         },
 
-        buildTurnChunk(turn) {
+        buildTurnChunk(turn, style) {
             const sttChildren = this.getChildSpansByCategory(turn, 'stt');
             const llmChildren = this.getChildSpansByCategory(turn, 'llm');
 
@@ -1315,7 +1322,7 @@ function sessionDetailApp() {
                 span: turn,
                 humanText: this.collectTextFromSpans(sttChildren, s => this.getTranscriptText(s)),
                 botText: this.collectTextFromSpans(llmChildren, s => this.getOutputText(s)),
-                style: this.getTimelineBarStyle(turn),
+                style,
                 wasInterrupted: this.wasInterrupted(turn)
             };
         },
@@ -1327,12 +1334,14 @@ function sessionDetailApp() {
                 return this.conversationMessages.map((message, index) => {
                     const span = this.getMessageSpan(message);
                     if (!span) return null;
+                    const style = this.getWaveformSpanStyle(span);
+                    if (!style) return null;
                     return {
                         span_id_hex: `${span.span_id_hex}-${message.role}-${index}`,
                         span,
                         humanText: message.role === 'user' ? message.content : '',
                         botText: message.role === 'assistant' ? message.content : '',
-                        style: this.getTimelineBarStyle(span),
+                        style,
                         wasInterrupted: Boolean(message.was_interrupted),
                     };
                 }).filter(Boolean);
@@ -1340,7 +1349,10 @@ function sessionDetailApp() {
 
             return this.spans
                 .filter(s => s._normalized?.category === 'turn')
-                .map(turn => this.buildTurnChunk(turn));
+                .flatMap(turn => {
+                    const style = this.getWaveformSpanStyle(turn);
+                    return style ? [this.buildTurnChunk(turn, style)] : [];
+                });
         },
 
         getSpanDisplayName(span) {
@@ -1394,15 +1406,34 @@ function sessionDetailApp() {
         },
 
         getErrorRegions() {
-            return this.spans.filter(span => this.hasException(span)).map(span => ({
-                span,
-                style: this.getTimelineBarStyle(span)
-            }));
+            return this.spans.filter(span => this.hasException(span)).flatMap(span => {
+                const style = this.getWaveformSpanStyle(span);
+                return style ? [{ span, style }] : [];
+            });
+        },
+
+        getWaveformSpanStyle(span) {
+            const start = Math.max(0, this.getAudioTime(span.startMs));
+            const end = Math.min(this.duration, this.getAudioTime(span.endMs));
+            if (!this.duration || !(start < this.duration && end >= start)) return null;
+            return {
+                left: `${(start / this.duration) * 100}%`,
+                width: `${Math.max(0.15, ((end - start) / this.duration) * 100)}%`,
+            };
         },
 
         getPlayheadStyle() {
             if (!this.duration || !Number.isFinite(this.currentTime)) return 'left: 0%';
             const percent = Math.max(0, Math.min(100, (this.currentTime / this.duration) * 100));
+            return `left: ${percent}%`;
+        },
+
+        getTracePlayheadStyle() {
+            const traceDuration = this.maxTime - this.minTime;
+            if (!this.duration || traceDuration <= 0) return 'left: 0%';
+            const audioOffsetMs = (this.audioStartMs ?? this.minTime) - this.minTime;
+            const traceTimeMs = audioOffsetMs + this.currentTime * 1000;
+            const percent = Math.max(0, Math.min(100, (traceTimeMs / traceDuration) * 100));
             return `left: ${percent}%`;
         },
 
@@ -1422,6 +1453,7 @@ function sessionDetailApp() {
 
             const reportEvents = (this.conversationEvents || []).map(event => ({
                 ...event,
+                span: this.enrichSpan(event.span),
                 source: event.source || 'livekit_session_report',
             }));
 
@@ -1448,7 +1480,7 @@ function sessionDetailApp() {
         getTranscriptFeedItems() {
             const messages = (this.conversationMessages || []).map(message => ({
                 type: 'message',
-                timestamp: message.timestamp,
+                timestamp: this.getMessageTimestamp(message),
                 message
             }));
             const events = this.getInsightEvents().map(event => ({

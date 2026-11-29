@@ -17,8 +17,14 @@ The lookup took **2.4 seconds**. In a real call, the tool span and logs at that 
 
 ## Follow the same steps on your call
 
-1. Start in **Transcript**. Find a pause, interruption, or unexpected reply. With a recording, play it and use the waveform to seek around that point.
+1. Start in **Transcript**. Find a pause, interruption, or unexpected reply. If you have a recording, pause playback and select a message to jump to its speech start when LiveKit provides it. Without the recording start or speech start, the jump uses the first trace step or the message creation time, respectively, and may be approximate.
 2. Open **Trace** at the same point. Expand the agent turn and inspect the timed steps: the model, any tool calls, and speech generation.
 3. Check **Logs** for warnings near that time. Use **Metrics** to see the timing and usage values the agent reported.
 
 If nothing appears or the waveform is missing, follow [Troubleshooting](../../guides/troubleshooting/). For another way to capture your next call, try the [terminal recording example](../../examples/terminal-recording/).
+
+## Read saved calls from a script
+
+On your local **Sessions** page, **API reference (JSON)** opens the machine-readable description of the API, including timing units and links to individual trace steps. The reference describes both read and write operations; it does not grant read-only access. Keep Finchvox on your machine and use test calls when trying an analyst client. See [Data and privacy](../../reference/data-and-privacy/) before sharing session data.
+
+For a saved LiveKit agent turn, the API can return its timings and links to its model, speech, and tool steps without returning the full trace or conversation. These timings come from the trace, not from listening to the recording. An unavailable timing is `null`, not zero.

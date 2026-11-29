@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Path as PathParameter
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
 from loguru import logger
@@ -27,13 +28,15 @@ from finchvox.livekit_report import (
     report_events,
     report_messages,
     report_usage,
+    timestamp_to_unix_nano,
 )
 from finchvox.metrics import Metrics
 from finchvox.server_info import ServerInfo
-from finchvox.session import MALFORMED_SESSION_ERRORS, Session
+from finchvox.session import MALFORMED_SESSION_ERRORS, SAFE_SESSION_ID, Session
 from finchvox.session_repository import SessionRepository
 from finchvox.static_files import RevalidatedStaticFiles, page_response
 from finchvox.temp_file_response import TempFileResponse, TempPathResponse
+from finchvox.turn_evidence import TurnEvidence, build_turn_evidence
 
 UI_DIR = Path(__file__).parent / "ui"
 if not UI_DIR.exists():
@@ -121,6 +124,13 @@ def _get_session_spans(data_dir: Path, session_id: str) -> list[dict]:
     return _get_session(data_dir, session_id).get_spans()
 
 
+def _get_turn_evidence(data_dir: Path, session_id: str, span_id: str) -> TurnEvidence:
+    evidence = build_turn_evidence(_get_session_spans(data_dir, session_id), session_id, span_id)
+    if evidence is None:
+        raise HTTPException(status_code=404, detail="Saved LiveKit agent turn not found")
+    return evidence
+
+
 @_explains_damaged_session
 async def _handle_get_session_trace(data_dir: Path, session_id: str) -> JSONResponse:
     spans = _get_session_spans(data_dir, session_id)
@@ -130,11 +140,18 @@ async def _handle_get_session_trace(data_dir: Path, session_id: str) -> JSONResp
     for span in normalized_spans:
         if "end_time_unix_nano" in span:
             last_span_time = span["end_time_unix_nano"]
+    audio_start = None
+    if adapter.get_platform() == "livekit" and _get_finalized_audio_file(data_dir, session_id):
+        report = load_livekit_report(get_session_dir(data_dir, session_id)) or {}
+        started_at = timestamp_to_unix_nano(report.get("audio_recording_started_at"))
+        if started_at > 0:
+            audio_start = started_at
     return JSONResponse(
         {
             "spans": normalized_spans,
             "platform": adapter.get_platform(),
             "last_span_time": last_span_time,
+            "audio_start_time_unix_nano": audio_start,
         }
     )
 
@@ -373,6 +390,14 @@ def register_ui_routes(
 
     @app.get("/api/sessions")
     async def list_sessions(page: int = 1) -> JSONResponse:
+        """List saved sessions, newest trace start first.
+
+        Each entry in `sessions` has a `session_id` and `service_name`.
+        `start_time` and `end_time` are Unix seconds; `duration_ms` is the
+        full trace duration, not a reply time. Time fields may be null.
+        For LiveKit, `trace.turn_count` counts caller and agent turns, not replies.
+        Pages are numbered from 1. `has_next_page` indicates more results.
+        """
         return await _handle_list_sessions(sessions_base_dir, max_upload_bytes, page)
 
     @app.delete("/api/sessions/{session_id}", status_code=204, response_class=Response)
@@ -397,6 +422,16 @@ def register_ui_routes(
 
     @app.get("/api/sessions/{session_id}/trace")
     async def get_session_trace(session_id: str) -> JSONResponse:
+        """Read the timed steps (spans) recorded for a session.
+
+        Each entry in `spans` has a `name` and is identified by `span_id_hex`.
+        `parent_span_id_hex`, when present, points to the containing span.
+        `start_time_unix_nano` and `end_time_unix_nano` are Unix nanoseconds;
+        they can be strings (as stored by the collector) or integers (in imports).
+        `_normalized` contains display categories and available timings in
+        seconds. The response includes spans hidden by default in the UI.
+        A saved span can be opened at `/sessions/{session_id}#trace?span={span_id_hex}`.
+        """
         return await _handle_get_session_trace(data_dir, session_id)
 
     @app.get("/api/sessions/{session_id}/raw")
@@ -425,7 +460,52 @@ def register_ui_routes(
 
     @app.get("/api/sessions/{session_id}/metrics")
     async def get_session_metrics(session_id: str) -> JSONResponse:
+        """Read per-session timings derived from spans and the session report.
+
+        `user_bot_latency.data_points[].latency_ms` is the reported end-to-end
+        reply timing. This is not measured from the recording. `series` holds
+        available speech recognition (`stt`), language model (`llm`), and
+        speech synthesis (`tts`) points in `ttfb_ms`: transcription delay
+        for LiveKit STT, time to first model output for LLM, and time to first
+        synthesized audio for TTS. `turn_breakdown` holds available stage
+        delays in `latency_ms`. Stages can overlap; do not add them together.
+
+        `relative_time_ms` is relative to the first span, not the recording.
+        A point's `span_id` refers to a saved span when non-empty. For reply
+        latency this normally identifies the turn, not an individual request.
+        For evidence attached to a saved LiveKit agent turn, see
+        `GET /api/sessions/{session_id}/turns/{span_id}`.
+        A null `user_bot_latency` or absent series means no usable value,
+        not zero. `stats.count` counts measurements, not all turns; some
+        report values are used only when the corresponding span series is empty.
+        """
         return await _handle_get_session_metrics(data_dir, session_id)
+
+    @app.get(
+        "/api/sessions/{session_id}/turns/{span_id}",
+        responses={404: {"description": "No saved LiveKit agent turn with this ID"}},
+    )
+    @_explains_damaged_session
+    async def get_session_turn_evidence(
+        session_id: Annotated[str, PathParameter(pattern=rf"^{SAFE_SESSION_ID.pattern}$")],
+        span_id: str,
+    ) -> TurnEvidence:
+        """Read timing evidence and browser links for one saved LiveKit agent turn.
+
+        `timings_ms` contains values recorded on the turn span, not measured from
+        audio or inferred from the session report. `steps` contains model, speech
+        synthesis/playback, and tool spans nested under this turn in the trace; it
+        skips hidden wrappers and does not guess based on overlapping timestamps.
+        It returns up to 50 steps in start-time order; `step_count` is the number
+        before that limit. Use the full trace if more steps are needed.
+        `first_output_ms` is the wait for first model output or synthesized audio.
+        `null` means unavailable or not applicable, not zero. A saved agent turn
+        still returns evidence when its reply timing is missing. Timings overlap
+        and should not be added. `relative_time_ms` is relative to the first trace span.
+        Links in `trace_url` are relative to this server. No transcripts, prompts,
+        audio, tool arguments, or tool results are returned.
+        """
+        return await run_in_threadpool(_get_turn_evidence, data_dir, session_id, span_id)
 
     @app.get("/api/sessions/{session_id}/download")
     async def download_session(session_id: str):

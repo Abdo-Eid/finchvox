@@ -1,0 +1,31 @@
+# Finchvox
+
+> Finchvox is a local session replay tool for LiveKit voice agents. It shows audio, transcripts, traces, logs, tool calls, and latency on one timeline.
+
+These links point to the public documentation. The dashboard, collector, and session API run on your machine by default. This site does not provide access to your local instance or saved calls.
+
+## Get started
+
+- [Quickstart overview](https://abdo-eid.github.io/finchvox/start/overview/): Learn what Finchvox captures and choose a setup.
+- [Run Finchvox with Docker](https://abdo-eid.github.io/finchvox/start/install/): Start the local dashboard from the published image.
+- [Connect a LiveKit agent](https://abdo-eid.github.io/finchvox/start/connect/): Redirect SDK observability uploads to your local collector.
+- [Replay your first call](https://abdo-eid.github.io/finchvox/start/replay/): Walk through a synthetic session before replaying your own call.
+
+## Examples
+
+- [Run a complete LiveKit agent](https://abdo-eid.github.io/finchvox/examples/livekit-agent/): Run the included Python agent and make a test call.
+- [Docker Compose and networking](https://abdo-eid.github.io/finchvox/examples/docker/): Build from source, connect containers, and preserve saved sessions.
+- [Record a terminal voice call](https://abdo-eid.github.io/finchvox/examples/terminal-recording/): Capture a microphone call without joining a LiveKit room.
+
+## Guides and reference
+
+- [Install without Docker](https://abdo-eid.github.io/finchvox/guides/python-install/): Install this version from Git with uv.
+- [Connect with Python](https://abdo-eid.github.io/finchvox/guides/python-integration/): Send a local copy without replacing LiveKit Cloud uploads.
+- [Troubleshooting](https://abdo-eid.github.io/finchvox/guides/troubleshooting/): Diagnose missing sessions, recordings, and transcripts or duplicate spans.
+- [Server and UI settings](https://abdo-eid.github.io/finchvox/reference/settings/): Look up ports, storage, upload limits, and display options.
+- [Data and privacy](https://abdo-eid.github.io/finchvox/reference/data-and-privacy/): Understand what is stored locally and what may go to LiveKit Cloud.
+- [LiveKit capture and uploads](https://abdo-eid.github.io/finchvox/reference/livekit-capture/): See what the collector receives and how recordings and reports attach to calls.
+
+## Optional
+
+- [Pipecat compatibility](https://abdo-eid.github.io/finchvox/reference/pipecat/): Read about the maintenance-only Pipecat integration.

@@ -42,7 +42,7 @@ Terminal recording uses two switches: `lk agent console --record` writes a local
 
 The HTTP address defaults to port `3000` on the same host as the gRPC address. A custom `http_endpoint=` also controls where the Environment tab's data is sent. `finalize_session()` returns the resolved trace ID or `None` on failure; `upload_session_artifacts()` can send a custom report or attach audio to a known trace. If a report cannot be matched, [flush and retry with a trace ID](../../guides/troubleshooting/#the-python-report-upload-returns-404).
 
-Audio is separate from a trace. The callback attaches the local file named by `audio_recording_path` when it exists. To attach your own recording, pass `audio_path=` to `finalize_session()`. Supported formats: WAV, MP3, OGG, FLAC, Opus, WebM, and M4A.
+Audio is separate from a trace. The callback attaches the local file named by `audio_recording_path` when it exists. To attach your own recording, pass `audio_path=` to `finalize_session()`. For a different file, the SDK's recording start does not apply, so replay falls back to the start of the trace. If you upload a report and audio separately, make sure the report's `audio_recording_started_at` describes the attached file. Supported formats: WAV, MP3, OGG, FLAC, Opus, WebM, and M4A.
 
 For application messages to appear in a replay with the Python exporter, emit them through Python's `logging` module rather than `print()`. Logs emitted while a LiveKit span is active carry its identifiers; without a usable identifier, a log may not be assignable to a session. Check stored and rejected counts in the collector log if data is missing.
 

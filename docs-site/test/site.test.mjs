@@ -36,6 +36,22 @@ test('the full site is generated under the Pages project path', async () => {
   assert.ok(!root.some((entry) => /^(?:\.|private$|archive$|console-recordings$)/.test(entry)));
 });
 
+test('both LLM index spellings publish the same text and link to built docs', async () => {
+  const indexUrl = new URL(`${base}llms.txt`, origin);
+  const index = await readFile(new URL('llms.txt', dist), 'utf8');
+  assert.match(index, /^# Finchvox\r?\n\r?\n> /);
+  assert.equal(await readFile(new URL('llm.txt', dist), 'utf8'), index);
+  const links = [...index.matchAll(/^- \[[^\]]+\]\(([^)]+)\)/gm)];
+  assert.ok(links.length > 0, 'curated docs links');
+  for (const [, href] of links) {
+    const url = new URL(href, indexUrl);
+    assert.equal(url.origin, origin, href);
+    assert.ok(url.pathname.startsWith(base), `${href} escapes the Pages base`);
+    const html = await getPage(url.pathname.slice(base.length));
+    assert.ok(html.includes(`rel="describedby" href="${base}llms.txt"`), `index discovery link on ${href}`);
+  }
+});
+
 test('the quickstart has linear next-page navigation', async () => {
   const steps = pages.slice(1, 5);
   for (const [index, route] of steps.slice(0, -1).entries()) {

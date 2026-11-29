@@ -191,7 +191,7 @@
                                             </template>
                                         </div>
                                     </div>
-                                    <time class="message-time" x-text="formatConversationTime(item.message.timestamp)"></time>
+                                    <time class="message-time" x-text="formatConversationTime(item.timestamp)"></time>
                                 </button>
                             </template>
                         </div>
@@ -240,7 +240,7 @@
                         </button>
                         <div class="trace-track-col trace-track" @click="selectSpan(span, true)">
                             <div class="trace-grid-line trace-grid-25"></div><div class="trace-grid-line trace-grid-50"></div><div class="trace-grid-line trace-grid-75"></div>
-                            <div class="trace-playhead" :style="getPlayheadStyle()"></div>
+                            <div class="trace-playhead" :style="getTracePlayheadStyle()"></div>
                             <div class="timeline-bar trace-bar"
                                  :class="`${span._normalized?.css_class || 'bar-default'} ${hasException(span) ? 'bar-error' : ''}`"
                                  :style="`left:${getTimelineBarStyle(span).left};width:${getTimelineBarStyle(span).width}`">

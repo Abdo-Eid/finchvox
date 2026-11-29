@@ -105,18 +105,7 @@ function logsViewMixin() {
             if (!log?.time_unix_nano || !this.traceStartTime) return;
 
             this.highlightLog(log);
-
-            const player = this.getAudioPlayer();
-            if (player && this.duration) {
-                const isPlaying = player.isPlaying();
-                if (!isPlaying) {
-                    const relativeNanos = log.time_unix_nano - this.traceStartTime;
-                    const audioTime = relativeNanos / 1_000_000_000;
-                    const progress = audioTime / this.duration;
-                    player.seekTo(progress);
-                    this.currentTime = audioTime;
-                }
-            }
+            this.seekAudioToTimestamp(Number(log.time_unix_nano) / 1_000_000);
         },
 
         closeLogPanel() {
@@ -263,13 +252,7 @@ function logsViewMixin() {
 
         highlightLog(log) {
             if (!this.canHighlightLog(log)) return;
-
-            const relativeNanos = log.time_unix_nano - this.traceStartTime;
-            const relativeSeconds = relativeNanos / 1_000_000_000;
-
-            this.hoverMarker.time = relativeSeconds;
-            this.hoverMarker.source = 'logs';
-            this.hoverMarker.visible = true;
+            this.showAudioMarker(Number(log.time_unix_nano) / 1_000_000, 'logs');
         },
 
         unhighlightLog() {

@@ -93,7 +93,7 @@ node --check ui/js/conversation.js
 Browser-script tests (Node.js; no npm install required). `uv run pytest` runs these too, through `tests/test_browser_scripts.py`, and skips them when Node.js is not installed:
 
 ```bash
-node --test scripts/test_core_browser_dependencies.cjs scripts/test_preferences.cjs scripts/test_log_formatter.cjs
+node --test scripts/test_core_browser_dependencies.cjs scripts/test_preferences.cjs scripts/test_log_formatter.cjs scripts/test_session_detail.cjs
 uv run pytest -q tests/test_browser_vendoring.py
 ```
 

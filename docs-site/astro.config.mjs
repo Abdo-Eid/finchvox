@@ -1,9 +1,11 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 
+const base = '/finchvox';
+
 export default defineConfig({
   site: 'https://abdo-eid.github.io',
-  base: '/finchvox',
+  base,
   trailingSlash: 'always',
   integrations: [
     starlight({
@@ -11,6 +13,7 @@ export default defineConfig({
       description: 'Replay and debug LiveKit agent sessions on your own machine.',
       logo: { src: '../ui/images/finchvox-logo.png' },
       favicon: '/favicon.svg',
+      head: [{ tag: 'link', attrs: { rel: 'describedby', href: `${base}/llms.txt` } }],
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/Abdo-Eid/finchvox' }],
       editLink: { baseUrl: 'https://github.com/Abdo-Eid/finchvox/edit/main/docs-site/' },
       customCss: ['./src/styles/finchvox.css'],

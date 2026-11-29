@@ -16,6 +16,9 @@ This release merges the LiveKit insights fork into `main`, on top of upstream 0.
 
 ### Added
 
+- The Sessions page links to the machine-readable API reference. The session list, metrics, and trace entries explain their timing units, missing values, and links to recorded steps.
+- The local API can return timings and direct trace links for one saved LiveKit agent turn and its model, speech, and tool steps without returning conversation content.
+- The docs site publishes an `llms.txt` index so automated clients can find the public guides.
 - Static Finchvox documentation for GitHub Pages, with a guided quickstart, LiveKit and Docker examples, and a synthetic replay walkthrough.
 - The docs landing page uses the original Finchvox bird, a blue-slate palette, and a real replay screenshot from a synthetic call. Its single **Start here** button links to the quickstart.
 - A GitHub Actions workflow for publishing tested Linux amd64 and arm64 Finchvox images to GitHub Container Registry.
@@ -68,6 +71,9 @@ This release merges the LiveKit insights fork into `main`, on top of upstream 0.
 - The LiveKit adapter no longer reads attribute names used before Agents 1.8, and no longer lists span names the SDK does not create (`stt_node`, `stt_request`, `execute_tool`, `room_io`).
 
 ### Fixed
+
+- Replay uses the LiveKit recording's actual start time when available. Transcript seeks also prefer the start of speech over the time the message was created.
+- `python -m finchvox.collector` starts the unified server instead of failing on import.
 
 - The zero-code LiveKit receiver saves recordings before replying, then attaches them by job ID when the trace arrives. This avoids losing a short call's recording while the SDK is waiting to flush its final spans.
 - When the LiveKit SDK sends a separate shutdown trace for the same job, Finchvox attaches the recording and matching logs to the call trace instead of leaving them queued.

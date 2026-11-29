@@ -49,6 +49,21 @@ def create_session_with_logs(data_dir: Path, session_id: str, spans: list, logs:
                 f.write("\n")
 
 
+def test_sessions_home_links_to_a_machine_readable_api_reference(client):
+    response = client.get("/")
+    assert '<a class="sessions-id-link" href="/openapi.json">' in response.text
+    assert '<link rel="service-desc" href="/openapi.json"' in response.text
+
+    paths = client.get("/openapi.json").json()["paths"]
+    assert "duration_ms" in paths["/api/sessions"]["get"]["description"]
+    metrics = paths["/api/sessions/{session_id}/metrics"]["get"]["description"]
+    assert "latency_ms" in metrics
+    assert "not zero" in metrics
+    trace = paths["/api/sessions/{session_id}/trace"]["get"]["description"]
+    assert "parent_span_id_hex" in trace
+    assert "#trace?span=" in trace
+
+
 class TestListSessionsEndpoint:
     def test_returns_empty_list_with_pagination_metadata_when_no_sessions(
         self, client, temp_data_dir

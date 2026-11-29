@@ -33,25 +33,16 @@ function conversationViewMixin() {
             return formatDuration(relativeMs);
         },
 
+        getMessageTimestamp(message) {
+            return message?.speech_start_time_unix_nano || message?.timestamp;
+        },
+
         seekToMessage(message) {
-            if (!message?.timestamp || !this.minTime) return;
-
-            const messageMs = Number(message.timestamp) / 1_000_000;
-
-            const player = this.getAudioPlayer();
-            if (player && this.duration) {
-                const isPlaying = player.isPlaying();
-                if (!isPlaying) {
-                    const audioTime = (messageMs - this.minTime) / 1000;
-                    const progress = audioTime / this.duration;
-                    player.seekTo(Math.max(0, Math.min(1, progress)));
-                    this.currentTime = audioTime;
-                }
-            }
-
-            this.hoverMarker.time = (messageMs - this.minTime) / 1000;
-            this.hoverMarker.source = 'conversation';
-            this.hoverMarker.visible = true;
+            const timestamp = this.getMessageTimestamp(message);
+            if (!timestamp) return;
+            const messageMs = Number(timestamp) / 1_000_000;
+            this.seekAudioToTimestamp(messageMs);
+            this.showAudioMarker(messageMs, 'conversation');
         },
 
         hideConversationMarker() {
