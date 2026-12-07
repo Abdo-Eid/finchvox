@@ -23,7 +23,14 @@ from livekit.protocol.metrics import MetricsRecordingHeader
 from loguru import logger
 from starlette.concurrency import run_in_threadpool
 
-from .audio_handler import AudioHandler, RecordingInUseError, RecordingTooLargeError
+from finchvox.session_lock import session_write_lock
+
+from .audio_handler import (
+    AudioHandler,
+    RecordingInUseError,
+    RecordingTooLargeError,
+    publish_livekit_report,
+)
 from .config import (
     ALLOWED_FINAL_AUDIO_FORMATS,
     MAX_FINAL_AUDIO_FILE_SIZE,
@@ -31,7 +38,7 @@ from .config import (
     get_session_dir,
 )
 from .livekit_job_logs import LiveKitJobLogs
-from .livekit_reports import resolve_livekit_trace_id
+from .livekit_reports import livekit_job_id, resolve_livekit_trace_id
 
 PENDING_CHECK_SECONDS = 30
 PENDING_MAX_AGE_SECONDS = 24 * 60 * 60
@@ -104,6 +111,8 @@ class LiveKitRecordingReceiver:
         self._enqueue_lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._worker_failed = False
+        self._failed_attachments: set[str] = set()
         self.job_logs = LiveKitJobLogs(audio_handler.data_dir, self.notify_trace_written)
 
     @asynccontextmanager
@@ -112,7 +121,9 @@ class LiveKitRecordingReceiver:
         await run_in_threadpool(self._discard_incomplete_uploads)
         stop = asyncio.Event()
         self._loop = asyncio.get_running_loop()
+        self._worker_failed = False
         worker = asyncio.create_task(self._reconcile_loop(stop))
+        worker.add_done_callback(self._log_worker_failure)
         try:
             yield
         finally:
@@ -120,6 +131,24 @@ class LiveKitRecordingReceiver:
             stop.set()
             self._wake.set()
             await worker
+
+    def _log_worker_failure(self, worker: asyncio.Task) -> None:
+        if not worker.cancelled() and (error := worker.exception()) is not None:
+            self._worker_failed = True
+            logger.opt(exception=error).error("LiveKit upload matching stopped")
+
+    def audio_attachment_status(self, spans: list[dict]) -> str | None:
+        job_ids = {job_id for span in spans if (job_id := livekit_job_id(span))}
+        if len(job_ids) != 1:
+            return None
+        key = hashlib.sha256(job_ids.pop().encode()).hexdigest()
+        if not any((self.pending_dir / key).glob("audio.*")):
+            return None
+        if self._worker_failed:
+            return "stopped"
+        if key in self._failed_attachments:
+            return "retrying"
+        return "pending"
 
     def notify_trace_written(self) -> None:
         """Wake attachment from either HTTP or gRPC's writer thread."""
@@ -211,6 +240,7 @@ class LiveKitRecordingReceiver:
                     try:
                         await self._attach(path)
                     except OSError:
+                        self._failed_attachments.add(path.name)
                         logger.exception(f"Could not attach pending LiveKit recording {path.name}")
             except OSError:
                 logger.exception("Could not list pending LiveKit recordings")
@@ -225,13 +255,16 @@ class LiveKitRecordingReceiver:
         # could remove the spool directory.
         if not report_file.exists():
             await run_in_threadpool(shutil.rmtree, path)
+            self._failed_attachments.discard(path.name)
             return
         try:
             report = json.loads(await run_in_threadpool(report_file.read_text, encoding="utf-8"))
-        except (UnicodeError, ValueError):
+        except (UnicodeError, ValueError, RecursionError):
+            self._failed_attachments.add(path.name)
             logger.exception(f"Invalid pending LiveKit report in {path.name}")
             return
         if not isinstance(report, dict) or not isinstance(report.get("job_id"), str):
+            self._failed_attachments.add(path.name)
             logger.error(f"Invalid pending LiveKit report in {path.name}")
             return
         trace_id = await run_in_threadpool(
@@ -243,16 +276,22 @@ class LiveKitRecordingReceiver:
                     f"Expiring LiveKit recording without a matching trace: {report['job_id']!r}"
                 )
                 await run_in_threadpool(shutil.rmtree, path)
+                self._failed_attachments.discard(path.name)
             return
         session_dir = get_session_dir(self.audio_handler.data_dir, trace_id)
-        audio = next(path.glob("audio.*"), None)
-        if audio is not None:
-            try:
-                await run_in_threadpool(
-                    self.audio_handler.install_final_recording, audio, session_dir / audio.name
-                )
-            except RecordingInUseError:
-                return  # Windows cannot replace a playing recording.
-        await run_in_threadpool(report_file.replace, session_dir / report_file.name)
-        await run_in_threadpool(shutil.rmtree, path)
+        try:
+            await run_in_threadpool(self._publish_upload, path, session_dir, report)
+        except RecordingInUseError:
+            self._failed_attachments.add(path.name)
+            return  # Windows cannot replace a playing recording.
+        self._failed_attachments.discard(path.name)
         logger.info(f"Attached LiveKit recording to trace {trace_id[:8]}...")
+
+    def _publish_upload(self, path: Path, session_dir: Path, report: dict) -> None:
+        with session_write_lock(session_dir):
+            if audio := next(path.glob("audio.*"), None):
+                self.audio_handler.install_final_recording(
+                    audio, session_dir / audio.name, report=report
+                )
+            publish_livekit_report(session_dir / "livekit_report.json", report)
+        shutil.rmtree(path)

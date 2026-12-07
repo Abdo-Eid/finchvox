@@ -44,7 +44,9 @@ Sessions contain transcripts, tool payloads and audio. Never commit real session
 
 ## Docs
 
-- `docs-site/` owns user setup and operations. `docs/` holds contributor and release guidance and links from the old user guides.
+- `docs-site/` owns user-facing setup, operations, and reference material. `docs/` holds contributor and release guidance and links from the old user guides.
+- Use [Developer Notes](docs/DEVELOPER_NOTES.md) for reusable engineering findings, investigation lessons, and tool or integration quirks without a better home. Organize by topic, link to evidence where it can be shared, and keep private trial records and call data out of the repository.
+- Before adding a developer note, check for an entry on the same topic. Update it in place when new evidence changes the conclusion, merge duplicates, and remove stale details. Keep older results only when they explain a decision or serve as a useful baseline; label them as historical and link to the evidence instead of copying the full report.
 - Update `CHANGELOG.md` and the relevant user guide for every user-visible change.
 - Update [Architecture](docs/ARCHITECTURE.md) if a change makes its data flow or boundaries inaccurate. Describe what the code does today, not planned work.
 - Keep docs true to the code: when you change behaviour, search the docs for the old behaviour.

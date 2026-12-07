@@ -23,9 +23,7 @@ def _session_needs_compression(
     session_dir: Path, min_inactive_threshold: float, max_inactive_threshold: float
 ) -> bool:
     audio_dir = session_dir / "audio"
-    audio_opus = session_dir / "audio.opus"
-
-    if audio_opus.exists() or not audio_dir.exists():
+    if not audio_dir.exists():
         return False
 
     chunks = list(audio_dir.glob("chunk_*.wav"))
@@ -49,7 +47,7 @@ def find_sessions_to_compress(
     return [
         session_dir.name
         for session_dir in sessions_dir.iterdir()
-        if session_dir.is_dir()
+        if not session_dir.name.startswith(".") and session_dir.is_dir()
         and _session_needs_compression(
             session_dir, min_inactive_threshold, max_inactive_threshold
         )

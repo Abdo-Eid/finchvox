@@ -111,7 +111,9 @@ class UnifiedServer:
             http_port=self.port,
             grpc_port=self.grpc_port,
         )
-        register_ui_routes(app, self.data_dir, self.max_upload_bytes, server_info)
+        register_ui_routes(
+            app, self.data_dir, self.max_upload_bytes, server_info, recordings=self.recordings
+        )
 
         # Register collector routes with /collector prefix
         register_collector_routes(app, self.audio_handler, prefix="/collector")

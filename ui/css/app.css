@@ -309,6 +309,8 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 1px solid 
 .trace-duration-col { display: flex; align-items: center; justify-content: flex-end; }
 .trace-label-button, .trace-duration-button { width: 100%; border: none; background: transparent; color: inherit; cursor: pointer; }
 .trace-label-button { display: flex; align-items: center; gap: 8px; text-align: left; padding-right: 10px; }
+.trace-label-cell { display: flex; align-items: center; gap: 8px; }
+.trace-label-cell .tree-toggle { border: 0; padding: 0; background: transparent; cursor: pointer; }
 .trace-duration-button { justify-content: flex-end; padding: 0 14px; color: rgba(255,255,255,.35); font: calc(12px * var(--text-scale)) ui-monospace, SFMono-Regular, Menlo, monospace; }
 .tree-toggle { width: 14px; flex: 0 0 14px; text-align: center; color: rgba(255,255,255,.28); font-size: 15px; }
 .span-status-dot { width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: var(--span-default); }

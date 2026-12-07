@@ -28,6 +28,7 @@ function sessionDetailApp() {
         duration: 0,
         audioStartMs: null,
         audioError: false,
+        audioErrorMessage: 'Audio unavailable',
 
         // Copy state
         spanCopied: false,
@@ -535,7 +536,27 @@ function sessionDetailApp() {
                 // V8 rejects superseded loads and loads aborted during teardown.
                 if (error.name !== 'AbortError' && this.getAudioPlayer() === player) {
                     this.audioError = true;
+                    await this.describeAudioError(player);
                 }
+            }
+        },
+
+        async describeAudioError(player) {
+            try {
+                const response = await fetch(`/api/sessions/${this.sessionId}/audio/status`);
+                if (!response.ok) return;
+                const status = await response.json();
+                if (this.getAudioPlayer() !== player || !this.audioError) return;
+                const labels = {
+                    pending: 'Recording waiting for a matching trace. Reload to check again.',
+                    retrying: 'Recording attachment failed. Finchvox will retry.',
+                    stopped: 'Recording attachment stopped. Check the server log.',
+                };
+                this.audioErrorMessage = labels[status.attachment_status]
+                    ?? (status.finalized || status.chunk_count
+                        ? 'Recording could not be played' : 'No recording available');
+            } catch {
+                // Keep the generic message if the status request also fails.
             }
         },
 
@@ -649,6 +670,9 @@ function sessionDetailApp() {
 
         handleKeydown(event) {
             if (this.$refs.deleteDialog?.open || this.isUserTyping()) return;
+            if (event.defaultPrevented || event.target?.closest?.(
+                'button, a[href], select, summary, [role="button"], [role="separator"], [contenteditable]'
+            )) return;
 
             if (this.selectedView === 'logs') {
                 if (this.handleLogsKeydown(event)) return;
@@ -1334,11 +1358,15 @@ function sessionDetailApp() {
                 return this.conversationMessages.map((message, index) => {
                     const span = this.getMessageSpan(message);
                     if (!span) return null;
-                    const style = this.getWaveformSpanStyle(span);
+                    const startMs = Number(this.getMessageTimestamp(message)) / 1_000_000;
+                    const style = this.getWaveformSpanStyle({
+                        startMs, endMs: startMs + span.durationMs,
+                    });
                     if (!style) return null;
                     return {
                         span_id_hex: `${span.span_id_hex}-${message.role}-${index}`,
                         span,
+                        message,
                         humanText: message.role === 'user' ? message.content : '',
                         botText: message.role === 'assistant' ? message.content : '',
                         style,
@@ -1609,9 +1637,12 @@ function sessionDetailApp() {
             });
 
             const result = [];
+            const seen = new Set([span.span_id_hex]);
             const stack = [...(byParent.get(span.span_id_hex) || [])];
             while (stack.length) {
                 const child = stack.shift();
+                if (seen.has(child.span_id_hex)) continue;
+                seen.add(child.span_id_hex);
                 if (this.hasException(child)) {
                     const errors = this.getSpanErrors(child);
                     result.push({
@@ -1740,7 +1771,9 @@ function sessionDetailApp() {
         expandToSpan(span) {
             if (!this.isSpanShownInTree(span)) this.showAllSpans = true;
             let currentSpanId = span.parent_span_id_hex;
-            while (currentSpanId) {
+            const seen = new Set([span.span_id_hex]);
+            while (currentSpanId && !seen.has(currentSpanId)) {
+                seen.add(currentSpanId);
                 const parent = this.spans.find(s => s.span_id_hex === currentSpanId);
                 if (!parent) break;
                 this.expandedSpanIds.add(parent.span_id_hex);

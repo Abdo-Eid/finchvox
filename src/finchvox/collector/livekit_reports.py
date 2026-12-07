@@ -4,6 +4,7 @@ import json
 import re
 from pathlib import Path
 
+from .audio_handler import publish_livekit_report
 from .config import get_session_dir
 
 # LiveKit can export these in a separate trace after the agent session ends.
@@ -13,10 +14,15 @@ _SHUTDOWN_SPANS = ("session_end_upload", "on_session_end", "job_shutdown", "room
 def _otel_attributes(span: dict) -> dict[str, object]:
     """Decode the small subset of OTLP JSON attributes needed for correlation."""
     decoded: dict[str, object] = {}
-    for attr in span.get("attributes", []) or []:
+    attributes = span.get("attributes")
+    if not isinstance(attributes, list):
+        return decoded
+    for attr in attributes:
+        if not isinstance(attr, dict):
+            continue
         key = attr.get("key")
-        value = attr.get("value") or {}
-        if not key:
+        value = attr.get("value")
+        if not isinstance(key, str) or not isinstance(value, dict):
             continue
         for value_key in (
             "string_value",
@@ -42,7 +48,9 @@ def livekit_report_identity(report: dict) -> tuple[str | None, str | None, str |
     )
 
 
-def livekit_job_id(record: dict) -> str | None:
+def livekit_job_id(record: object) -> str | None:
+    if not isinstance(record, dict):
+        return None
     attrs = _otel_attributes(record)
     job_id = attrs.get("job_id") or attrs.get("lk.job_id")
     return job_id if isinstance(job_id, str) and job_id else None
@@ -60,7 +68,7 @@ def resolve_livekit_trace_id(
     Exact job matching ignores shutdown-only traces and declines ambiguous matches.
     """
     job_id, room_id, room_name = livekit_report_identity(report)
-    if exact_job:
+    if exact_job or job_id:
         room_id = room_name = None
     if not any((job_id, room_id, room_name)):
         return None
@@ -84,7 +92,7 @@ def resolve_livekit_trace_id(
                         continue
                     try:
                         span = json.loads(line)
-                    except json.JSONDecodeError:
+                    except (json.JSONDecodeError, RecursionError):
                         continue
                     if not isinstance(span, dict):
                         continue
@@ -106,9 +114,13 @@ def resolve_livekit_trace_id(
             continue
 
         if score:
-            if exact_job and best is not None:
+            try:
+                modified = trace_file.stat().st_mtime
+            except OSError:
+                continue
+            if job_id and best is not None:
                 return None  # More than one trace claims the job.
-            candidate = (score, trace_file.stat().st_mtime, session_dir.name)
+            candidate = (score, modified, session_dir.name)
             if best is None or candidate > best:
                 best = candidate
 
@@ -117,7 +129,6 @@ def resolve_livekit_trace_id(
 
 def store_livekit_report(data_dir: Path, trace_id: str, report: dict) -> Path:
     session_dir = get_session_dir(data_dir, trace_id)
-    session_dir.mkdir(parents=True, exist_ok=True)
     destination = session_dir / "livekit_report.json"
-    destination.write_text(json.dumps(report, indent=2))
+    publish_livekit_report(destination, report)
     return destination

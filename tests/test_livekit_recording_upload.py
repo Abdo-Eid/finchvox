@@ -4,6 +4,7 @@ and the audio."""
 
 import json
 import time
+from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
@@ -59,8 +60,10 @@ def write_span(unified, job_id=JOB_ID, *, trace_id=TRACE_ID, name="agent_session
     unified.span_writer.write_span(span, ResourceSpans(), ScopeSpans())
 
 
-def header(job_id=JOB_ID) -> bytes:
+def header(job_id=JOB_ID, *, audio_start=None) -> bytes:
     summary = {"job_id": job_id, "room_id": "RM_1", "room": "test-room", "usage": []}
+    if audio_start is not None:
+        summary["audio_recording_started_at"] = audio_start
     return MetricsRecordingHeader(
         room_id="RM_1", job_id=job_id, duration=8000, session_summary=json.dumps(summary)
     ).SerializeToString()
@@ -101,6 +104,40 @@ def test_without_transcript_or_audio_only_the_report_is_stored(server):
     assert not (session_dir / "audio.ogg").exists()
 
 
+def test_redirected_replacement_keeps_the_start_until_audio_is_published(server, monkeypatch):
+    unified, client, session_dir = server
+    write_span(unified)
+    (session_dir / "audio.ogg").write_bytes(b"original")
+    (session_dir / "livekit_report.json").write_text(
+        json.dumps({"audio_recording_started_at": 100}), encoding="utf-8"
+    )
+    attempted = Event()
+    retry_allowed = Event()
+    publish = unified.audio_handler._publish_recording
+
+    def replace(staged, destination):
+        if not retry_allowed.is_set():
+            attempted.set()
+            raise PermissionError("recording is in use")
+        publish(staged, destination)
+
+    monkeypatch.setattr(type(unified.audio_handler), "_publish_recording", staticmethod(replace))
+    trace = f"/api/sessions/{TRACE_ID}/trace"
+    assert upload(client, header_bytes=header(audio_start=105)).status_code == 202
+    assert attempted.wait(timeout=3)
+    assert client.get(trace).json()["audio_start_time_unix_nano"] == 100_000_000_000
+    assert (session_dir / "audio.ogg").read_bytes() == b"original"
+
+    retry_allowed.set()
+    pending = unified.data_dir / livekit_recording.PENDING_DIRECTORY
+    deadline = time.monotonic() + 3
+    while any(pending.iterdir()) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not any(pending.iterdir())
+    assert (session_dir / "audio.ogg").read_bytes() == AUDIO
+    assert client.get(trace).json()["audio_start_time_unix_nano"] == 105_000_000_000
+
+
 def test_a_recording_is_acknowledged_before_the_sdk_flushes_its_trace(server):
     unified, client, session_dir = server
 
@@ -134,6 +171,58 @@ def test_two_call_traces_with_the_same_job_are_still_ambiguous(server):
     write_span(unified, trace_id=OTHER_TRACE_ID)
 
     assert resolve_livekit_trace_id(unified.data_dir, {"job_id": JOB_ID}, exact_job=True) is None
+
+
+def test_audio_status_distinguishes_missing_pending_retrying_and_attached(server, monkeypatch):
+    unified, client, session_dir = server
+    write_span(unified)
+    write_span(unified, trace_id=OTHER_TRACE_ID)
+    status = f"/api/sessions/{TRACE_ID}/audio/status"
+    assert "attachment_status" not in client.get(status).json()
+    assert upload(client, header_bytes=header("AJ_unrelated")).status_code == 202
+    assert "attachment_status" not in client.get(status).json()
+    assert upload(client).status_code == 202
+    assert client.get(status).json()["attachment_status"] == "pending"
+
+    attempted = Event()
+    retry_allowed = Event()
+    publish = unified.audio_handler._publish_recording
+
+    def replace(staged, destination):
+        if not retry_allowed.is_set():
+            attempted.set()
+            raise PermissionError("recording is in use")
+        publish(staged, destination)
+
+    monkeypatch.setattr(type(unified.audio_handler), "_publish_recording", staticmethod(replace))
+    assert client.delete(f"/api/sessions/{OTHER_TRACE_ID}").status_code == 204
+    assert attempted.wait(timeout=3)
+    deadline = time.monotonic() + 3
+    while client.get(status).json().get("attachment_status") != "retrying":
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    retry_allowed.set()
+    wait_for(session_dir / "livekit_report.json")
+    assert client.get(status).json() == {
+        "finalized": True,
+        "format": "ogg",
+        "size_bytes": len(AUDIO),
+        "last_modified": (session_dir / "audio.ogg").stat().st_mtime,
+    }
+
+
+def test_malformed_trace_does_not_block_attachment_to_another_call(server):
+    unified, client, session_dir = server
+    damaged = get_session_dir(unified.data_dir, OTHER_TRACE_ID)
+    damaged.mkdir(parents=True)
+    (damaged / f"trace_{OTHER_TRACE_ID}.jsonl").write_text(
+        json.dumps({"name": "agent_session", "attributes": [7]}) + "\n",
+        encoding="utf-8",
+    )
+
+    assert upload(client).status_code == 202
+    write_span(unified)
+    assert wait_for(session_dir / "audio.ogg").read_bytes() == AUDIO
 
 
 def test_same_room_is_not_a_match_for_a_different_job(server):

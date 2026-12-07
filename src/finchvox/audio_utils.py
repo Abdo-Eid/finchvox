@@ -67,7 +67,9 @@ def combine_chunks_to_temp_file(chunks: list[tuple[int, Path]]) -> Path:
     return tmp_path
 
 
-def combine_chunks(chunks: list[tuple[int, Path]], output_file: Path) -> None:
+def combine_chunks(
+    chunks: list[tuple[int, Path]], output_file: Path, *, require_matching_format: bool = False
+) -> None:
     """
     Combine audio chunks into a single WAV file.
 
@@ -109,6 +111,8 @@ def combine_chunks(chunks: list[tuple[int, Path]], output_file: Path) -> None:
                     or in_wf.getnchannels() != num_channels
                     or in_wf.getsampwidth() != sample_width
                 ):
+                    if require_matching_format:
+                        raise wave.Error(f"Chunk {chunk_num} has different audio parameters")
                     logger.warning(
                         f"Chunk {chunk_num} has different audio parameters, skipping"
                     )

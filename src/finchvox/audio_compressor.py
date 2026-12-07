@@ -1,16 +1,18 @@
 import shutil
 import subprocess
+import tempfile
 import wave
 from pathlib import Path
 
 from loguru import logger
 
-from finchvox.audio_utils import combine_chunks, find_chunks
+from finchvox.audio_utils import combine_chunks, find_chunks, find_finalized_audio
 from finchvox.collector.config import (
     get_session_audio_dir,
     get_session_dir,
     get_sessions_base_dir,
 )
+from finchvox.session_lock import session_write_lock
 
 
 def ffmpeg_available() -> bool:
@@ -39,7 +41,7 @@ def check_ffmpeg_available() -> bool:
     return _FFMPEG_AVAILABLE
 
 
-def compress_to_opus(input_wav: Path, output_opus: Path) -> bool:
+def compress_to_opus(input_wav: Path, output_opus: Path, previous: Path | None = None) -> bool:
     """Compress to Opus, creating output_opus only once it is complete.
 
     Playback and the scheduler both treat audio.opus as a finished recording, so
@@ -48,13 +50,18 @@ def compress_to_opus(input_wav: Path, output_opus: Path) -> bool:
     prefix marks it as work in progress, which session downloads leave out.
     """
     partial_opus = output_opus.with_name(f".{output_opus.stem}.partial.opus")
+    inputs = ["-i", str(input_wav)]
+    if previous is not None:
+        inputs = [
+            "-i", str(previous), *inputs,
+            "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1",
+        ]
     try:
         subprocess.run(
             [
                 "ffmpeg",
                 "-y",
-                "-i",
-                str(input_wav),
+                *inputs,
                 "-c:a",
                 "libopus",
                 "-b:a",
@@ -84,15 +91,22 @@ class AudioCompressor:
         session_dir = get_session_dir(self.data_dir, session_id)
         audio_dir = get_session_audio_dir(self.data_dir, session_id)
 
-        if not audio_dir.exists():
-            logger.debug(f"No audio directory for session {session_id[:8]}...")
-            return True
-
-        chunks = find_chunks(get_sessions_base_dir(self.data_dir), session_id)
-        if not chunks:
-            logger.debug(f"No audio chunks found for session {session_id[:8]}...")
-            shutil.rmtree(audio_dir, ignore_errors=True)
-            return True
+        sessions_dir = get_sessions_base_dir(self.data_dir)
+        output_opus = session_dir / "audio.opus"
+        lock = session_write_lock(session_dir)
+        with lock:
+            chunks = find_chunks(sessions_dir, session_id)
+            if not chunks:
+                shutil.rmtree(audio_dir, ignore_errors=True)
+                return True
+            previous = find_finalized_audio(session_dir)
+            if previous is not None and (
+                previous != output_opus or (session_dir / "livekit_report.json").exists()
+            ):
+                return False
+            snapshot = self._snapshot(session_dir, chunks, previous)
+            if snapshot is None:
+                return False
 
         if not check_ffmpeg_available():
             logger.debug(
@@ -104,23 +118,60 @@ class AudioCompressor:
             f"Compressing audio for session {session_id[:8]}... ({len(chunks)} chunks)"
         )
 
-        merged_wav = session_dir / ".audio_merged.wav"
-        try:
-            combine_chunks(chunks, merged_wav)
-        except (OSError, wave.Error, EOFError) as e:
-            logger.exception(f"Failed to merge audio chunks: {e}")
-            merged_wav.unlink(missing_ok=True)
-            return False
+        with tempfile.TemporaryDirectory(dir=sessions_dir, prefix=".compress-") as staging:
+            merged_wav = Path(staging) / "merged.wav"
+            staged_opus = Path(staging) / "audio.opus"
+            try:
+                combine_chunks(chunks, merged_wav, require_matching_format=True)
+            except (OSError, wave.Error, EOFError):
+                logger.exception("Could not merge audio chunks")
+                return False
+            if not compress_to_opus(merged_wav, staged_opus, previous):
+                return False
+            with lock:
+                current_chunks = find_chunks(sessions_dir, session_id)
+                current_audio = find_finalized_audio(session_dir)
+                if snapshot != self._snapshot(session_dir, current_chunks, current_audio):
+                    logger.info(f"Audio changed during compression for {session_id[:8]}; retrying later")
+                    return False
+                if not self._publish(staged_opus, audio_dir, output_opus):
+                    return False
+                (session_dir / ".audio.partial.opus").unlink(missing_ok=True)
+        logger.info(f"Audio compressed for session {session_id[:8]}...")
+        return True
 
-        output_opus = session_dir / "audio.opus"
-        if compress_to_opus(merged_wav, output_opus):
-            merged_wav.unlink()
-            shutil.rmtree(audio_dir)
-            logger.info(f"Audio compressed for session {session_id[:8]}...")
-            return True
-        else:
-            merged_wav.unlink(missing_ok=True)
-            logger.warning(
-                f"Compression failed, keeping chunks for {session_id[:8]}..."
-            )
+    @staticmethod
+    def _snapshot(session_dir: Path, chunks: list[tuple[int, Path]], previous: Path | None):
+        paths = [path for _, path in chunks]
+        if previous is not None:
+            paths.append(previous)
+        try:
+            files = []
+            for path in paths:
+                stat = path.stat()
+                files.append((path, stat.st_ino, stat.st_mtime_ns, stat.st_size))
+            return session_dir.stat().st_ino, files
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def _publish(staged_opus: Path, audio_dir: Path, output_opus: Path) -> bool:
+        backup = Path(tempfile.mkdtemp(dir=audio_dir.parent, prefix=".chunk-backup-"))
+        chunks = backup / "audio"
+        try:
+            audio_dir.replace(chunks)
+            staged_opus.replace(output_opus)
+        except OSError:
+            if chunks.exists():
+                try:
+                    chunks.replace(audio_dir)
+                except OSError:
+                    logger.exception(f"Could not restore audio chunks; backup kept at {backup}")
+                    return False
+            logger.exception(f"Could not publish compressed audio for {output_opus.parent.name}")
             return False
+        finally:
+            if not chunks.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+        shutil.rmtree(backup, ignore_errors=True)
+        return True

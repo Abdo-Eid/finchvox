@@ -8,6 +8,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from finchvox import audio_compressor
 from finchvox.audio_compressor import (
     AudioCompressor,
     check_ffmpeg_available,
@@ -104,6 +105,40 @@ class TestAudioCompressor:
         session_dir = sessions_dir / session_with_chunks
         assert (session_dir / "audio.opus").exists()
         assert not (session_dir / "audio").exists()
+
+    def test_retry_and_next_pass_include_late_audio(
+        self, temp_data_dir, session_with_chunks, create_wav_file, monkeypatch
+    ):
+        if not ffmpeg_available():
+            pytest.skip("ffmpeg not available")
+        session_dir = temp_data_dir / "sessions" / session_with_chunks
+        audio_dir = session_dir / "audio"
+        opus = session_dir / "audio.opus"
+        compressor = AudioCompressor(temp_data_dir)
+
+        def encode_while_a_chunk_arrives(*args):
+            success = compress_to_opus(*args)
+            create_wav_file(audio_dir / "chunk_0003.wav", duration_seconds=0.5)
+            return success
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(audio_compressor, "compress_to_opus", encode_while_a_chunk_arrives)
+            assert not compressor.compress(session_with_chunks)
+        assert len(list(audio_dir.glob("chunk_*.wav"))) == 4
+        assert not opus.exists()
+
+        assert compressor.compress(session_with_chunks)
+        assert not audio_dir.exists()
+        audio_dir.mkdir()
+        create_wav_file(audio_dir / "chunk_0004.wav", duration_seconds=0.5)
+        assert compressor.compress(session_with_chunks)
+        assert not audio_dir.exists()
+
+        pcm = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(opus), "-ac", "1", "-ar", "8000", "-f", "s16le", "-"],
+            capture_output=True, check=True,
+        ).stdout
+        assert len(pcm) / 16_000 == pytest.approx(2.5, abs=0.03)
 
 
 class TestPartialAudioIsNeverPublished:

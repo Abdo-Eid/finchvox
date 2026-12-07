@@ -39,8 +39,8 @@ def test_report_messages_preserve_metrics_and_pair_span_ids():
         }
     }
     trace_messages = [
-        {"role": "user", "span_ids": ["user-turn"]},
-        {"role": "assistant", "span_ids": ["agent-turn", "llm"]},
+        {"role": "user", "content": "Hello", "span_ids": ["user-turn"]},
+        {"role": "assistant", "content": "Hi there", "span_ids": ["agent-turn", "llm"]},
     ]
 
     messages = report_messages(report, trace_messages)
@@ -54,6 +54,9 @@ def test_report_messages_preserve_metrics_and_pair_span_ids():
     assert "speech_start_time_unix_nano" not in messages[1]
     assert messages[1]["metrics"]["llm_node_ttft"] == 0.41
     assert messages[1]["span_ids"] == ["agent-turn", "llm"]
+
+    assert report_messages(report, trace_messages[1:])[0]["span_ids"] == []
+    assert report_messages(report, trace_messages + trace_messages)[1]["span_ids"] == []
 
 
 def test_report_events_combine_tool_output_and_handoff():

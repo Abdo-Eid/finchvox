@@ -105,7 +105,7 @@
                             <div class="global-playhead" :style="getPlayheadStyle()"></div>
                         </div>
                         <div x-show="audioError" x-cloak class="absolute inset-0 z-10 flex items-center justify-center gap-2 text-[13px] text-white/45 theme-overlay">
-                            <span class="text-amber-300">Audio unavailable</span>
+                            <span class="text-amber-300" x-text="audioErrorMessage"></span>
                             <span>— traces, transcript and logs remain usable.</span>
                         </div>
                     </div>
@@ -114,16 +114,18 @@
                         <template x-for="chunk in getTurnChunks()" :key="chunk.span_id_hex + '-u'">
                             <button x-show="chunk.humanText" class="chunk-pill chunk-pill-user"
                                     :style="`left:${chunk.style.left};max-width:${chunk.style.width}`"
-                                    @mouseenter="highlightSpanFromChunk(chunk.span)" @mouseleave="unhighlightSpanFromChunk()"
-                                    @click="handleChunkClick(chunk.span)" x-text="chunk.humanText"></button>
+                                    @mouseenter="chunk.message ? showAudioMarker(Number(getMessageTimestamp(chunk.message)) / 1_000_000, 'conversation') : highlightSpanFromChunk(chunk.span)"
+                                    @mouseleave="hideConversationMarker(); unhighlightSpanFromChunk()"
+                                    @click="chunk.message ? selectConversationMessage(chunk.message) : handleChunkClick(chunk.span)" x-text="chunk.humanText"></button>
                         </template>
                     </div>
                     <div class="chunk-rail" x-show="getTurnChunks().length > 0">
                         <template x-for="chunk in getTurnChunks()" :key="chunk.span_id_hex + '-a'">
                             <button x-show="chunk.botText" class="chunk-pill chunk-pill-agent"
                                     :style="`left:${chunk.style.left};max-width:${chunk.style.width}`"
-                                    @mouseenter="highlightSpanFromChunk(chunk.span)" @mouseleave="unhighlightSpanFromChunk()"
-                                    @click="handleChunkClick(chunk.span)" x-text="chunk.botText"></button>
+                                    @mouseenter="chunk.message ? showAudioMarker(Number(getMessageTimestamp(chunk.message)) / 1_000_000, 'conversation') : highlightSpanFromChunk(chunk.span)"
+                                    @mouseleave="hideConversationMarker(); unhighlightSpanFromChunk()"
+                                    @click="chunk.message ? selectConversationMessage(chunk.message) : handleChunkClick(chunk.span)" x-text="chunk.botText"></button>
                         </template>
                     </div>
                 </div>
@@ -227,17 +229,21 @@
                     <div class="trace-data-row" :class="[getTraceRowClass(span), selectedSpan?.span_id_hex === span.span_id_hex ? 'selected' : '']"
                          :data-span-id="span.span_id_hex"
                          @mouseenter="highlightSpan(span)" @mouseleave="unhighlightSpan()">
-                        <button class="trace-name-col trace-label-button" @click="selectSpan(span, true)" :style="`padding-left:${14 + (span.depth || 0) * 18}px`">
-                            <span class="tree-toggle" @click.stop="toggleSpanExpansion(span)"
-                                  :class="[span.childCount ? '' : 'invisible', expandedSpanIds.has(span.span_id_hex) ? 'expanded' : '']">
-                                <svg class="icon" aria-hidden="true"><use href="/images/icons.svg#chevron-right"/></svg>
-                            </span>
-                            <span class="span-status-dot" :class="hasException(span) ? 'error' : (span._normalized?.category || 'other')"></span>
-                            <span class="min-w-0">
-                                <span class="block truncate text-white/80" x-text="getSpanDisplayName(span)"></span>
-                                <span x-show="getSpanSubtitle(span)" class="block truncate text-[12px] text-white/30 mt-0.5" x-text="getSpanSubtitle(span)"></span>
-                            </span>
-                        </button>
+                         <div class="trace-name-col trace-label-cell" :style="`padding-left:${14 + (span.depth || 0) * 18}px`">
+                             <button type="button" class="tree-toggle" @click="toggleSpanExpansion(span)"
+                                     :aria-expanded="expandedSpanIds.has(span.span_id_hex)"
+                                     :aria-label="`${expandedSpanIds.has(span.span_id_hex) ? 'Collapse' : 'Expand'} ${getSpanDisplayName(span)}`"
+                                     :class="[span.childCount ? '' : 'invisible', expandedSpanIds.has(span.span_id_hex) ? 'expanded' : '']">
+                                 <svg class="icon" aria-hidden="true"><use href="/images/icons.svg#chevron-right"/></svg>
+                             </button>
+                             <button class="trace-label-button" @click="selectSpan(span, true)">
+                                 <span class="span-status-dot" :class="hasException(span) ? 'error' : (span._normalized?.category || 'other')"></span>
+                                 <span class="min-w-0">
+                                     <span class="block truncate text-white/80" x-text="getSpanDisplayName(span)"></span>
+                                     <span x-show="getSpanSubtitle(span)" class="block truncate text-[12px] text-white/30 mt-0.5" x-text="getSpanSubtitle(span)"></span>
+                                 </span>
+                             </button>
+                         </div>
                         <div class="trace-track-col trace-track" @click="selectSpan(span, true)">
                             <div class="trace-grid-line trace-grid-25"></div><div class="trace-grid-line trace-grid-50"></div><div class="trace-grid-line trace-grid-75"></div>
                             <div class="trace-playhead" :style="getTracePlayheadStyle()"></div>
@@ -267,14 +273,20 @@
                     </template>
                 </div>
             </div>
+            <div class="logs-toolbar" x-show="logs.length > 0 && logs.length < logsTotalCount">
+                <span aria-live="polite" x-text="`Loaded ${logs.length} of ${logsTotalCount} logs. Search covers loaded logs.`"></span>
+                <button type="button" class="chrome-button" :disabled="logsLoading"
+                        @click="loadLogs(logsLimit + 1000)">Load more logs</button>
+            </div>
             <div x-show="logsLoading" class="empty-state">Loading logs…</div>
             <div x-show="!logsLoading && logs.length === 0" class="empty-state">No correlated logs for this session.</div>
-            <div class="overflow-auto" x-show="!logsLoading && getFilteredLogs().length > 0">
+            <div class="overflow-auto" tabindex="0" role="region"
+                 aria-label="Log results" x-show="!logsLoading && getFilteredLogs().length > 0">
                 <table class="insights-log-table">
                     <thead><tr><th class="w-[110px]">Time</th><th class="w-[85px]">Level</th><th class="w-[190px] log-logger-col">Logger</th><th>Message</th></tr></thead>
                     <tbody>
                     <template x-for="(log, index) in getFilteredLogs()" :key="`${log.time_unix_nano}-${index}`">
-                        <tr :data-log-index="index" @click="selectLog(log, index)" @mouseenter="highlightLog(log)" @mouseleave="unhighlightLog()"
+                        <tr :data-log-index="index" @click="selectLog(log)" @mouseenter="highlightLog(log)" @mouseleave="unhighlightLog()"
                             :class="selectedLog === log ? 'selected' : ''">
                             <td class="font-mono text-white/35" x-text="formatLogRelativeTime(log.time_unix_nano)"></td>
                             <td class="font-mono" :class="getLogLevelClass(log.severity_text)" x-text="log.severity_text || 'INFO'"></td>

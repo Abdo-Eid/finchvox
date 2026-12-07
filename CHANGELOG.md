@@ -72,6 +72,17 @@ This release merges the LiveKit insights fork into `main`, on top of upstream 0.
 
 ### Fixed
 
+- The LiveKit Python uploader stops waiting for an unresponsive collector instead of letting the default HTTP timeout delay session shutdown.
+- Replay distinguishes a redirected recording still waiting to attach from one that is unavailable. A Pipecat chunk arriving during or after compression is kept for the next pass.
+- A replacement LiveKit report no longer changes the existing recording's playback start when the replacement audio upload fails.
+- Session imports coordinate publication with incoming collector writes so a trace append cannot recreate the session folder mid-replacement.
+- Documented how to find a measured reply and its trace step through the local API, clarified API access, and corrected the combined text limit for session imports.
+- A LiveKit Python upload with a job ID attaches only to a unique matching job, even if an older call shares the room. The redirected upload matcher tolerates malformed saved attributes.
+- Failed ZIP rollback keeps a recoverable backup. A failed cross-format recording replacement restores the previous file when possible and preserves its backup otherwise.
+- Replay avoids linking report messages to unrelated trace steps by position. Linked waveform labels and transcript rows use the same message time. A damaged parent relationship no longer traps the conversation and metrics readers in a loop.
+- The Logs tab shows when only part of the session is loaded and lets you load more. Keyboard navigation follows the filtered rows, and focused buttons keep their native shortcuts.
+- The LiveKit Python shutdown hook sends queued telemetry off the agent's event loop and stops waiting after ten seconds per flush. Pipecat reserves audio chunk numbers before sending.
+- Clarified that LiveKit Cloud redaction does not mask audio or transcripts in Finchvox replays or exported sessions.
 - Replay uses the LiveKit recording's actual start time when available. Transcript seeks also prefer the start of speech over the time the message was created.
 - `python -m finchvox.collector` starts the unified server instead of failing on import.
 

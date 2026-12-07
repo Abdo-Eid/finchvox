@@ -6,6 +6,7 @@ from google.protobuf.json_format import MessageToDict, SerializeToJsonError
 from loguru import logger
 
 from finchvox.collector.config import get_session_dir
+from finchvox.session_lock import session_write_lock
 
 
 class SpanWriter:
@@ -28,23 +29,18 @@ class SpanWriter:
             trace_id_hex = span.trace_id.hex()
 
             session_dir = get_session_dir(self.data_dir, trace_id_hex)
-            session_dir.mkdir(parents=True, exist_ok=True)
-
             span_dict = self._convert_span_to_dict(span, resource_spans, scope_spans)
 
             trace_file = session_dir / f"trace_{trace_id_hex}.jsonl"
 
-            is_new_session = not trace_file.exists()
-
-            if is_new_session:
-                span_name = span.name if span.name else "UNKNOWN"
-                logger.info(
-                    f"New session {trace_id_hex} - first span type: {span_name}"
-                )
-
-            with trace_file.open("a") as f:
-                json.dump(span_dict, f)
-                f.write("\n")
+            with session_write_lock(session_dir):
+                session_dir.mkdir(parents=True, exist_ok=True)
+                if not trace_file.exists():
+                    span_name = span.name if span.name else "UNKNOWN"
+                    logger.info(f"New session {trace_id_hex} - first span type: {span_name}")
+                with trace_file.open("a") as f:
+                    json.dump(span_dict, f)
+                    f.write("\n")
 
             logger.debug(f"Wrote span {span.span_id.hex()} to {trace_file}")
         except (OSError, SerializeToJsonError, TypeError, ValueError) as e:

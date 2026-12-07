@@ -13,9 +13,9 @@ Pass these to `finchvox start`, or run `finchvox start --help` for the installed
 | `--port` | `3000` | HTTP port for the UI and uploads |
 | `--grpc-port` | `4317` | Port for OpenTelemetry traces and logs from the Python integration |
 | `--data-dir` | `~/.finchvox` | Where sessions are saved |
-| `--max-upload-mb` | `1024` | Maximum session zip size for UI imports, in MB |
+| `--max-upload-mb` | `1024` | Maximum HTTP request size for UI session imports, including the zip, in MB |
 
-The session import also limits the unzipped files to 10× the configured zip limit in total. Each JSON or JSONL file is limited to ¼ of the zip limit because the app reads it into memory. These limits are for importing a saved session, not for LiveKit uploads from an agent.
+The session import also limits the unzipped files to 10× the configured limit in total. All unzipped JSON and JSONL files combined are limited to ¼ of the configured limit because the app reads session data into memory. These limits are for importing a saved session, not for LiveKit uploads from an agent.
 
 For example, use a project-local data directory and move the UI and HTTP collector to port `3100`:
 

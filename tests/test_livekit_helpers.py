@@ -129,6 +129,40 @@ def test_other_errors_are_not_retried(tmp_path, monkeypatch, status):
     assert len(received) == 1
 
 
+def test_report_upload_times_out_when_collector_never_replies(monkeypatch):
+    from finchvox import livekit as livekit_module
+
+    monkeypatch.setattr(
+        livekit_module, "_UPLOAD_TIMEOUT", aiohttp.ClientTimeout(sock_read=0.05)
+    )
+
+    async def run():
+        received = asyncio.Event()
+        closed = asyncio.Event()
+
+        async def accept_without_reply(reader, writer):
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                received.set()
+                await reader.read()
+            finally:
+                writer.close()
+                closed.set()
+
+        server = await asyncio.start_server(accept_without_reply, "127.0.0.1", 0)
+        async with server:
+            port = server.sockets[0].getsockname()[1]
+            with pytest.raises(aiohttp.SocketTimeoutError):
+                async with asyncio.timeout(3):
+                    await livekit_module.upload_session_artifacts(
+                        report={"job_id": "AJ_synthetic"}, endpoint=f"http://127.0.0.1:{port}"
+                    )
+            assert received.is_set()
+            await asyncio.wait_for(closed.wait(), timeout=3)
+
+    asyncio.run(run())
+
+
 def test_retry_budget_fits_inside_livekits_on_session_end_limit():
     """upload_session_artifacts is meant to run in on_session_end."""
     from livekit.agents.worker import WorkerOptions

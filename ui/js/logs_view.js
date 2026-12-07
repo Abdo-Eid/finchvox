@@ -4,7 +4,7 @@ function logsViewMixin() {
         selectedView: 'conversation',
         logs: [],
         selectedLog: null,
-        highlightedLogIndex: -1,
+        highlightedLog: null,
         isLogPanelOpen: false,
         logsLoading: false,
         logsTotalCount: 0,
@@ -37,8 +37,8 @@ function logsViewMixin() {
                 'ArrowDown': () => this.navigateLog(1),
                 'Escape': () => this.isLogPanelOpen && this.closeLogPanel(),
                 'Enter': () => {
-                    if (this.highlightedLogIndex >= 0) {
-                        this.selectLog(this.logs[this.highlightedLogIndex], this.highlightedLogIndex);
+                    if (this.getFilteredLogs().includes(this.highlightedLog)) {
+                        this.selectLog(this.highlightedLog);
                     }
                 }
             };
@@ -76,17 +76,20 @@ function logsViewMixin() {
             }
         },
 
-        async loadLogs() {
+        async loadLogs(limit = this.logsLimit) {
             this.logsLoading = true;
 
             try {
-                const response = await fetch(`/api/sessions/${this.sessionId}/logs?limit=${this.logsLimit}`);
+                const response = await fetch(`/api/sessions/${this.sessionId}/logs?limit=${limit}`);
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
                 const data = await response.json();
                 this.logs = data.logs;
+                this.logsLimit = data.limit;
                 this.logsTotalCount = data.total_count;
                 this.traceStartTime = data.trace_start_time;
+                this.highlightedLog = null;
+                this.closeLogPanel();
             } catch (error) {
                 console.error('Failed to load logs:', error);
             } finally {
@@ -94,9 +97,9 @@ function logsViewMixin() {
             }
         },
 
-        selectLog(log, index) {
+        selectLog(log) {
             this.selectedLog = log;
-            this.highlightedLogIndex = index;
+            this.highlightedLog = log;
             this.isLogPanelOpen = true;
             this.seekToLog(log);
         },
@@ -216,21 +219,19 @@ function logsViewMixin() {
         },
 
         navigateLog(direction) {
-            if (this.logs.length === 0) return;
+            const visible = this.getFilteredLogs();
+            if (visible.length === 0) return;
 
             const panelWasOpen = this.isLogPanelOpen;
-            let targetIndex;
+            const currentIndex = visible.indexOf(this.highlightedLog);
+            const targetIndex = currentIndex === -1
+                ? (direction === 1 ? 0 : visible.length - 1)
+                : currentIndex + direction;
+            if (targetIndex < 0 || targetIndex >= visible.length) return;
 
-            if (this.highlightedLogIndex === -1) {
-                targetIndex = direction === 1 ? 0 : this.logs.length - 1;
-            } else {
-                targetIndex = this.highlightedLogIndex + direction;
-                if (targetIndex < 0 || targetIndex >= this.logs.length) return;
-            }
-
-            this.highlightedLogIndex = targetIndex;
+            this.highlightedLog = visible[targetIndex];
             if (panelWasOpen) {
-                this.selectedLog = this.logs[targetIndex];
+                this.selectedLog = this.highlightedLog;
             }
 
             this.scrollLogIntoView(targetIndex);

@@ -10,6 +10,7 @@ single playhead.
 from __future__ import annotations
 
 import json
+from collections import Counter, defaultdict
 from datetime import datetime
 from math import isfinite
 from pathlib import Path
@@ -99,29 +100,17 @@ def _chat_items(report: dict[str, Any]) -> list[dict[str, Any]]:
 def _pair_span_ids(
     report_messages: list[dict[str, Any]], trace_messages: list[dict[str, Any]]
 ) -> None:
-    """Pair report messages with OTel-derived messages by role and order.
-
-    A SessionReport has the best transcript/timing data, while the span-derived
-    messages know which waterfall spans should open in the inspector. Pairing
-    them preserves both without relying on fragile text equality.
-    """
-    queues: dict[str, list[dict[str, Any]]] = {"user": [], "assistant": []}
+    """Link only text that occurs once for that speaker in each stream."""
+    matches = defaultdict(list)
     for message in trace_messages:
-        role = message.get("role")
-        if role in queues:
-            queues[role].append(message)
-
-    indices = {"user": 0, "assistant": 0}
+        if content := message.get("content"):
+            matches[message.get("role"), content].append(message)
+    counts = Counter((message["role"], message["content"]) for message in report_messages)
     for message in report_messages:
-        role = message.get("role")
-        if role not in queues:
-            continue
-        index = indices[role]
-        if index >= len(queues[role]):
-            continue
-        trace_message = queues[role][index]
-        indices[role] += 1
-        message["span_ids"] = list(trace_message.get("span_ids") or [])
+        key = (message["role"], message["content"])
+        candidates = matches.get(key, [])
+        if counts[key] == len(candidates) == 1:
+            message["span_ids"] = list(candidates[0].get("span_ids") or [])
 
 
 def report_messages(

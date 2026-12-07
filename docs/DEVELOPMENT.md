@@ -48,6 +48,8 @@ uv run --with watchfiles watchfiles --filter python "finchvox start --port 3200 
 
 ## Tests
 
+Pull requests and pushes to `main` run Ruff and the standard Python suite, including the browser-script tests. Before publishing the Docker image, its smoke test also checks that the LiveKit SDK can redirect uploads to the image and that the collector attaches the recording to the right trace.
+
 While working, run the tests for the part you're changing. For example, when fixing recording uploads:
 
 ```bash
@@ -112,7 +114,7 @@ uv run python -m compileall -q src tests examples/livekit
 Docker smoke test, which builds and runs the real container (takes a minute or so; see [`DOCKER.md`](DOCKER.md)):
 
 ```bash
-FINCHVOX_DOCKER_TESTS=1 uv run --extra dev pytest tests/test_docker.py
+FINCHVOX_DOCKER_TESTS=1 uv run --extra livekit --extra dev pytest tests/test_docker.py
 ```
 
 Lock file check, which confirms `uv.lock` still matches `pyproject.toml`:

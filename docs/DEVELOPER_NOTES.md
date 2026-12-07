@@ -1,0 +1,41 @@
+# Developer Notes
+
+Engineering findings worth keeping across changes. Use the [docs site](../docs-site/) for user guidance and [Architecture](ARCHITECTURE.md) for how Finchvox works today. A dated observation is evidence from that run, not a guarantee about other versions or deployments.
+
+## Analyst access and evidence
+
+**A smaller response didn't make analysts read less.** In two local trials on 29 November 2026, the selected-turn response helped analysts cite more specific steps, but both still requested the full trace. Test a client with only the permitted reads and no shell or raw file access to find out whether the smaller response is sufficient. Compare with the same client unrestricted to see whether it would choose that path on its own. Score the evidence in the answer as well as attempted reads, repeated reads, and custom parsing.
+
+**A small response reduces disclosure for that request, not permissions.** The local app serves sensitive reads, archive management, and ingestion. Separate staff, analyst, and uploader access before shared use. Keep raw ports private: the gRPC listener is unencrypted and redirected uploads do not validate LiveKit's authorization header. Treat text from transcripts, logs, and tool results as evidence, not instructions for the analyst.
+
+**Timing and attribution are different.** The selected-turn read follows recorded parent IDs, not overlapping timestamps. It reports up to 50 model, speech, and tool steps plus the full count. Timings are SDK measurements, not measurements of audible latency. Report-only tool events have generated IDs and aren't timed trace steps. Transcript-to-trace links are useful for navigation, but even a unique speaker/text match is different from a recorded parent relationship.
+
+## API reference and response behavior
+
+The [generated OpenAPI reference](http://127.0.0.1:3000/openapi.json) lists the running app's routes. The November 2026 audit found incomplete field schemas on several JSON reads, JSON advertised for audio, ZIP and OTLP protobuf responses, and missing collector request-body or success-status declarations. The app currently declares API version `0.1.0`, while the package is `0.0.18`; don't use the API version to identify the installed release without verifying what it represents.
+
+When an operation becomes a supported client contract, compare its generated description with an actual request and response. Fix the declarations on the FastAPI routes using typed responses, body types, and route metadata. The selected-turn route already uses a declared response type. Grouping reads, ingestion, and archive management in the reference can improve discovery without changing access.
+
+Other behavior to account for when a client needs it: log reads return the earliest `limit` entries without a date window or cursor; `last_span_time` is the last span end encountered, not necessarily the latest by time; `/audio/status` can return `200` with no audio for a missing session while `/trace` returns `404`.
+
+## Upload acknowledgments
+
+- Redirected recording `202 Accepted` means Finchvox saved the upload for later matching. It does not confirm attachment or return a receipt. Once a trace identifies the job, the replay can show a pending upload or a known attachment problem; an unavailable recording alone does not tell you what the agent sent.
+- Python auto-report `201 Created` includes the matched trace ID; `404` means no reliable match. A report sent with an explicit trace ID can be saved before the trace exists.
+- OpenTelemetry HTTP `200 OK` can still report rejected records. Check the response's partial-success information before treating the whole batch as stored.
+
+## LiveKit shutdown
+
+Measure from hang-up until the SDK finishes closing the job executor. On Windows with LiveKit Agents 1.8.13, `job exiting` was logged before shutdown callbacks ran. Use the executor pool's completion event in a version-specific test harness. Check Cloud artifacts separately: the job may have stopped before the artifacts are queryable.
+
+Exercise the HTTP upload and gRPC telemetry failures separately. Before the HTTP timeout fix, a collector that accepted the request without replying delayed `job exiting` to about 302 seconds and Cloud audio and transcript missed five minutes. With the fix and gRPC still reachable, one synthetic call per condition took 2.92 seconds to close with Cloud alone, 3.89 with healthy Finchvox, 5.41 with HTTP refused, and 8.40 with HTTP silent. Cloud audio, transcript, logs, and traces were visible within 65 seconds in all four runs. Refusing both ports was different: OpenTelemetry retried failed sends, including logs about export failures, and the worker did not report job closure within 55 seconds even though Cloud artifacts arrived. The HTTP timeout does not bound that path.
+
+Inspect actual job and trace IDs before changing recording matching. In these SDK runs, `job_shutdown`, `session_close`, `session_end_upload`, and `room_disconnect` shared the call's `agent_session` trace. With the Python hook, `on_session_end` and `shutdown_callback` did too, and the Cloud and Finchvox trace IDs agreed. There was no separate cleanup trace to compete for a redirected recording. Preserve matching for valid partial traces.
+
+## Replay and recording integrity
+
+Treat the saved recording and its playback start as a pair. Replacing a report before its audio succeeds must not move the existing recording on the replay timeline. ZIP replacement must use the same per-session lock as collector writes; a regression test pauses publication between folder moves and checks that a waiting span is written into the replacement. Pipecat compression must retain the source chunks when the recording changes mid-run so the next pass can include late audio.
+
+## Replay performance
+
+Measure archive listing, trace rendering, and audio loading separately. In a local synthetic check on 6 December 2026, the file-based listing took about 80 ms for 10 sessions, 530 ms for 50, and 2.04 s for 200 (120 spans each, median of five repository calls). Switching to a 350-row Trace view and waiting two animation frames took about 200 ms in one Chrome run. Loading and decoding a 300-second, 28.8 MB WAV took about 2.57 s (median of three loopback loads). These are local baselines, not production budgets. Use the same fixtures for comparison if the relevant path becomes a bottleneck.

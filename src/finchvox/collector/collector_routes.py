@@ -13,6 +13,9 @@ from typing import Annotated
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import JSONResponse, Response
 from loguru import logger
+from starlette.concurrency import run_in_threadpool
+
+from finchvox.session_lock import session_write_lock
 
 from .audio_handler import AudioHandler, RecordingInUseError, RecordingTooLargeError
 from .config import (
@@ -196,7 +199,7 @@ def register_collector_routes(
                 ),
             )
 
-        store_livekit_report(audio_handler.data_dir, trace_id, report)
+        await run_in_threadpool(store_livekit_report, audio_handler.data_dir, trace_id, report)
         logger.info(
             f"Resolved LiveKit SessionReport to trace {trace_id[:8]}..."
         )
@@ -219,7 +222,7 @@ def register_collector_routes(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON"
             )
 
-        store_livekit_report(audio_handler.data_dir, trace_id, report)
+        await run_in_threadpool(store_livekit_report, audio_handler.data_dir, trace_id, report)
         logger.info(f"Received LiveKit SessionReport for {trace_id[:8]}...")
         return JSONResponse(
             status_code=status.HTTP_201_CREATED,
@@ -328,10 +331,14 @@ def register_collector_routes(
             )
 
         session_dir = get_session_dir(audio_handler.data_dir, trace_id)
-        session_dir.mkdir(parents=True, exist_ok=True)
-
         env_file = session_dir / f"environment_{trace_id}.json"
-        env_file.write_text(json.dumps(env_data, indent=2))
+
+        def save_environment():
+            with session_write_lock(session_dir):
+                session_dir.mkdir(parents=True, exist_ok=True)
+                env_file.write_text(json.dumps(env_data, indent=2))
+
+        await run_in_threadpool(save_environment)
 
         logger.info(f"Received environment data for trace {trace_id[:8]}...")
 

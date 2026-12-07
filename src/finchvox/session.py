@@ -1,11 +1,14 @@
 import json
 import re
+import shutil
 import tempfile
 import wave
 import zipfile
 import zlib
 from pathlib import Path
 from typing import BinaryIO, Optional
+
+from loguru import logger
 
 from finchvox.adapters import LiveKitAdapter, PipecatAdapter, detect_platform
 from finchvox.audio_utils import find_chunks, find_finalized_audio
@@ -16,6 +19,7 @@ from finchvox.collector.config import (
     MAX_UNZIPPED_RATIO,
     UNZIPPED_TEXT_DIVISOR,
 )
+from finchvox.session_lock import session_write_lock
 
 # Import and deletion use the session ID as a single child of the sessions dir.
 SAFE_SESSION_ID = re.compile(r"[A-Za-z0-9_-]+")
@@ -68,7 +72,7 @@ class Trace:
 
 
 class Session:
-    def __init__(self, session_dir: Path):
+    def __init__(self, session_dir: Path, *, load_metadata: bool = True):
         self.session_dir = session_dir
         self.session_id = session_dir.name
         self._span_count: int | None = None
@@ -80,8 +84,9 @@ class Session:
         self._platform: str | None = None
         self._error_count: int = 0
         self.load_error: str | None = None
-        self._load_metadata()
-        self._load_log_count()
+        if load_metadata:
+            self._load_metadata()
+            self._load_log_count()
 
     @property
     def trace_file(self) -> Path:
@@ -417,21 +422,36 @@ class Session:
         ) as staging:
             zf.extractall(staging)
             staged_session = Path(staging) / session_id
-            previous_session = Path(staging) / ".previous"
-
             session = Session(staged_session)
             if session.load_error:
                 return None, f"Trace has unexpected contents: {session.load_error}"
 
-            had_previous_session = session_dir.exists()
-            if had_previous_session:
-                session_dir.replace(previous_session)
-            try:
-                staged_session.replace(session_dir)
-            except OSError:
-                if had_previous_session:
-                    previous_session.replace(session_dir)
-                raise
+            for path in (session.trace_file, session.logs_file):
+                if path.is_file() and path.stat().st_size:
+                    with path.open("a+b") as handle:
+                        handle.seek(-1, 2)
+                        if handle.read(1) != b"\n":
+                            handle.write(b"\n")
+
+            with session_write_lock(session_dir):
+                backup_dir = None
+                try:
+                    if session_dir.exists():
+                        backup_dir = Path(tempfile.mkdtemp(dir=sessions_base_dir, prefix=".backup-"))
+                        session_dir.replace(backup_dir / ".previous")
+                    try:
+                        staged_session.replace(session_dir)
+                    except OSError:
+                        if backup_dir is not None:
+                            try:
+                                (backup_dir / ".previous").replace(session_dir)
+                            except OSError:
+                                logger.exception(f"Could not restore session; backup kept at {backup_dir}")
+                                backup_dir = None
+                        raise
+                finally:
+                    if backup_dir is not None:
+                        shutil.rmtree(backup_dir, ignore_errors=True)
 
         session.session_dir = session_dir
         return session, None

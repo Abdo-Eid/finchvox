@@ -57,7 +57,7 @@ jobs:
           FINCHVOX_DOCKER_PREBUILT: '1'
         run: |
           docker info
-          uv run --locked --extra dev pytest -q tests/test_docker.py -rs
+          uv run --locked --extra livekit --extra dev pytest -q tests/test_docker.py -rs
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io

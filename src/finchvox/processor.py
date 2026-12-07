@@ -170,11 +170,13 @@ class FinchvoxProcessor(FrameProcessor):
 
             try:
                 trace_id = self._get_trace_id()
+                chunk_number = self._chunk_counter
+                self._chunk_counter += 1
 
                 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                 metadata = {
                     "trace_id": trace_id,
-                    "chunk_number": self._chunk_counter,
+                    "chunk_number": chunk_number,
                     "timestamp": timestamp,
                     "sample_rate": sample_rate,
                     "num_channels": num_channels,
@@ -189,22 +191,20 @@ class FinchvoxProcessor(FrameProcessor):
 
                 upload_success = await self._upload_chunk(
                     trace_id=trace_id,
-                    chunk_number=self._chunk_counter,
+                    chunk_number=chunk_number,
                     audio_data=audio,
                     metadata=metadata,
                 )
 
                 if upload_success:
                     logger.info(
-                        f"Uploaded audio chunk {self._chunk_counter} for trace {trace_id[:8]}... "
+                        f"Uploaded audio chunk {chunk_number} for trace {trace_id[:8]}... "
                         f"({len(self._timing_events)} timing events)"
                     )
                 else:
                     logger.error(
-                        f"Failed to upload chunk {self._chunk_counter} for trace {trace_id[:8]}..."
+                        f"Failed to upload chunk {chunk_number} for trace {trace_id[:8]}..."
                     )
-
-                self._chunk_counter += 1
 
                 if len(self._timing_events) > 100:
                     self._timing_events = self._timing_events[-50:]

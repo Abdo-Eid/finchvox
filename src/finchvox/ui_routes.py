@@ -15,6 +15,7 @@ from finchvox.audio_utils import (
     find_chunks,
     find_finalized_audio,
 )
+from finchvox.collector.audio_handler import recording_start
 from finchvox.collector.config import (
     DEFAULT_MAX_UPLOAD_BYTES,
     get_default_data_dir,
@@ -22,13 +23,13 @@ from finchvox.collector.config import (
     get_session_dir,
     get_sessions_base_dir,
 )
+from finchvox.collector.livekit_recording import LiveKitRecordingReceiver
 from finchvox.conversation import Conversation
 from finchvox.livekit_report import (
     load_livekit_report,
     report_events,
     report_messages,
     report_usage,
-    timestamp_to_unix_nano,
 )
 from finchvox.metrics import Metrics
 from finchvox.server_info import ServerInfo
@@ -110,18 +111,18 @@ async def _handle_list_sessions(
     return JSONResponse({**result.to_dict(), "max_upload_bytes": max_upload_bytes})
 
 
-def _get_session(data_dir: Path, session_id: str) -> Session:
+def _get_session(data_dir: Path, session_id: str, *, load_metadata: bool = True) -> Session:
     session_dir = get_session_dir(data_dir, session_id)
     if not session_dir.exists():
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
     trace_file = session_dir / f"trace_{session_id}.jsonl"
     if not trace_file.exists():
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
-    return Session(session_dir)
+    return Session(session_dir, load_metadata=load_metadata)
 
 
 def _get_session_spans(data_dir: Path, session_id: str) -> list[dict]:
-    return _get_session(data_dir, session_id).get_spans()
+    return _get_session(data_dir, session_id, load_metadata=False).get_spans()
 
 
 def _get_turn_evidence(data_dir: Path, session_id: str, span_id: str) -> TurnEvidence:
@@ -131,8 +132,7 @@ def _get_turn_evidence(data_dir: Path, session_id: str, span_id: str) -> TurnEvi
     return evidence
 
 
-@_explains_damaged_session
-async def _handle_get_session_trace(data_dir: Path, session_id: str) -> JSONResponse:
+def _read_session_trace(data_dir: Path, session_id: str) -> JSONResponse:
     spans = _get_session_spans(data_dir, session_id)
     adapter = get_adapter(spans)
     normalized_spans = adapter.normalize_spans(spans)
@@ -141,11 +141,8 @@ async def _handle_get_session_trace(data_dir: Path, session_id: str) -> JSONResp
         if "end_time_unix_nano" in span:
             last_span_time = span["end_time_unix_nano"]
     audio_start = None
-    if adapter.get_platform() == "livekit" and _get_finalized_audio_file(data_dir, session_id):
-        report = load_livekit_report(get_session_dir(data_dir, session_id)) or {}
-        started_at = timestamp_to_unix_nano(report.get("audio_recording_started_at"))
-        if started_at > 0:
-            audio_start = started_at
+    if adapter.get_platform() == "livekit":
+        audio_start = recording_start(get_session_dir(data_dir, session_id))
     return JSONResponse(
         {
             "spans": normalized_spans,
@@ -198,11 +195,10 @@ async def _handle_get_session_logs(
     )
 
 
-@_explains_damaged_session
-async def _handle_get_session_conversation(
+def _read_session_conversation(
     data_dir: Path, session_id: str
 ) -> JSONResponse:
-    session = _get_session(data_dir, session_id)
+    session = _get_session(data_dir, session_id, load_metadata=False)
     spans = session.get_spans()
     adapter = get_adapter(spans)
     normalized_spans = adapter.normalize_spans(spans)
@@ -254,8 +250,8 @@ async def _handle_get_session_audio(
     )
 
 
-async def _handle_get_session_audio_status(
-    data_dir: Path, session_id: str
+def _handle_get_session_audio_status(
+    data_dir: Path, session_id: str, recordings: LiveKitRecordingReceiver | None
 ) -> JSONResponse:
     finalized = _get_finalized_audio_file(data_dir, session_id)
     if finalized:
@@ -271,9 +267,13 @@ async def _handle_get_session_audio_status(
     audio_dir = get_session_audio_dir(data_dir, session_id)
 
     if not audio_dir.exists():
-        return JSONResponse(
-            {"finalized": False, "chunk_count": 0, "last_modified": None}
-        )
+        result = {"finalized": False, "chunk_count": 0, "last_modified": None}
+        if recordings is not None:
+            session = Session(get_session_dir(data_dir, session_id), load_metadata=False)
+            state = recordings.audio_attachment_status(session.get_spans())
+            if state is not None:
+                result["attachment_status"] = state
+        return JSONResponse(result)
 
     chunks = find_chunks(get_sessions_base_dir(data_dir), session_id)
 
@@ -310,9 +310,8 @@ async def _handle_get_session_exceptions(
     return JSONResponse({"exceptions": session.get_exceptions()})
 
 
-@_explains_damaged_session
-async def _handle_get_session_metrics(data_dir: Path, session_id: str) -> JSONResponse:
-    session = _get_session(data_dir, session_id)
+def _read_session_metrics(data_dir: Path, session_id: str) -> JSONResponse:
+    session = _get_session(data_dir, session_id, load_metadata=False)
     spans = session.get_spans()
     adapter = get_adapter(spans)
     normalized_spans = adapter.normalize_spans(spans)
@@ -356,6 +355,8 @@ def register_ui_routes(
     data_dir: Path | None = None,
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
     server_info: ServerInfo | None = None,
+    *,
+    recordings: LiveKitRecordingReceiver | None = None,
 ):
     if data_dir is None:
         data_dir = get_default_data_dir()
@@ -421,6 +422,7 @@ def register_ui_routes(
             ) from e
 
     @app.get("/api/sessions/{session_id}/trace")
+    @_explains_damaged_session
     async def get_session_trace(session_id: str) -> JSONResponse:
         """Read the timed steps (spans) recorded for a session.
 
@@ -432,7 +434,7 @@ def register_ui_routes(
         seconds. The response includes spans hidden by default in the UI.
         A saved span can be opened at `/sessions/{session_id}#trace?span={span_id_hex}`.
         """
-        return await _handle_get_session_trace(data_dir, session_id)
+        return await run_in_threadpool(_read_session_trace, data_dir, session_id)
 
     @app.get("/api/sessions/{session_id}/raw")
     async def get_session_raw(session_id: str) -> JSONResponse:
@@ -443,8 +445,9 @@ def register_ui_routes(
         return await _handle_get_session_logs(data_dir, session_id, limit)
 
     @app.get("/api/sessions/{session_id}/conversation")
+    @_explains_damaged_session
     async def get_session_conversation(session_id: str) -> JSONResponse:
-        return await _handle_get_session_conversation(data_dir, session_id)
+        return await run_in_threadpool(_read_session_conversation, data_dir, session_id)
 
     @app.get("/api/sessions/{session_id}/exceptions")
     async def get_session_exceptions(session_id: str) -> JSONResponse:
@@ -455,10 +458,14 @@ def register_ui_routes(
         return await _handle_get_session_audio(data_dir, session_id)
 
     @app.get("/api/sessions/{session_id}/audio/status")
+    @_explains_damaged_session
     async def get_session_audio_status(session_id: str) -> JSONResponse:
-        return await _handle_get_session_audio_status(data_dir, session_id)
+        return await run_in_threadpool(
+            _handle_get_session_audio_status, data_dir, session_id, recordings
+        )
 
     @app.get("/api/sessions/{session_id}/metrics")
+    @_explains_damaged_session
     async def get_session_metrics(session_id: str) -> JSONResponse:
         """Read per-session timings derived from spans and the session report.
 
@@ -479,7 +486,7 @@ def register_ui_routes(
         not zero. `stats.count` counts measurements, not all turns; some
         report values are used only when the corresponding span series is empty.
         """
-        return await _handle_get_session_metrics(data_dir, session_id)
+        return await run_in_threadpool(_read_session_metrics, data_dir, session_id)
 
     @app.get(
         "/api/sessions/{session_id}/turns/{span_id}",

@@ -5,14 +5,19 @@ import shutil
 import struct
 import tempfile
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span
 
+from finchvox.collector import writer as writer_module
 from finchvox.collector.config import MAX_UNZIPPED_RATIO, UNZIPPED_TEXT_DIVISOR
+from finchvox.collector.writer import SpanWriter
 from finchvox.session import Session
 from finchvox.ui_routes import register_ui_routes
 
@@ -462,6 +467,54 @@ def _post_zip(client, zip_bytes: bytes):
     return upload_zip(client, io.BytesIO(zip_bytes))
 
 
+def test_trace_ingest_waits_for_import_publication(tmp_path, monkeypatch):
+    trace_id = "ab" * 16
+    sessions_dir = tmp_path / "sessions"
+    session_dir = sessions_dir / trace_id
+    trace_file = session_dir / f"trace_{trace_id}.jsonl"
+    create_session_files(tmp_path, trace_id, SessionContent(spans=[{"name": "original"}]))
+    archive = io.BytesIO(_zip_entries(_session_entries(trace_id)))
+    moved_aside = Event()
+    finish_import = Event()
+    write_started = Event()
+    real_replace = Path.replace
+    real_write_lock = writer_module.session_write_lock
+
+    def pause_before_publication(self, target):
+        if target == session_dir:
+            moved_aside.set()
+            assert finish_import.wait(5)
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", pause_before_publication)
+
+    def trace_write_lock(path):
+        lock = real_write_lock(path)
+        if lock.acquire(blocking=False):
+            lock.release()
+            pytest.fail("trace writer reached publication while the import was in progress")
+        write_started.set()
+        return lock
+
+    monkeypatch.setattr(writer_module, "session_write_lock", trace_write_lock)
+    span = Span(trace_id=bytes.fromhex(trace_id), span_id=b"\x01" * 8, name="incoming")
+    writer = SpanWriter(tmp_path)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        imported = pool.submit(Session.from_zip, archive, sessions_dir)
+        try:
+            assert moved_aside.wait(5)
+            incoming = pool.submit(writer.write_span, span, ResourceSpans(), ScopeSpans())
+            assert write_started.wait(5)
+            assert not session_dir.exists()
+        finally:
+            finish_import.set()
+        assert imported.result(timeout=5)[1] is None
+        assert incoming.result(timeout=5)
+    assert [json.loads(line)["name"] for line in trace_file.read_text().splitlines()] == [
+        "uploaded", "incoming"
+    ]
+
+
 class TestFailedUploadKeepsExistingSession:
     @pytest.fixture
     def existing_trace(self, temp_data_dir):
@@ -519,6 +572,24 @@ class TestFailedUploadKeepsExistingSession:
         assert "original" in existing_trace.read_text()
         sessions_dir = temp_data_dir / "sessions"
         assert [path.name for path in sessions_dir.iterdir()] == ["existing"]
+
+    def test_failed_rollback_preserves_backup(self, temp_data_dir, existing_trace, monkeypatch):
+        sessions_dir = existing_trace.parent.parent
+        real_replace = Path.replace
+
+        def failing_replace(self, target):
+            if target == existing_trace.parent:
+                raise OSError("target is busy")
+            return real_replace(self, target)
+
+        monkeypatch.setattr(Path, "replace", failing_replace)
+        zip_file = io.BytesIO(_zip_entries(_session_entries("existing")))
+
+        with pytest.raises(OSError, match="target is busy"):
+            Session.from_zip(zip_file, sessions_dir)
+
+        [backup] = sessions_dir.glob(".backup-*/.previous/trace_existing.jsonl")
+        assert "original" in backup.read_text()
 
 
 class TestUploadSizeLimits:

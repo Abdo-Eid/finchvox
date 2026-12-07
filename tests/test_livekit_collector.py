@@ -11,6 +11,7 @@ from finchvox.collector import collector_routes
 from finchvox.collector.audio_handler import AudioHandler
 from finchvox.collector.collector_routes import register_collector_routes
 from finchvox.collector.config import get_session_dir
+from finchvox.ui_routes import register_ui_routes
 
 
 @pytest.fixture
@@ -238,6 +239,7 @@ class TestRecordingReplacement:
         monkeypatch.setattr(collector_routes, "MAX_FINAL_AUDIO_FILE_SIZE", 10)
         app = FastAPI()
         register_collector_routes(app, AudioHandler(tmp_path))
+        register_ui_routes(app, tmp_path)
         return TestClient(app), get_session_dir(tmp_path, self.TRACE_ID)
 
     def _upload(self, client, filename: str, data: bytes):
@@ -264,6 +266,36 @@ class TestRecordingReplacement:
         assert response.status_code == 413
         assert (session_dir / "audio.ogg").read_bytes() == b"original"
         assert sorted(p.name for p in session_dir.iterdir()) == ["audio.ogg"]
+
+    def test_playback_start_changes_only_when_replacement_audio_is_published(self, collector):
+        client, session_dir = collector
+        session_dir.mkdir(parents=True)
+        (session_dir / f"trace_{self.TRACE_ID}.jsonl").write_text(
+            json.dumps({"name": "agent_session"}) + "\n", encoding="utf-8"
+        )
+        (session_dir / "audio.ogg").write_bytes(b"original")
+        (session_dir / "livekit_report.json").write_text(
+            json.dumps({"audio_recording_started_at": 1_790_000_000}), encoding="utf-8"
+        )
+        report = f"/collector/livekit/{self.TRACE_ID}/report"
+        trace = f"/api/sessions/{self.TRACE_ID}/trace"
+
+        assert client.post(report, json={"audio_recording_started_at": 1_790_000_005}).status_code == 201
+        assert self._upload(client, "new.ogg", b"x" * 11).status_code == 413
+        assert client.get(trace).json()["audio_start_time_unix_nano"] == 1_790_000_000_000_000_000
+        assert (session_dir / "audio.ogg").read_bytes() == b"original"
+
+        archive = client.get(f"/api/sessions/{self.TRACE_ID}/download")
+        assert archive.status_code == 200
+        restored = client.post(
+            "/api/sessions/upload", files={"file": ("session.zip", archive.content, "application/zip")}
+        )
+        assert restored.status_code == 200
+        assert client.get(trace).json()["audio_start_time_unix_nano"] == 1_790_000_000_000_000_000
+
+        assert self._upload(client, "new.ogg", b"new").status_code == 201
+        assert client.get(trace).json()["audio_start_time_unix_nano"] == 1_790_000_005_000_000_000
+        assert (session_dir / "audio.ogg").read_bytes() == b"new"
 
     def test_new_format_replaces_a_recording_in_another_format(self, collector):
         client, session_dir = collector
@@ -297,19 +329,37 @@ class TestRecordingReplacement:
         """Leaving the old file would let it keep winning playback over the upload."""
         client, session_dir = collector
         self._upload(client, "a.webm", b"webm")
-        real_unlink = Path.unlink
+        real_replace = Path.replace
 
-        def busy_unlink(self, *args, **kwargs):
+        def busy_replace(self, target):
             if self.name == "audio.webm":
                 raise PermissionError("in use")
-            return real_unlink(self, *args, **kwargs)
+            return real_replace(self, target)
 
-        monkeypatch.setattr(Path, "unlink", busy_unlink)
+        monkeypatch.setattr(Path, "replace", busy_replace)
         response = self._upload(client, "b.ogg", b"ogg")
 
         assert response.status_code == 409
         assert sorted(p.name for p in session_dir.iterdir()) == ["audio.webm"]
         assert (session_dir / "audio.webm").read_bytes() == b"webm"
+
+    def test_failed_cross_format_publication_restores_previous_recording(
+        self, collector, monkeypatch
+    ):
+        client, session_dir = collector
+        assert self._upload(client, "a.webm", b"original").status_code == 201
+        real_replace = audio_handler_module.os.replace
+
+        def fail_publication(source, destination):
+            if Path(destination).name == "audio.ogg":
+                raise PermissionError("publish failed")
+            return real_replace(source, destination)
+
+        monkeypatch.setattr(audio_handler_module.os, "replace", fail_publication)
+
+        assert self._upload(client, "b.ogg", b"new").status_code == 409
+        assert (session_dir / "audio.webm").read_bytes() == b"original"
+        assert sorted(p.name for p in session_dir.iterdir()) == ["audio.webm"]
 
     def test_concurrent_uploads_leave_one_complete_recording(self, tmp_path):
         handler = AudioHandler(tmp_path)
@@ -495,3 +545,19 @@ def test_livekit_report_auto_resolve_returns_actionable_404(livekit_collector):
 
     assert response.status_code == 404
     assert "Flush traces first" in response.json()["detail"]
+
+
+def test_livekit_report_does_not_attach_to_an_older_job_in_the_same_room(livekit_collector):
+    client, data_dir = livekit_collector
+    previous_trace = "4" * 32
+    _write_trace_with_livekit_identity(data_dir, previous_trace, job_id="AJ_old", room_id="RM_1")
+    report = {"job_id": "AJ_new", "room_id": "RM_1"}
+
+    assert client.post("/collector/livekit/report", json=report).status_code == 404
+    assert not (get_session_dir(data_dir, previous_trace) / "livekit_report.json").exists()
+
+    matching_trace = "5" * 32
+    _write_trace_with_livekit_identity(data_dir, matching_trace, job_id="AJ_new", room_id="RM_1")
+    response = client.post("/collector/livekit/report", json=report)
+    assert response.status_code == 201
+    assert response.json()["trace_id"] == matching_trace

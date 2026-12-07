@@ -24,9 +24,15 @@ LiveKit can send the recording before the last trace batch. Finchvox returns `20
 
 Pending uploads survive restarts. The queue holds up to eight uploads; a new upload gets `507` when there is no free slot. If there is still no unique match after 24 hours, Finchvox removes the pending upload and logs a warning. Keep traces enabled even if you only want the transcript and playback.
 
+If audio is unavailable in replay and Finchvox can find an upload for the trace's job, the player says whether it is waiting for a match, retrying attachment, or the attachment worker has stopped. Reload after the trace arrives. If Finchvox has no matching upload to show, the player says no recording is available; that doesn't tell you whether the agent sent one.
+
 ### Choose what LiveKit uploads
 
-Use the project's recording setting on LiveKit Cloud or set `record=` on `session.start()` in your agent. A self-hosted LiveKit server has no Cloud project setting to fall back to. With redirected uploads, `record=True` enables recording and upload; a dictionary lets you select what to send. For example, `record={"audio": False}` omits audio, and `record={"redaction": True}` requests the SDK's conversation redaction. These are SDK settings; the Python exporter's `allow_pii` flag does not apply to this route.
+Use the project's recording setting on LiveKit Cloud or set `record=` on `session.start()` in your agent. A self-hosted LiveKit server has no Cloud project setting to fall back to. With redirected uploads, `record=True` enables recording and upload; a dictionary lets you select what to send. For example, `record={"audio": False}` omits audio. The Python exporter's `allow_pii` flag does not apply to redirected SDK uploads.
+
+:::caution[LiveKit Cloud redaction does not apply to local recordings]
+[LiveKit Cloud masks sensitive information in audio and transcripts](https://docs.livekit.io/testing/observability/pii-redaction/#how-detection-works) when it processes the recording upload. When you redirect that upload, Finchvox stores the audio and transcript it receives as-is. Neither the project setting nor `record={"redaction": True}` masks sensitive information in the local replay or in session exports. The SDK can still remove sensitive fields from traces before sending them; that does not redact the recording or transcript.
+:::
 
 Terminal recording uses two switches: `lk agent console --record` writes a local audio file, and `record=True` enables the SDK upload. See the [terminal example](../../examples/terminal-recording/).
 
@@ -34,15 +40,17 @@ Terminal recording uses two switches: `lk agent console --record` writes a local
 
 `init_livekit()` sends traces and, by default, Python logs to `localhost:4317` using OpenTelemetry's gRPC protocol. The session-end hook builds a `SessionReport` with LiveKit's final conversation, events, usage, and recording metadata. It sends queued traces and logs before uploading the report and finished audio over HTTP, then schedules one more send for spans that end during shutdown. Errors are logged without interrupting shutdown.
 
+For report and recording uploads, the Python integration waits up to three seconds to connect and five seconds for a response once the request has been sent. These limits apply to each HTTP attempt and allow a large recording more time to upload. The gRPC exporter has separate retry behavior, so a collector outage that also affects gRPC can take longer to shut down.
+
 | Artifact | HTTP POST path |
 |---|---|
-| Report matched by LiveKit job ID, room ID, or room name | `/collector/livekit/report` |
+| Report matched by a unique LiveKit job ID, or by room only if the report has no job ID | `/collector/livekit/report` |
 | Report for a known trace | `/collector/livekit/{trace_id}/report` |
 | Final recording for a known trace | `/collector/livekit/{trace_id}/audio` |
 
 The HTTP address defaults to port `3000` on the same host as the gRPC address. A custom `http_endpoint=` also controls where the Environment tab's data is sent. `finalize_session()` returns the resolved trace ID or `None` on failure; `upload_session_artifacts()` can send a custom report or attach audio to a known trace. If a report cannot be matched, [flush and retry with a trace ID](../../guides/troubleshooting/#the-python-report-upload-returns-404).
 
-Audio is separate from a trace. The callback attaches the local file named by `audio_recording_path` when it exists. To attach your own recording, pass `audio_path=` to `finalize_session()`. For a different file, the SDK's recording start does not apply, so replay falls back to the start of the trace. If you upload a report and audio separately, make sure the report's `audio_recording_started_at` describes the attached file. Supported formats: WAV, MP3, OGG, FLAC, Opus, WebM, and M4A.
+Audio is separate from a trace. The callback attaches the local file named by `audio_recording_path` when it exists. To attach your own recording, pass `audio_path=` to `finalize_session()`. For a different file, the SDK's recording start does not apply, so replay falls back to the start of the trace. If you replace a recording using separate uploads, send the new report before uploading the new audio. A replacement report alone does not change the playback timing of the existing recording. Supported formats: WAV, MP3, OGG, FLAC, Opus, WebM, and M4A.
 
 For application messages to appear in a replay with the Python exporter, emit them through Python's `logging` module rather than `print()`. Logs emitted while a LiveKit span is active carry its identifiers; without a usable identifier, a log may not be assignable to a session. Check stored and rejected counts in the collector log if data is missing.
 

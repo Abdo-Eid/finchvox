@@ -4,7 +4,7 @@ The configuration checks always run. The smoke test builds and runs the real
 container, which takes minutes, so it only runs when FINCHVOX_DOCKER_TESTS=1 and
 Docker is available:
 
-    FINCHVOX_DOCKER_TESTS=1 uv run --extra dev pytest tests/test_docker.py
+    FINCHVOX_DOCKER_TESTS=1 uv run --extra livekit --extra dev pytest tests/test_docker.py
 """
 
 import io
@@ -13,6 +13,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import time
 import tomllib
 import urllib.request
@@ -186,7 +187,7 @@ class TestContainerSmoke:
         with urllib.request.urlopen(request, timeout=30) as response:
             return response.status
 
-    def test_container_end_to_end(self, stack):
+    def test_container_end_to_end(self, stack, tmp_path):
         compose, base_url, grpc_port = stack
         self._wait_until_healthy(compose)
 
@@ -214,6 +215,44 @@ class TestContainerSmoke:
             downloaded = response.read()
         with zipfile.ZipFile(io.BytesIO(downloaded)) as zf:
             assert zf.read(f"{trace_id}/audio.ogg") == recording
+
+        # Use the installed SDK's actual redirected upload path against the image.
+        # The uploader has only a job ID for the recording, so this also checks
+        # collector matching after the SDK flushes its traces.
+        before = self._sessions(base_url)
+        audio_path = tmp_path / "sdk.ogg"
+        audio_path.write_bytes(b"OggS" + recording)
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tests" / "livekit_cloud_uploader.py"),
+             "AJ_docker_smoke", str(audio_path)],
+            env={
+                **os.environ,
+                "LIVEKIT_OBSERVABILITY_URL": base_url,
+                "OTEL_BSP_SCHEDULE_DELAY": "60000",
+                "LIVEKIT_API_KEY": "compat-key",
+                "LIVEKIT_API_SECRET": "compat-secret-compat-secret-compat-secret",
+            },
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        new_sessions = self._sessions(base_url) - before
+        assert len(new_sessions) == 1
+        sdk_trace = new_sessions.pop()
+        deadline = time.monotonic() + 10
+        while True:
+            with urllib.request.urlopen(
+                f"{base_url}/api/sessions/{sdk_trace}/conversation", timeout=5
+            ) as response:
+                conversation = json.load(response)
+            if conversation["source"] == "livekit_session_report":
+                break
+            assert time.monotonic() < deadline, "SDK recording did not attach"
+            time.sleep(0.2)
+        with urllib.request.urlopen(f"{base_url}/api/sessions/{sdk_trace}/audio", timeout=5) as response:
+            assert response.read() == audio_path.read_bytes()
 
         # The server runs as a non-root user.
         user_id = compose("exec", "-T", "finchvox", "id", "-u").stdout.strip()

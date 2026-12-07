@@ -67,7 +67,7 @@ class TestFindSessionsToCompress:
         )
         assert session_with_recent_chunks not in result
 
-    def test_excludes_already_compressed_session(
+    def test_includes_already_compressed_session_with_late_chunks(
         self, temp_data_dir, session_with_old_chunks
     ):
         sessions_dir = temp_data_dir / "sessions"
@@ -77,7 +77,7 @@ class TestFindSessionsToCompress:
         result = find_sessions_to_compress(
             sessions_dir, min_inactive_minutes=5, max_inactive_minutes=60
         )
-        assert session_with_old_chunks not in result
+        assert session_with_old_chunks in result
 
     def test_excludes_session_without_chunks(self, temp_data_dir):
         sessions_dir = temp_data_dir / "sessions"

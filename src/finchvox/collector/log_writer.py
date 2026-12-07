@@ -5,6 +5,7 @@ from google.protobuf.json_format import MessageToDict, SerializeToJsonError
 from loguru import logger
 
 from finchvox.collector.config import get_session_dir
+from finchvox.session_lock import session_write_lock
 
 
 class LogWriter:
@@ -22,14 +23,14 @@ class LogWriter:
         try:
             trace_id_hex = trace_id_bytes.hex()
             session_dir = get_session_dir(self.data_dir, trace_id_hex)
-            session_dir.mkdir(parents=True, exist_ok=True)
-
             log_dict = self.convert_log(log_record, resource_logs, scope_logs)
 
             log_file = session_dir / f"logs_{trace_id_hex}.jsonl"
-            with log_file.open("a") as f:
-                json.dump(log_dict, f)
-                f.write("\n")
+            with session_write_lock(session_dir):
+                session_dir.mkdir(parents=True, exist_ok=True)
+                with log_file.open("a") as f:
+                    json.dump(log_dict, f)
+                    f.write("\n")
 
             logger.debug(f"Wrote log to {log_file}")
             return True

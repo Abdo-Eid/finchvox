@@ -23,6 +23,9 @@ logger = logging.getLogger(__name__)
 # ends soon, so wait and try again, about 31 s in total. upload_session_artifacts
 # is meant to run in on_session_end, which LiveKit allows 5 minutes by default.
 IN_USE_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 16.0)
+# Bound an unresponsive collector without imposing a short total deadline on
+# transmitting a large recording or changing the explicit 409 retry schedule.
+_UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=300, connect=3, sock_read=5)
 
 
 async def _wait_before_retry(seconds: float) -> None:
@@ -88,9 +91,10 @@ async def upload_session_artifacts(
     """Attach a LiveKit SessionReport and/or recording to a Finchvox trace.
 
     ``trace_id`` is optional when ``report`` is provided. In that common path,
-    Finchvox resolves the report to the matching local trace using LiveKit's
-    job ID, room SID, or room name. This makes an ``on_session_end`` callback
-    enough for a complete local replay without carrying OTel context manually.
+    Finchvox resolves the report to a unique local trace with the same LiveKit
+    job ID, or uses room details for reports without a job ID. This makes an
+    ``on_session_end`` callback enough for a complete local replay without
+    carrying OTel context manually.
 
     Args:
         trace_id: Optional 32-character OpenTelemetry trace ID used by Finchvox.
@@ -125,7 +129,7 @@ async def upload_session_artifacts(
             # The SDK timestamp describes its own file, not the replacement.
             report_dict = {**report_dict, "audio_recording_started_at": None}
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(timeout=_UPLOAD_TIMEOUT) as session:
         if report_dict is not None:
             report_url = (
                 f"{base}/collector/livekit/{trace_id}/report"
@@ -179,12 +183,19 @@ async def finalize_session(
     import finchvox
 
     async def flush_late_spans() -> None:
-        finchvox.flush_livekit()
+        try:
+            async with asyncio.timeout(10):
+                if not await asyncio.to_thread(finchvox.flush_livekit):
+                    logger.warning("Finchvox could not flush all queued telemetry")
+        except TimeoutError:
+            logger.warning("Stopped waiting for the Finchvox telemetry flush after 10 seconds")
+        except Exception:
+            logger.exception("Could not flush Finchvox telemetry")
 
     try:
         ctx.add_shutdown_callback(flush_late_spans)
         report = ctx.make_session_report()
-        finchvox.flush_livekit()
+        await flush_late_spans()
         return await upload_session_artifacts(
             report=report,
             audio_path=audio_path,

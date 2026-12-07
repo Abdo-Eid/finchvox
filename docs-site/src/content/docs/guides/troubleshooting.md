@@ -17,7 +17,7 @@ For redirected room uploads, keep traces enabled. Finchvox matches a recording t
 
 ## The transcript, logs, or timings are missing
 
-- **Transcript or tool content:** with the Python exporter, `allow_pii=False` omits conversation content from spans. With redirected uploads, check the SDK's recording and redaction settings instead.
+- **Transcript or tool content:** with the Python exporter, `allow_pii=False` omits conversation content from spans. With redirected uploads, check whether transcript recording is enabled. The SDK can remove sensitive fields from traces, but [LiveKit Cloud does not redact audio or transcripts sent to Finchvox](../../reference/livekit-capture/#choose-what-livekit-uploads).
 - **Logs:** check `capture_logs` if using Python hooks and emit through Python's `logging`. Logs without a usable trace or LiveKit job identifier may not be assignable to a call.
 - **Timings:** Finchvox shows the data the SDK actually emits. A model that handles speech in real time can expose different timing fields than separate speech, language, and voice models.
 
@@ -27,6 +27,6 @@ Check whether both `LIVEKIT_OBSERVABILITY_URL` and `init_livekit()` are active. 
 
 ## The Python report upload returns 404
 
-Finchvox needs at least one stored span with the same LiveKit job or room identifier. The built-in session-end hook sends queued traces before uploading the report. If you send reports yourself, call `finchvox.flush_livekit()` before the upload. If a report still cannot be matched, pass the known 32-character trace ID to `upload_session_artifacts(trace_id=..., report=...)`.
+When the report has a LiveKit job ID, Finchvox needs a unique saved trace with that job ID. An earlier call in the same room does not count. The built-in session-end hook tries to send queued traces before uploading the report. If you send reports yourself, call `finchvox.flush_livekit()` before the upload. If a report still cannot be matched, pass the known 32-character trace ID to `upload_session_artifacts(trace_id=..., report=...)`.
 
 For redirected SDK uploads, see [how recordings match calls](../../reference/livekit-capture/#how-recordings-match-calls) instead.

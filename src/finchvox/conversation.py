@@ -149,7 +149,9 @@ class Conversation:
 
     def _get_descendants(self, parent: dict) -> list[dict]:
         descendants = []
-        pending = [parent.get("span_id_hex")]
+        parent_id = parent.get("span_id_hex")
+        pending = [parent_id]
+        seen = {parent_id}
         while pending:
             parent_id = pending.pop()
             if not parent_id:
@@ -159,8 +161,14 @@ class Conversation:
                 for span in self.spans
                 if span.get("parent_span_id_hex") == parent_id
             ]
-            descendants.extend(children)
-            pending.extend(child.get("span_id_hex") for child in children)
+            for child in children:
+                child_id = child.get("span_id_hex")
+                if child_id and child_id in seen:
+                    continue
+                descendants.append(child)
+                if child_id:
+                    seen.add(child_id)
+                    pending.append(child_id)
         return descendants
 
     def _text_for_livekit_turn(self, turn: dict, role: str) -> tuple[str, list[str]]:

@@ -10,6 +10,8 @@ from uuid import uuid4
 
 from loguru import logger
 
+from finchvox.session_lock import session_write_lock
+
 from .config import LOG_BATCH_DIRECTORY, get_session_dir
 from .livekit_reports import livekit_job_id, resolve_livekit_trace_id
 from .log_writer import LogWriter
@@ -54,7 +56,7 @@ class LiveKitJobLogs:
         for path in self.pending.glob("*.jsonl"):
             try:
                 self._attach(path)
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 logger.exception(f"Could not attach pending LiveKit logs {path.name}")
 
     def _attach(self, path: Path) -> None:
@@ -65,9 +67,11 @@ class LiveKitJobLogs:
         )
         with self._lock:
             if trace_id:
-                directory = get_session_dir(self.data_dir, trace_id) / LOG_BATCH_DIRECTORY
-                directory.mkdir(exist_ok=True)
-                path.replace(directory / f"{uuid4().hex}.jsonl")
+                session_dir = get_session_dir(self.data_dir, trace_id)
+                with session_write_lock(session_dir):
+                    directory = session_dir / LOG_BATCH_DIRECTORY
+                    directory.mkdir(exist_ok=True)
+                    path.replace(directory / f"{uuid4().hex}.jsonl")
             elif time.time() - path.stat().st_mtime >= MAX_PENDING_AGE:
                 path.unlink()
                 logger.warning(f"Expiring LiveKit logs without a matching trace: {job_id!r}")
