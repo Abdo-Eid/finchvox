@@ -11,6 +11,7 @@ export default defineConfig({
     starlight({
       title: 'Finchvox Docs',
       description: 'Replay and debug LiveKit agent sessions on your own machine.',
+      disable404Route: true,
       logo: { src: '../ui/images/finchvox-logo.png' },
       favicon: '/favicon.svg',
       head: [{ tag: 'link', attrs: { rel: 'describedby', href: `${base}/llms.txt` } }],
@@ -29,7 +30,7 @@ export default defineConfig({
         },
         {
           label: 'Guides',
-          items: ['guides/python-install', 'guides/python-integration', 'guides/troubleshooting'],
+          items: ['guides/python-install', 'guides/python-integration', 'guides/troubleshooting', 'guides/analyze-reply-times'],
         },
         {
           label: 'Reference',

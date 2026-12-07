@@ -28,13 +28,19 @@ Other behavior to account for when a client needs it: log reads return the earli
 
 Measure from hang-up until the SDK finishes closing the job executor. On Windows with LiveKit Agents 1.8.13, `job exiting` was logged before shutdown callbacks ran. Use the executor pool's completion event in a version-specific test harness. Check Cloud artifacts separately: the job may have stopped before the artifacts are queryable.
 
-Exercise the HTTP upload and gRPC telemetry failures separately. Before the HTTP timeout fix, a collector that accepted the request without replying delayed `job exiting` to about 302 seconds and Cloud audio and transcript missed five minutes. With the fix and gRPC still reachable, one synthetic call per condition took 2.92 seconds to close with Cloud alone, 3.89 with healthy Finchvox, 5.41 with HTTP refused, and 8.40 with HTTP silent. Cloud audio, transcript, logs, and traces were visible within 65 seconds in all four runs. Refusing both ports was different: OpenTelemetry retried failed sends, including logs about export failures, and the worker did not report job closure within 55 seconds even though Cloud artifacts arrived. The HTTP timeout does not bound that path.
+Exercise the HTTP upload and gRPC telemetry failures separately. Before the HTTP timeout fix, a collector that accepted the request without replying delayed `job exiting` to about 302 seconds and Cloud audio and transcript missed five minutes. With only HTTP affected, adding a reply timeout brought the extra shutdown time below 6 seconds in the pilot.
+
+When both ports refused connections, the worker originally did not report job closure within 55 seconds: OpenTelemetry retried failed sends, and the Finchvox handler sent the exporter’s own diagnostics back to the same collector. Finchvox now excludes those diagnostics from its log exporter and sets the SDK's gRPC deadline to one second per trace or log batch. In a Windows Cloud retest with LiveKit Agents 1.8.13, Cloud-only job closure took 2.34 seconds, healthy Finchvox 2.44, both ports refused 5.99, and both ports silent 10.55. Cloud recording, transcript, logs, and traces were visible within 69 seconds across all four calls. This is a short-call baseline; per-batch limits do not guarantee a whole-job deadline with a large telemetry backlog.
 
 Inspect actual job and trace IDs before changing recording matching. In these SDK runs, `job_shutdown`, `session_close`, `session_end_upload`, and `room_disconnect` shared the call's `agent_session` trace. With the Python hook, `on_session_end` and `shutdown_callback` did too, and the Cloud and Finchvox trace IDs agreed. There was no separate cleanup trace to compete for a redirected recording. Preserve matching for valid partial traces.
 
 ## Replay and recording integrity
 
 Treat the saved recording and its playback start as a pair. Replacing a report before its audio succeeds must not move the existing recording on the replay timeline. ZIP replacement must use the same per-session lock as collector writes; a regression test pauses publication between folder moves and checks that a waiting span is written into the replacement. Pipecat compression must retain the source chunks when the recording changes mid-run so the next pass can include late audio.
+
+Verify call identity separately from playback. Use two jobs in the same room and deliver the second report before its trace. A Python report lookup should return `404` and succeed on retry once its trace is available. A redirected recording should wait for that trace. In both cases, confirm the earlier session's evidence stayed intact.
+
+For seek accuracy, compare the browser player's actual seek position with speech onset in the recording, separately for caller and agent. Choose the tolerance before testing. A successful jump only verifies playback; separately check that a transcript message selects the right trace turn and that repeated or missing text doesn't link to an unrelated span.
 
 ## Replay performance
 

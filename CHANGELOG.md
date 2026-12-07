@@ -5,7 +5,7 @@ All notable changes to **Finchvox** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.0.18] - Unreleased — LiveKit local insights fork
+## [0.0.18] - 2026-12-07 — LiveKit local insights fork
 
 This release merges the LiveKit insights fork into `main`, on top of upstream 0.0.14–0.0.17 (listed below). From those releases it keeps sessions-list pagination, resizable inspectors and the log message formatter, rebuilt for this UI. It leaves out:
 
@@ -71,6 +71,10 @@ This release merges the LiveKit insights fork into `main`, on top of upstream 0.
 - The LiveKit adapter no longer reads attribute names used before Agents 1.8, and no longer lists span names the SDK does not create (`stt_node`, `stt_request`, `execute_tool`, `room_io`).
 
 ### Fixed
+
+- The docs site builds a single custom 404 page with a link back to Finchvox Docs.
+
+- LiveKit's Finchvox telemetry exporters use a short send deadline and no longer feed export errors back into the same collector during an outage.
 
 - The LiveKit Python uploader stops waiting for an unresponsive collector instead of letting the default HTTP timeout delay session shutdown.
 - Replay distinguishes a redirected recording still waiting to attach from one that is unavailable. A Pipecat chunk arriving during or after compression is kept for the next pass.

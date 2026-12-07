@@ -227,13 +227,31 @@ def test_malformed_trace_does_not_block_attachment_to_another_call(server):
 
 def test_same_room_is_not_a_match_for_a_different_job(server):
     unified, client, session_dir = server
-    write_span(unified, job_id="AJ_other")
+    earlier_job = "AJ_earlier"
+    write_span(unified, job_id=earlier_job, trace_id=OTHER_TRACE_ID)
+    earlier_dir = get_session_dir(unified.data_dir, OTHER_TRACE_ID)
+    assert upload(client, header_bytes=header(earlier_job, audio_start=1.5)).status_code == 202
+    earlier_audio = wait_for(earlier_dir / "audio.ogg").read_bytes()
+    earlier_report = (earlier_dir / "livekit_report.json").read_bytes()
 
-    response = upload(client)
+    response = upload(client, header_bytes=header(audio_start=3.0))
 
     assert response.status_code == 202
     time.sleep(0.15)
-    assert not (session_dir / "livekit_report.json").exists()
+    assert not session_dir.exists()
+    assert (earlier_dir / "livekit_report.json").read_bytes() == earlier_report
+    write_span(unified)
+    pending = unified.data_dir / livekit_recording.PENDING_DIRECTORY
+    deadline = time.monotonic() + 3
+    while any(pending.iterdir()):
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    assert wait_for(session_dir / "audio.ogg").read_bytes() == AUDIO
+    report = json.loads((session_dir / "livekit_report.json").read_bytes())
+    assert report["job_id"] == JOB_ID
+    assert report["audio_recording_started_at"] == 3.0
+    assert (earlier_dir / "audio.ogg").read_bytes() == earlier_audio
+    assert (earlier_dir / "livekit_report.json").read_bytes() == earlier_report
 
 
 def test_staged_recording_survives_restart(tmp_path, monkeypatch):

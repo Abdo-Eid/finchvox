@@ -17,8 +17,10 @@ The lookup took **2.4 seconds**. In a real call, the tool span and logs at that 
 
 ## Follow the same steps on your call
 
+If you only know when the call happened, use the start times in **Sessions** to find the candidates. The list shows total call duration. Open each candidate's **Transcript** to compare the reply timings LiveKit recorded.
+
 1. Start in **Transcript**. Find a pause, interruption, or unexpected reply. If you have a recording, pause playback and select a message to jump to its speech start when LiveKit provides it. Without the recording start or speech start, the jump uses the first trace step or the message creation time, respectively, and may be approximate.
-2. Open **Trace** at the same point. Expand the agent turn and inspect the timed steps: the model, any tool calls, and speech generation. A report message can still jump to the audio when Finchvox cannot link it to a trace step.
+2. Open **Trace** at the same point. Expand the agent turn and inspect the timed steps: the model, any tool calls, and speech generation. For example, if the waveform is quiet for about four seconds and the model took three seconds to return its first output, the model wait accounts for much of the pause. The trace doesn't establish why the model was slow. A report message can still jump to the audio when Finchvox cannot link it to a trace step.
 3. Check **Logs** for warnings near that time. To navigate with the keyboard, Tab to **Log results**, use the arrow keys to move through visible rows, and press Enter to open one. Search covers the logs loaded so far. If you see `Loaded 1000 of 1200 logs`, select **Load more logs** to search the rest. Use **Metrics** to see the timing and usage values the agent reported.
 
 If nothing appears or the waveform is missing, follow [Troubleshooting](../../guides/troubleshooting/). For another way to capture your next call, try the [terminal recording example](../../examples/terminal-recording/).
@@ -34,3 +36,5 @@ To find the slowest measured reply in a saved LiveKit call:
 3. `GET /api/sessions/{session_id}/turns/{span_id}` — if the ID identifies a saved LiveKit agent turn, this returns its timings and recorded model, speech, and tool steps without the transcript. Open a `trace_url` on the same Finchvox server to inspect the exact step.
 
 For example, a result might support: “LiveKit reported a 3.6-second reply latency. The model took 2.8 seconds to return its first output.” The timings come from what LiveKit recorded about the agent's work. They do not measure what the caller heard or explain why the model was slow. Stages can overlap, so don't add their timings. A `null` timing means unavailable or not applicable, not zero.
+
+To compare several calls, use the [reply-timing notebook example](../../guides/analyze-reply-times/).

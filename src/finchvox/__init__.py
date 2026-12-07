@@ -162,7 +162,12 @@ class TraceContextLoggingHandler(logging.Handler):
                 detach(token)
 
 
-def _build_otel_log_handler(service_name: str, endpoint: str, insecure: bool):
+_LIVEKIT_OTLP_TIMEOUT_SECONDS = 1.0
+
+
+def _build_otel_log_handler(
+    service_name: str, endpoint: str, insecure: bool, *, timeout: float | None = None
+):
     """Create a stdlib logging handler plus its provider, exporting to Finchvox over OTLP."""
     from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
     from opentelemetry.instrumentation.logging.handler import LoggingHandler
@@ -171,7 +176,7 @@ def _build_otel_log_handler(service_name: str, endpoint: str, insecure: bool):
     from opentelemetry.sdk.resources import SERVICE_NAME, Resource
 
     logger_provider = LoggerProvider(resource=Resource.create({SERVICE_NAME: service_name}))
-    log_exporter = OTLPLogExporter(endpoint=endpoint, insecure=insecure)
+    log_exporter = OTLPLogExporter(endpoint=endpoint, insecure=insecure, timeout=timeout)
     logger_provider.add_log_record_processor(BatchLogRecordProcessor(log_exporter))
 
     handler = LoggingHandler(
@@ -272,7 +277,13 @@ def _setup_livekit_log_export(
         if getattr(handler, "_finchvox_livekit_handler", False):
             return getattr(handler, "_finchvox_logger_provider", None)
 
-    handler, logger_provider = _build_otel_log_handler(service_name, endpoint, insecure)
+    handler, logger_provider = _build_otel_log_handler(
+        service_name, endpoint, insecure, timeout=_LIVEKIT_OTLP_TIMEOUT_SECONDS
+    )
+    # Export failures must not enqueue more records for the same failed exporter.
+    handler.addFilter(
+        lambda record: not record.name.startswith("opentelemetry.exporter.otlp.")
+    )
     handler._finchvox_livekit_handler = True
     handler._finchvox_logger_provider = logger_provider
     root_logger.addHandler(handler)
@@ -328,7 +339,9 @@ def init_livekit(
     tracer_provider = TracerProvider(resource=resource)
     upload_endpoint = http_endpoint or _collector_http_endpoint(endpoint)
 
-    exporter = OTLPSpanExporter(endpoint=endpoint, insecure=insecure)
+    exporter = OTLPSpanExporter(
+        endpoint=endpoint, insecure=insecure, timeout=_LIVEKIT_OTLP_TIMEOUT_SECONDS
+    )
     tracer_provider.add_span_processor(BatchSpanProcessor(exporter))
 
     # Feeds the Environment tab: OS, Python and installed package versions.

@@ -40,7 +40,7 @@ Terminal recording uses two switches: `lk agent console --record` writes a local
 
 `init_livekit()` sends traces and, by default, Python logs to `localhost:4317` using OpenTelemetry's gRPC protocol. The session-end hook builds a `SessionReport` with LiveKit's final conversation, events, usage, and recording metadata. It sends queued traces and logs before uploading the report and finished audio over HTTP, then schedules one more send for spans that end during shutdown. Errors are logged without interrupting shutdown.
 
-For report and recording uploads, the Python integration waits up to three seconds to connect and five seconds for a response once the request has been sent. These limits apply to each HTTP attempt and allow a large recording more time to upload. The gRPC exporter has separate retry behavior, so a collector outage that also affects gRPC can take longer to shut down.
+For report and recording uploads, the Python integration waits up to three seconds to connect and five seconds for a response once the request has been sent. These limits apply to each HTTP attempt and allow a large recording more time to upload. LiveKit's Finchvox trace and log exporters use a separate one-second gRPC deadline per batch. Export errors can still appear in local agent logs, but are not sent back to Finchvox by its own log exporter.
 
 | Artifact | HTTP POST path |
 |---|---|

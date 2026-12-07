@@ -21,6 +21,7 @@ These links point to the public documentation. The dashboard, collector, and ses
 
 - [Install without Docker](https://abdo-eid.github.io/finchvox/guides/python-install/): Install this version from Git with uv.
 - [Connect with Python](https://abdo-eid.github.io/finchvox/guides/python-integration/): Send a local copy without replacing LiveKit Cloud uploads.
+- [Analyze reply times](https://abdo-eid.github.io/finchvox/guides/analyze-reply-times/): Compare measured replies across calls from a notebook or assistant and cite the timed trace steps.
 - [Troubleshooting](https://abdo-eid.github.io/finchvox/guides/troubleshooting/): Diagnose missing sessions, recordings, and transcripts or duplicate spans.
 - [Server and UI settings](https://abdo-eid.github.io/finchvox/reference/settings/): Look up ports, storage, upload limits, and display options.
 - [Data and privacy](https://abdo-eid.github.io/finchvox/reference/data-and-privacy/): Understand what is stored locally and what may go to LiveKit Cloud.

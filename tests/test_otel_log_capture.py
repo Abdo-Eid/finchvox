@@ -86,3 +86,16 @@ def test_livekit_log_setup_does_not_add_duplicate_handlers(isolated_log_capture)
 
     assert second is first
     assert len(otel_handlers(root)) == 1
+
+
+def test_livekit_does_not_export_otlp_failures_to_the_same_collector(isolated_log_capture):
+    _, exporter = isolated_log_capture
+    provider = finchvox._setup_livekit_log_export("agent", "localhost:4317", True)
+
+    logging.getLogger("opentelemetry.exporter.otlp.proto.grpc.exporter").error("Export failed")
+    logging.getLogger("livekit.agents").warning("Application message")
+    assert provider.force_flush()
+
+    assert [item.log_record.body for item in exporter.get_finished_logs()] == [
+        "Application message"
+    ]

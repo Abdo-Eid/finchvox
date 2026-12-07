@@ -1,0 +1,13 @@
+---
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
+---
+
+<StarlightPage frontmatter={{
+  title: 'Page not found',
+  description: 'The requested Finchvox documentation page could not be found.',
+  template: 'splash',
+  pagefind: false,
+  editUrl: false,
+}}>
+  <p>This page may have moved. <a href={import.meta.env.BASE_URL}>Return to Finchvox Docs</a> or use search to find what you need.</p>
+</StarlightPage>
