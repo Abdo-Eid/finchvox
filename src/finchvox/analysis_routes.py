@@ -1,0 +1,92 @@
+"""HTTP entry points for local analysis."""
+
+from contextlib import contextmanager
+from typing import Annotated
+
+from fastapi import APIRouter, FastAPI, HTTPException, Path, Query
+
+from finchvox.analysis_index import AnalysisIndex, AnalysisUnavailable, IndexChanged
+from finchvox.analysis_query import catalog, get_span, list_spans, query
+from finchvox.analysis_types import (
+    API_PREFIX,
+    CURSOR_PATTERN,
+    MAX_PAGE_SIZE,
+    Catalog,
+    QueryRequest,
+    QueryResult,
+    SpanDetail,
+    SpanPage,
+)
+from finchvox.session import SAFE_SESSION_ID
+
+SessionId = Annotated[str, Path(pattern=f"^{SAFE_SESSION_ID.pattern}$")]
+_INDEX_RESPONSES = {
+    400: {"description": "Unsupported query field, operator, value, or mismatched cursor."},
+    409: {"description": "Analysis evidence changed; restart from the first page."},
+    503: {"description": "The background index is not ready; retry shortly."},
+}
+
+
+@contextmanager
+def _analysis_errors():
+    try:
+        yield
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+    except IndexChanged as error:
+        raise HTTPException(409, "Analysis evidence changed. Retry from the first page.") from error
+    except AnalysisUnavailable as error:
+        raise HTTPException(503, "The analysis index is not ready. Retry shortly.") from error
+
+
+def register_analysis_routes(app: FastAPI, index: AnalysisIndex) -> None:
+    router = APIRouter(prefix=API_PREFIX, tags=["Local analysis"])
+
+    @router.get("/catalog")
+    def analysis_catalog() -> Catalog:
+        """Discover analysis datasets, counting units, supported fields and examples."""
+        return catalog(index)
+
+    @router.post("/query", responses=_INDEX_RESPONSES, max_body_size=32 * 1024)
+    def analysis_query(request: QueryRequest) -> QueryResult:
+        """Read rows or counts for a UTC window from the saved LiveKit archive.
+
+        POST carries a structured, read-only query. Discover allowed fields and
+        operators in the catalog. Bounds are inclusive at the start and exclusive
+        at the end. Pass a returned cursor with the same request to get the next
+        page. Counts and rows use the same index revision.
+        """
+        with _analysis_errors():
+            return query(index, request)
+
+    @router.get("/sessions/{session_id}/spans", responses={
+        **_INDEX_RESPONSES, 404: {"description": "No indexed LiveKit session with this ID."},
+    })
+    def analysis_spans(
+        session_id: SessionId,
+        limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = 50,
+        cursor: Annotated[str | None, Query(pattern=CURSOR_PATTERN)] = None,
+    ) -> SpanPage:
+        """Read a page of timing-only spans, including hidden wrappers and untimed spans."""
+        with _analysis_errors():
+            page = list_spans(index, session_id, limit, cursor)
+        if page is None:
+            raise HTTPException(404, "Indexed LiveKit session not found.")
+        return page
+
+    @router.get("/sessions/{session_id}/spans/{span_id}", responses={
+        **_INDEX_RESPONSES, 404: {"description": "No indexed LiveKit span with this ID."},
+    })
+    def analysis_span(session_id: SessionId, span_id: Annotated[str, Path(max_length=256)]) -> SpanDetail:
+        """Read exact span timing and up to 50 model, speech, or tool steps for an agent turn.
+
+        Turn timings are recorded on the span. A reply measurement from a report
+        may link to this span even when the span's own reply latency is null.
+        """
+        with _analysis_errors():
+            result = get_span(index, session_id, span_id)
+        if result is None:
+            raise HTTPException(404, "Indexed LiveKit span not found.")
+        return result
+
+    app.include_router(router)

@@ -7,6 +7,7 @@ which handle data ingestion from LiveKit Agents and Pipecat applications.
 
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated
 
@@ -35,7 +36,8 @@ _INVALID_JSON_ERRORS = (ValueError, RecursionError)
 
 
 def register_collector_routes(
-    app: FastAPI, audio_handler: AudioHandler, prefix: str = "/collector"
+    app: FastAPI, audio_handler: AudioHandler, prefix: str = "/collector",
+    *, on_session_changed: Callable[[str], None] | None = None,
 ):
     """
     Register collector routes on an existing FastAPI app with URL prefix.
@@ -200,6 +202,8 @@ def register_collector_routes(
             )
 
         await run_in_threadpool(store_livekit_report, audio_handler.data_dir, trace_id, report)
+        if on_session_changed is not None:
+            on_session_changed(trace_id)
         logger.info(
             f"Resolved LiveKit SessionReport to trace {trace_id[:8]}..."
         )
@@ -223,6 +227,8 @@ def register_collector_routes(
             )
 
         await run_in_threadpool(store_livekit_report, audio_handler.data_dir, trace_id, report)
+        if on_session_changed is not None:
+            on_session_changed(trace_id)
         logger.info(f"Received LiveKit SessionReport for {trace_id[:8]}...")
         return JSONResponse(
             status_code=status.HTTP_201_CREATED,

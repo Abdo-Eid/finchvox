@@ -7,26 +7,25 @@ These links point to the public documentation. The dashboard, collector, and ses
 ## Get started
 
 - [Quickstart overview](https://abdo-eid.github.io/finchvox/start/overview/): Learn what Finchvox captures and choose a setup.
-- [Run Finchvox with Docker](https://abdo-eid.github.io/finchvox/start/install/): Start the local dashboard from the published image.
+- [Install Finchvox](https://abdo-eid.github.io/finchvox/start/install/): Start the local dashboard with Docker or install it from Git with uv.
 - [Connect a LiveKit agent](https://abdo-eid.github.io/finchvox/start/connect/): Redirect SDK observability uploads to your local collector.
 - [Replay your first call](https://abdo-eid.github.io/finchvox/start/replay/): Walk through a synthetic session before replaying your own call.
+
+## Setup & troubleshooting
+
+- [Connect with Python](https://abdo-eid.github.io/finchvox/guides/python-integration/): Send a local copy without replacing LiveKit Cloud uploads.
+- [Docker Compose and networking](https://abdo-eid.github.io/finchvox/examples/docker/): Build from source, connect containers, and preserve saved sessions.
+- [Troubleshooting](https://abdo-eid.github.io/finchvox/guides/troubleshooting/): Diagnose missing sessions, recordings, transcripts, or analysis results.
 
 ## Examples
 
 - [Run a complete LiveKit agent](https://abdo-eid.github.io/finchvox/examples/livekit-agent/): Run the included Python agent and make a test call.
-- [Docker Compose and networking](https://abdo-eid.github.io/finchvox/examples/docker/): Build from source, connect containers, and preserve saved sessions.
 - [Record a terminal voice call](https://abdo-eid.github.io/finchvox/examples/terminal-recording/): Capture a microphone call without joining a LiveKit room.
 
-## Guides and reference
+## Reference
 
-- [Install without Docker](https://abdo-eid.github.io/finchvox/guides/python-install/): Install this version from Git with uv.
-- [Connect with Python](https://abdo-eid.github.io/finchvox/guides/python-integration/): Send a local copy without replacing LiveKit Cloud uploads.
-- [Analyze reply times](https://abdo-eid.github.io/finchvox/guides/analyze-reply-times/): Compare measured replies across calls from a notebook or assistant and cite the timed trace steps.
-- [Troubleshooting](https://abdo-eid.github.io/finchvox/guides/troubleshooting/): Diagnose missing sessions, recordings, and transcripts or duplicate spans.
+- [Analysis API, CLI and MCP](https://abdo-eid.github.io/finchvox/reference/analysis/): Find and cite slow replies or tool errors, and connect a script or assistant to a local Finchvox instance.
+- [LiveKit capture and uploads](https://abdo-eid.github.io/finchvox/reference/livekit-capture/): See what the collector receives and how recordings and reports attach to calls.
 - [Server and UI settings](https://abdo-eid.github.io/finchvox/reference/settings/): Look up ports, storage, upload limits, and display options.
 - [Data and privacy](https://abdo-eid.github.io/finchvox/reference/data-and-privacy/): Understand what is stored locally and what may go to LiveKit Cloud.
-- [LiveKit capture and uploads](https://abdo-eid.github.io/finchvox/reference/livekit-capture/): See what the collector receives and how recordings and reports attach to calls.
-
-## Optional
-
 - [Pipecat compatibility](https://abdo-eid.github.io/finchvox/reference/pipecat/): Read about the maintenance-only Pipecat integration.

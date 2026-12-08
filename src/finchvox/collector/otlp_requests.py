@@ -12,8 +12,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceResponse,
 )
 
-from .log_writer import LogWriter
-from .writer import SpanWriter
+from .writer import LogWriter, SpanWriter
 
 
 def _stored(write: Callable[..., bool], *args) -> bool:

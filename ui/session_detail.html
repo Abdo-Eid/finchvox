@@ -310,7 +310,12 @@
                         <div><div class="metric-kicker">Turn latency</div><div class="metric-title">End-to-end response</div></div>
                         <div class="metric-stat"><span>p95</span><strong x-text="metricsData?.user_bot_latency ? `${metricsData.user_bot_latency.stats.p95_ms.toFixed(0)} ms` : ''"></strong></div>
                     </div>
-                    <div class="h-[220px]"><canvas id="user-bot-latency-chart"></canvas></div>
+                    <div x-show="metricsData?.user_bot_latency?.data_points.length" class="h-[220px]">
+                        <canvas id="user-bot-latency-chart"></canvas>
+                    </div>
+                    <p x-show="metricsData?.user_bot_latency?.data_points.length === 0" class="empty-state">
+                        No reply timestamps to plot.
+                    </p>
                 </div>
                 <template x-for="service in (metricsData?.services || [])" :key="service">
                     <div class="metric-card">

@@ -14,9 +14,9 @@ const pages = [
   'examples/livekit-agent/',
   'examples/docker/',
   'examples/terminal-recording/',
-  'guides/python-install/',
   'guides/python-integration/',
   'guides/troubleshooting/',
+  'reference/analysis/',
   'reference/settings/',
   'reference/data-and-privacy/',
   'reference/livekit-capture/',
@@ -34,6 +34,25 @@ test('the full site is generated under the Pages project path', async () => {
   await stat(new URL('pagefind/pagefind.js', dist));
   const root = await readdir(dist);
   assert.ok(!root.some((entry) => /^(?:\.|private$|archive$|console-recordings$)/.test(entry)));
+});
+
+test('former analysis guides and first replay lead to the slow-reply recipe', async () => {
+  const recipe = 'reference/analysis/#find-and-cite-a-slow-reply';
+  for (const route of ['guides/analyze-reply-times/', 'guides/analyze-saved-sessions/']) {
+    const html = await getPage(route);
+    const refresh = html.match(/<meta http-equiv="refresh" content="0;\s*url=([^"]+)"/i);
+    assert.ok(refresh, `static redirect for ${route}`);
+    assert.equal(new URL(refresh[1], `${origin}${base}${route}`).href, `${origin}${base}${recipe}`);
+  }
+  assert.match(await getPage('reference/analysis/'), /id="find-and-cite-a-slow-reply"/);
+  assert.match(await getPage('start/replay/'), /href="[^"]*reference\/analysis\/#find-and-cite-a-slow-reply"/);
+});
+
+test('the previous Python install URL redirects to the quickstart alternative', async () => {
+  const html = await getPage('guides/python-install/');
+  const refresh = html.match(/<meta http-equiv="refresh" content="0;\s*url=([^"]+)"/i);
+  assert.ok(refresh, 'static redirect for the old install guide');
+  assert.equal(refresh[1], `${base}start/install/#without-docker`);
 });
 
 test('both LLM index spellings publish the same text and link to built docs', async () => {
@@ -58,17 +77,21 @@ test('the quickstart has linear next-page navigation', async () => {
     const html = await getPage(route);
     assert.ok(html.includes(`href="${base}${steps[index + 1]}" rel="next"`), `next page for ${route}`);
   }
+  assert.doesNotMatch(await getPage('start/replay/'), /rel="next"/);
+  assert.doesNotMatch(await getPage('guides/troubleshooting/'), /rel="(?:prev|next)"/);
 });
 
-test('the quickstart starts with the published image and only the HTTP collector', async () => {
-  const install = (await getPage('start/install/')).replace(/<[^>]*>/g, '');
-  assert.ok(install.includes('docker pull ghcr.io/abdo-eid/finchvox:main'));
-  assert.ok(install.includes('docker run'));
-  assert.match(install, /127\.0\.0\.1:3000:3000/);
-  assert.match(install, /finchvox-data:\/data/);
-  assert.doesNotMatch(install, /uv tool install|4317:4317/);
+test('the quickstart leads with Docker and offers a Python alternative on the same page', async () => {
+  const install = await getPage('start/install/');
+  assert.ok(install.includes('id="without-docker"'));
+  const [docker, python] = install.split('id="without-docker"').map((chunk) => chunk.replace(/<[^>]*>/g, ''));
+  assert.ok(docker.includes('docker pull ghcr.io/abdo-eid/finchvox:main'));
+  assert.ok(docker.includes('docker run'));
+  assert.match(docker, /127\.0\.0\.1:3000:3000/);
+  assert.match(docker, /finchvox-data:\/data/);
+  assert.doesNotMatch(docker, /uv tool install|4317:4317/);
+  assert.match(python, /uv tool install/);
   assert.match(await getPage('start/connect/'), /LIVEKIT_OBSERVABILITY_URL/);
-  assert.match((await getPage('guides/python-install/')).replace(/<[^>]*>/g, ''), /uv tool install/);
 });
 
 test('the site covers LiveKit uploads and Docker operations beyond the quickstart', async () => {
@@ -95,24 +118,28 @@ test('the site covers LiveKit uploads and Docker operations beyond the quickstar
   }
 });
 
-test('the homepage has only one main button, linking to the quickstart', async () => {
+test('the homepage has one button, linking to the quickstart', async () => {
   const home = await getPage('');
   const setupLink = `href="${base}start/overview/"`;
   assert.equal(home.match(/class="sl-link-button\b/g)?.length, 1, 'one main button');
   assert.equal(home.split(setupLink).length - 1, 1, 'one link to the quickstart');
   assert.match(home, new RegExp(`${setupLink}[^>]*>Start here`));
+  assert.ok(!home.includes('Analyze saved sessions'), 'no separate analysis action on the homepage');
   assert.ok(!home.includes('Pick your starting point'), 'no second choice section');
   assert.ok(!home.includes(`href="${base}examples/docker/"`), 'no separate Docker entry on the homepage');
 });
 
-test('the homepage preserves the original bird and shows a real app screenshot', async () => {
+test('the homepage preserves the original bird and shows three linked app screenshots', async () => {
   const home = await getPage('');
   const hero = home.match(/<section class="home-hero"[\s\S]*?<\/section>/)?.[0];
   assert.ok(hero, 'homepage hero section');
   assert.match(hero, /<img\b[^>]*src="[^"]*finchvox-logo[^"]*"/);
   assert.match(hero, /<h1 id="_top"[^>]*>Debug voice agents<\/h1>/);
-  assert.match(hero, /<img\b[^>]*src="[^"]*livekit-replay-screenshot[^"]*"/);
-  assert.match(hero, /Screenshot from a synthetic call/);
+  for (const view of ['sessions', 'transcript', 'trace']) {
+    assert.match(hero, new RegExp(`<a\\b[^>]*href="[^"]*livekit-insights-${view}[^"]*\\.png"`));
+    assert.match(hero, new RegExp(`<img\\b[^>]*src="[^"]*livekit-insights-${view}[^"]*"`));
+  }
+  assert.match(hero, /Finchvox screenshots from synthetic calls/);
   assert.doesNotMatch(hero, /data-replay-preview/);
   assert.match(await getPage('start/replay/'), /data-replay-preview/);
   const siteTitle = home.match(/<a\b[^>]*class="site-title\b[^"]*"[^>]*>[\s\S]*?<\/a>/)?.[0];

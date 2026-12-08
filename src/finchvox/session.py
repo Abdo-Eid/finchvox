@@ -10,7 +10,7 @@ from typing import BinaryIO, Optional
 
 from loguru import logger
 
-from finchvox.adapters import LiveKitAdapter, PipecatAdapter, detect_platform
+from finchvox.adapters import get_adapter
 from finchvox.audio_utils import find_chunks, find_finalized_audio
 from finchvox.collector.config import (
     ALREADY_COMPRESSED_AUDIO,
@@ -20,6 +20,7 @@ from finchvox.collector.config import (
     UNZIPPED_TEXT_DIVISOR,
 )
 from finchvox.session_lock import session_write_lock
+from finchvox.trace_fields import elapsed_ms, session_labels, trace_bounds, unique_spans
 
 # Import and deletion use the session ID as a single child of the sessions dir.
 SAFE_SESSION_ID = re.compile(r"[A-Za-z0-9_-]+")
@@ -61,16 +62,6 @@ def _read_jsonl_file(file_path: Path) -> list[dict]:
     return records
 
 
-class Trace:
-    def __init__(self, turn_count: int):
-        self.turn_count = turn_count
-
-    def to_dict(self) -> dict:
-        return {
-            "turn_count": self.turn_count,
-        }
-
-
 class Session:
     def __init__(self, session_dir: Path, *, load_metadata: bool = True):
         self.session_dir = session_dir
@@ -92,40 +83,8 @@ class Session:
     def trace_file(self) -> Path:
         return self.session_dir / f"trace_{self.session_id}.jsonl"
 
-    def _extract_service_name(self, span: dict) -> str | None:
-        resource = span.get("resource", {})
-        for attr in resource.get("attributes", []):
-            if attr.get("key") == "service.name":
-                return attr.get("value", {}).get("string_value")
-        return None
-
-    def _update_min_start(self, current: int | None, span: dict) -> int | None:
-        if "start_time_unix_nano" not in span:
-            return current
-        start_nano = int(span["start_time_unix_nano"])
-        if current is None or start_nano < current:
-            return start_nano
-        return current
-
-    def _update_max_end(self, current: int | None, span: dict) -> int | None:
-        if "end_time_unix_nano" not in span:
-            return current
-        end_nano = int(span["end_time_unix_nano"])
-        if current is None or end_nano > current:
-            return end_nano
-        return current
-
-    def _detect_platform(self, spans: list[dict]) -> str:
-        return detect_platform(spans)
-
-    def _get_turn_span_names(self, platform: str) -> list[str]:
-        if platform == "livekit":
-            return LiveKitAdapter().get_turn_span_names()
-        return PipecatAdapter().get_turn_span_names()
-
     def _load_metadata(self):
         self._error_count = 0
-        span_count = 0
         turn_count = 0
         min_start = None
         max_end = None
@@ -133,31 +92,27 @@ class Session:
         spans = []
 
         try:
-            with open(self.trace_file, "r") as f:
-                for line in f:
-                    if line.strip():
-                        span = json.loads(line)
-                        spans.append(span)
-                        span_count += 1
-                        min_start = self._update_min_start(min_start, span)
-                        max_end = self._update_max_end(max_end, span)
-                        if service_name is None:
-                            service_name = self._extract_service_name(span)
-
-            platform = self._detect_platform(spans)
-            turn_span_names = self._get_turn_span_names(platform)
-            adapter = LiveKitAdapter() if platform == "livekit" else PipecatAdapter()
+            spans = unique_spans(_read_jsonl_file(self.trace_file))
+            # An absent timestamp is allowed, but importing an explicit null
+            # would replace a valid session with a malformed trace record.
+            if any(span.get(key, 0) is None for span in spans
+                   for key in ("start_time_unix_nano", "end_time_unix_nano")):
+                raise ValueError("Span timestamps must be integers or omitted")
+            min_start, max_end = trace_bounds(spans)
+            adapter = get_adapter(spans)
+            turn_span_names = adapter.get_turn_span_names()
             for span in spans:
                 if span.get("name") in turn_span_names:
                     turn_count += 1
                 if adapter.normalize_span(span).get("_normalized", {}).get("is_error"):
                     self._error_count += 1
-            self._platform = platform
+            service_name = session_labels(spans)["service_name"]
+            self._platform = adapter.get_platform()
         except MALFORMED_SESSION_ERRORS as e:
             self.load_error = str(e) or type(e).__name__
             print(f"Error loading session {self.trace_file}: {e}")
 
-        self._span_count = span_count
+        self._span_count = len(spans)
         self._turn_count = turn_count
         self._min_start_nano = min_start
         self._max_end_nano = max_end
@@ -200,9 +155,7 @@ class Session:
 
     @property
     def duration_ms(self) -> float | None:
-        if self._min_start_nano and self._max_end_nano:
-            return (self._max_end_nano - self._min_start_nano) / 1_000_000
-        return None
+        return elapsed_ms(self._min_start_nano, self._max_end_nano)
 
     @property
     def service_name(self) -> str | None:
@@ -215,10 +168,6 @@ class Session:
     @property
     def error_count(self) -> int:
         return self._error_count
-
-    @property
-    def trace(self) -> Trace:
-        return Trace(turn_count=self.turn_count)
 
     def get_audio_size_bytes(self) -> int | None:
         audio_file = find_finalized_audio(self.session_dir)
@@ -248,7 +197,7 @@ class Session:
             "end_time": self.end_time,
             "duration_ms": self.duration_ms,
             "audio_size_mb": audio_size_mb,
-            "trace": self.trace.to_dict(),
+            "trace": {"turn_count": self.turn_count},
             "log_count": self.log_count,
         }
 

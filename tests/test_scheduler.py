@@ -1,19 +1,17 @@
+import asyncio
 import os
 import time
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-pytest.importorskip("apscheduler")
-
-from finchvox.scheduler import (
+from finchvox.audio_compressor import (
     compress_pending_sessions,
     find_sessions_to_compress,
-    get_scheduler,
-    start_scheduler,
-    stop_scheduler,
 )
+from finchvox.server import UnifiedServer
 
 
 def make_session_with_chunks(
@@ -122,7 +120,7 @@ class TestFindSessionsToCompress:
 
 class TestCompressPendingSessions:
     def test_compresses_eligible_sessions(self, temp_data_dir, session_with_old_chunks):
-        with patch("finchvox.scheduler.AudioCompressor") as mock_compressor_class:
+        with patch("finchvox.audio_compressor.AudioCompressor") as mock_compressor_class:
             mock_compressor = mock_compressor_class.return_value
             mock_compressor.compress.return_value = True
 
@@ -153,7 +151,7 @@ class TestCompressPendingSessions:
         create_wav_file(chunk_path)
         os.utime(chunk_path, (old_time, old_time))
 
-        with patch("finchvox.scheduler.AudioCompressor") as mock_compressor_class:
+        with patch("finchvox.audio_compressor.AudioCompressor") as mock_compressor_class:
             mock_compressor = mock_compressor_class.return_value
             mock_compressor.compress.side_effect = [True, False]
 
@@ -165,48 +163,25 @@ class TestCompressPendingSessions:
             assert mock_compressor.compress.call_count == 2
 
 
-class TestSchedulerLifecycle:
-    def test_get_scheduler_returns_scheduler(self):
-        import finchvox.scheduler as sched_module
+@pytest.mark.asyncio
+async def test_server_starts_compression_immediately_and_stops_its_scheduler(tmp_path, monkeypatch):
+    servers = [UnifiedServer(data_dir=tmp_path / name) for name in ("first", "second")]
+    schedulers = [AsyncIOScheduler(), AsyncIOScheduler()]
+    jobs_ran = {server.data_dir: asyncio.Event() for server in servers}
+    loop = asyncio.get_running_loop()
 
-        sched_module._scheduler = None
-        scheduler = get_scheduler()
-        assert scheduler is not None
-        sched_module._scheduler = None
+    def compress(data_dir):
+        loop.call_soon_threadsafe(jobs_ran[data_dir].set)
 
-    @pytest.mark.asyncio
-    async def test_start_and_stop_scheduler(self, temp_data_dir):
-        import finchvox.scheduler as sched_module
+    async def serve():
+        async with asyncio.timeout(3):
+            await asyncio.gather(*(ran.wait() for ran in jobs_ran.values()))
 
-        sched_module._scheduler = None
+    monkeypatch.setattr("finchvox.server.AsyncIOScheduler", iter(schedulers).__next__)
+    monkeypatch.setattr("finchvox.server.compress_pending_sessions", compress)
+    for server in servers:
+        monkeypatch.setattr(server, "start_grpc", AsyncMock())
+        monkeypatch.setattr(server, "start_http", serve)
 
-        start_scheduler(temp_data_dir, interval_minutes=1, min_inactive_minutes=5)
-        scheduler = get_scheduler()
-        assert scheduler.running
-
-        stop_scheduler()
-        assert sched_module._scheduler is None
-
-    def test_stop_scheduler_when_not_running(self):
-        import finchvox.scheduler as sched_module
-
-        sched_module._scheduler = None
-        stop_scheduler()
-        assert sched_module._scheduler is None
-
-    @pytest.mark.asyncio
-    async def test_scheduler_runs_immediately_on_start(self, temp_data_dir):
-        import asyncio
-
-        import finchvox.scheduler as sched_module
-
-        sched_module._scheduler = None
-
-        with patch("finchvox.scheduler.compress_pending_sessions") as mock_compress:
-            start_scheduler(temp_data_dir, interval_minutes=1, min_inactive_minutes=5)
-
-            await asyncio.sleep(0.1)
-
-            mock_compress.assert_called_once()
-
-            stop_scheduler()
+    await asyncio.gather(*(server.start() for server in servers))
+    assert all(not scheduler.running for scheduler in schedulers)

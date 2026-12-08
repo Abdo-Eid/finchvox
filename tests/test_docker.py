@@ -20,6 +20,7 @@ import urllib.request
 import uuid
 import zipfile
 from pathlib import Path
+from urllib.error import HTTPError
 
 import pytest
 import yaml
@@ -205,6 +206,19 @@ class TestContainerSmoke:
         while trace_id not in self._sessions(base_url) and time.monotonic() < deadline:
             time.sleep(0.5)
         assert trace_id in self._sessions(base_url)
+
+        # The base image can index saved LiveKit spans without the optional SDK or MCP extra.
+        analysis_spans = f"{base_url}/api/v1/sessions/{trace_id}/spans"
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                with urllib.request.urlopen(analysis_spans, timeout=10) as response:
+                    assert [span["name"] for span in json.load(response)["spans"]] == ["agent_session"]
+                break
+            except HTTPError as error:
+                if error.code not in (404, 503) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.25)
 
         # A recording uploads, and the session downloads with it.
         recording = os.urandom(50_000)

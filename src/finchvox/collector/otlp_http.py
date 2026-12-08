@@ -21,9 +21,8 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 
 from .config import MAX_OTLP_BYTES
 from .livekit_job_logs import LiveKitJobLogs
-from .log_writer import LogWriter
 from .otlp_requests import write_logs_request, write_trace_request
-from .writer import SpanWriter
+from .writer import LogWriter, SpanWriter
 
 PROTOBUF_MEDIA_TYPE = "application/x-protobuf"
 

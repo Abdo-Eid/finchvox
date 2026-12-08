@@ -10,13 +10,15 @@ Engineering findings worth keeping across changes. Use the [docs site](../docs-s
 
 **Timing and attribution are different.** The selected-turn read follows recorded parent IDs, not overlapping timestamps. It reports up to 50 model, speech, and tool steps plus the full count. Timings are SDK measurements, not measurements of audible latency. Report-only tool events have generated IDs and aren't timed trace steps. Transcript-to-trace links are useful for navigation, but even a unique speaker/text match is different from a recorded parent relationship.
 
+**Test archive replacement against an already-populated index.** An import can succeed even when some fields cannot be projected into analysis. For example, importing a ZIP with a `null` span name used to leave the saved trace in place and take all analysis reads offline. The regression replaces an indexed archive with that input, checks that a healthy archive still answers queries, and restores the damaged archive without restarting. A separate case test uses the actual filesystem: two spellings can refer to one saved folder on Windows and to two different folders on Linux.
+
 ## API reference and response behavior
 
 The [generated OpenAPI reference](http://127.0.0.1:3000/openapi.json) lists the running app's routes. The November 2026 audit found incomplete field schemas on several JSON reads, JSON advertised for audio, ZIP and OTLP protobuf responses, and missing collector request-body or success-status declarations. The app currently declares API version `0.1.0`, while the package is `0.0.18`; don't use the API version to identify the installed release without verifying what it represents.
 
-When an operation becomes a supported client contract, compare its generated description with an actual request and response. Fix the declarations on the FastAPI routes using typed responses, body types, and route metadata. The selected-turn route already uses a declared response type. Grouping reads, ingestion, and archive management in the reference can improve discovery without changing access.
+When an operation becomes a supported client contract, compare its generated description with an actual request and response. The versioned catalog, query, and span routes declare response types in FastAPI. Grouping reads, ingestion, and archive management in the reference can improve discovery without changing access.
 
-Other behavior to account for when a client needs it: log reads return the earliest `limit` entries without a date window or cursor; `last_span_time` is the last span end encountered, not necessarily the latest by time; `/audio/status` can return `200` with no audio for a missing session while `/trace` returns `404`.
+Other behavior to account for when a client needs it: log reads return the earliest `limit` entries without a date window or cursor; `/audio/status` can return `200` with no audio for a missing session while `/trace` returns `404`.
 
 ## Upload acknowledgments
 
@@ -45,3 +47,9 @@ For seek accuracy, compare the browser player's actual seek position with speech
 ## Replay performance
 
 Measure archive listing, trace rendering, and audio loading separately. In a local synthetic check on 6 December 2026, the file-based listing took about 80 ms for 10 sessions, 530 ms for 50, and 2.04 s for 200 (120 spans each, median of five repository calls). Switching to a 350-row Trace view and waiting two animation frames took about 200 ms in one Chrome run. Loading and decoding a 300-second, 28.8 MB WAV took about 2.57 s (median of three loopback loads). These are local baselines, not production budgets. Use the same fixtures for comparison if the relevant path becomes a bottleneck.
+
+## Docker image size
+
+**Historical baseline, 7 November 2026.** On `python:3.13-slim`, using plain Uvicorn reduced the image from 201 MB to 177 MB without changing the measured 1.2-second startup. Skipping precompiled Python bytecode took it to 165 MB and 2.0 seconds. Alpine took it to 105 MB and 1.9–2.2 seconds, with the tradeoff of a different C library and fewer compatible package builds. The optional ffmpeg build was about 625 MB. These sizes describe the test builds.
+
+All four builds served the UI and accepted a span. Plain Uvicorn kept the Debian base and startup time. Its optional faster event loop and HTTP parser only affect HTTP traffic; they do not affect gRPC, and their impact on concurrent uploads is unmeasured.

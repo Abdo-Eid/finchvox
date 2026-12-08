@@ -23,7 +23,7 @@ finchvox.init(service_name="my-pipecat-bot")
 processor = FinchvoxProcessor()
 ```
 
-See the [Pipecat example projects](https://github.com/Abdo-Eid/finchvox/tree/main/examples/pipecat) for pipeline placement. Don't use the LiveKit-specific hooks or environment variable with Pipecat.
+Set `enable_tracing=True` on your `PipelineWorker`. The Finchvox processor disables itself if tracing is off. See the [Pipecat example projects](https://github.com/Abdo-Eid/finchvox/tree/main/examples/pipecat) for pipeline placement. Don't use the LiveKit-specific hooks or environment variable with Pipecat.
 
 If you want chunked Pipecat audio compressed to Opus in Docker, set `FINCHVOX_INSTALL_FFMPEG=true` and rebuild. See [Compose settings](../../examples/docker/#compose-settings).
 

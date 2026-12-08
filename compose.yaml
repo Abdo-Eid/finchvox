@@ -1,4 +1,4 @@
-# Runs the Finchvox server. See docs/DOCKER.md.
+# Runs the Finchvox server. See docs-site/src/content/docs/examples/docker.md.
 #
 #   docker compose up -d --build     start, rebuilding the image if needed
 #   docker compose logs -f           follow the server output

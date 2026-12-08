@@ -71,6 +71,9 @@ DEFAULT_CONFIG = SpanTypeConfig("OTHER", "other", "bar-default")
 
 
 class LiveKitAdapter(BaseTraceAdapter):
+    # Imported traces can contain the older generic turn name.
+    reply_span_names = ("agent_turn", "turn")
+
     def get_platform(self) -> str:
         return "livekit"
 

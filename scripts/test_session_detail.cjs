@@ -20,7 +20,7 @@ function setup({ response = { ok: true } } = {}) {
         conversationViewMixin: mixin,
         metricsViewMixin: mixin,
         environmentViewMixin: mixin,
-        async fetch(url, options) { calls.push([options.method, url]); return response; },
+        async fetch(url, options) { calls.push([options?.method, url]); return response; },
     });
     app.sessionId = 'disposable';
     const dialog = {
@@ -93,4 +93,32 @@ test('ArrowDown and Enter open the first visible log after filtering', () => {
 
     assert.equal(app.highlightedLog, error);
     assert.equal(app.selectedLog, error);
+});
+
+test('the final poll applies its spans and updates the clock for the selected span', async () => {
+    const es = (ms) => String(ms * 1_000_000);
+    const root = {
+        span_id_hex: 'root',
+        end_time_unix_nano: es(60),
+        _normalized: { category: 'root' },
+        timing: { start_time_unix_nano: es(10), end_time_unix_nano: es(60), relative_time_ms: 0, duration_ms: 50 },
+    };
+    const turn = {
+        span_id_hex: 'reply',
+        parent_span_id_hex: 'root',
+        timing: { start_time_unix_nano: es(20), end_time_unix_nano: es(30), relative_time_ms: 10, duration_ms: 10 },
+    };
+    const { app } = setup({ response: { ok: true, async json() { return { spans: [root, turn] }; } } });
+    app.spans = [app.enrichSpan({ ...turn, timing: { ...turn.timing, relative_time_ms: 0 } })];
+    app.selectedSpan = app.spans[0];
+    app.isPolling = true;
+    app.buildWaterfallTree = () => {};
+    app.reloadAudioIfNotPlaying = async () => {};
+
+    await app.pollForSpans();
+
+    assert.equal(app.isPolling, false);
+    assert.equal(app.spans.length, 2);
+    assert.equal(app.selectedSpan.timing.relative_time_ms, 10);
+    assert.equal(app.minTime, 10);
 });

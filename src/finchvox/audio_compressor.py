@@ -1,6 +1,7 @@
 import shutil
 import subprocess
 import tempfile
+import time
 import wave
 from pathlib import Path
 
@@ -175,3 +176,48 @@ class AudioCompressor:
                 shutil.rmtree(backup, ignore_errors=True)
         shutil.rmtree(backup, ignore_errors=True)
         return True
+
+
+def _session_needs_compression(
+    session_dir: Path, min_inactive_threshold: float, max_inactive_threshold: float
+) -> bool:
+    chunks = list((session_dir / "audio").glob("chunk_*.wav"))
+    if not chunks:
+        return False
+    latest_chunk_mtime = max(chunk.stat().st_mtime for chunk in chunks)
+    return max_inactive_threshold < latest_chunk_mtime < min_inactive_threshold
+
+
+def find_sessions_to_compress(
+    sessions_dir: Path, min_inactive_minutes: int = 1, max_inactive_minutes: int = 60
+) -> list[str]:
+    if not sessions_dir.exists():
+        return []
+
+    now = time.time()
+    min_inactive_threshold = now - (min_inactive_minutes * 60)
+    max_inactive_threshold = now - (max_inactive_minutes * 60)
+    return [
+        session_dir.name
+        for session_dir in sessions_dir.iterdir()
+        if not session_dir.name.startswith(".") and session_dir.is_dir()
+        and _session_needs_compression(
+            session_dir, min_inactive_threshold, max_inactive_threshold
+        )
+    ]
+
+
+def compress_pending_sessions(
+    data_dir: Path, min_inactive_minutes: int = 1, max_inactive_minutes: int = 60
+) -> int:
+    logger.debug("Running scheduled audio compression check")
+    sessions = find_sessions_to_compress(
+        get_sessions_base_dir(data_dir), min_inactive_minutes, max_inactive_minutes
+    )
+    if not sessions:
+        logger.debug("No sessions require compression")
+        return 0
+
+    logger.info(f"Found {len(sessions)} session(s) to compress")
+    compressor = AudioCompressor(data_dir)
+    return sum(compressor.compress(session_id) for session_id in sessions)

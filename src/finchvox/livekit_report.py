@@ -383,8 +383,3 @@ def report_usage(report: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
     return rows
-
-
-def report_metric_messages(report: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return only report messages that carry LiveKit per-message metrics."""
-    return [message for message in report_messages(report) if message.get("metrics")]

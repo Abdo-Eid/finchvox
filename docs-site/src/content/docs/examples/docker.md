@@ -59,6 +59,6 @@ Use the UI to [export and import individual sessions](../../reference/data-and-p
 
 ## Notes for Windows
 
-- **Check what answers on port 3000.** Docker publishes `127.0.0.1` (IPv4). A different app listening on the IPv6 address can answer `localhost` first. Check [the collector health endpoint](http://localhost:3000/collector/health) for `"service":"finchvox-collector"`. If another app answers, try `127.0.0.1` or [change Finchvox's port](#compose-settings).
+- **If another app answers on `localhost`:** see [Troubleshooting port 3000](../../guides/troubleshooting/#a-different-app-opens-on-port-3000).
 - **Prefer the named volume to a Windows folder.** A host folder such as `D:\finchvox-data` makes Docker Desktop pass file writes through to Windows. A named volume stays on Docker's Linux disk and avoids this overhead.
 - **Replacing a playing recording:** outside Docker on Windows, a file that's still open can cause a `409`. The Python uploader retries for about 31 seconds. The Linux container can replace the file while playback continues reading the old copy.

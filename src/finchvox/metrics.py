@@ -1,6 +1,17 @@
 import statistics
 from dataclasses import asdict, dataclass
-from typing import Any
+from functools import cached_property
+from math import isfinite
+from typing import Any, Literal
+
+from finchvox.adapters import get_adapter
+from finchvox.trace_fields import (
+    TURN_STAGE_FIELDS,
+    milliseconds,
+    span_reply_latency_ms,
+    timestamp_nano,
+    unique_spans,
+)
 
 
 @dataclass
@@ -64,6 +75,14 @@ class UserBotLatencySeries:
         }
 
 
+@dataclass(frozen=True)
+class ReplyMeasurement:
+    timestamp_nano: int | None
+    latency_ms: float
+    span_id: str
+    source: Literal["span", "livekit_session_report"]
+
+
 class Metrics:
     """Compute compact, UI-friendly latency series from normalized spans.
 
@@ -83,27 +102,17 @@ class Metrics:
         self.spans = spans
         self.report_messages = report_messages or []
         self.usage = usage or []
-        self._session_start_ms: float | None = None
         self._ttfb_series: dict[str, TTFBSeries] | None = None
         self._user_bot_latency_series: UserBotLatencySeries | None = None
 
-    def _find_min_start_nano(self) -> int | None:
-        min_start = None
-        for span in self.spans:
-            start = span.get("start_time_unix_nano")
-            if not start:
-                continue
-            start_int = int(start)
-            if min_start is None or start_int < min_start:
-                min_start = start_int
-        return min_start
+    @cached_property
+    def _session_start_nano(self) -> int | None:
+        starts = (timestamp_nano(span.get("start_time_unix_nano")) for span in self.spans)
+        return min((value for value in starts if value is not None), default=None)
 
     @property
     def session_start_ms(self) -> float:
-        if self._session_start_ms is None:
-            min_start = self._find_min_start_nano()
-            self._session_start_ms = (min_start or 0) / 1_000_000
-        return self._session_start_ms
+        return (self._session_start_nano or 0) / 1_000_000
 
     @staticmethod
     def _decode_numeric(value: dict[str, Any]) -> float | None:
@@ -169,7 +178,7 @@ class Metrics:
             except (TypeError, ValueError):
                 continue
             # A negative timing is a "not measured" placeholder, such as LiveKit's -1.
-            if seconds >= 0:
+            if isfinite(seconds) and seconds >= 0:
                 return seconds
         return None
 
@@ -240,64 +249,69 @@ class Metrics:
         self._ttfb_series = result
         return result
 
-    def _extract_user_bot_latency_data_point(self, span: dict) -> UserBotLatencyDataPoint | None:
-        # Pipecat legacy metric first, then LiveKit's end-to-end turn latency.
-        latency_seconds = self._get_attribute(span, "turn.user_bot_latency_seconds")
-        if latency_seconds is None:
-            normalized = span.get("_normalized", {})
-            latency_seconds = normalized.get("e2e_latency_seconds")
-        if latency_seconds is None:
-            latency_seconds = self._get_attribute(span, "lk.e2e_latency")
-        if latency_seconds is None:
+    def _span_reply_measurement(self, span: dict) -> ReplyMeasurement | None:
+        latency_ms = span_reply_latency_ms(span)
+        if latency_ms is None:
             return None
-
-        start_nano = int(span.get("start_time_unix_nano", 0))
-        timestamp_ms = start_nano / 1_000_000
-        return UserBotLatencyDataPoint(
-            timestamp_ms=timestamp_ms,
-            relative_time_ms=timestamp_ms - self.session_start_ms,
-            latency_ms=float(latency_seconds) * 1000,
+        return ReplyMeasurement(
+            timestamp_nano=timestamp_nano(span.get("start_time_unix_nano")),
+            latency_ms=latency_ms,
             span_id=span.get("span_id_hex", ""),
+            source="span",
         )
 
-    def _report_latency_points(self) -> list[UserBotLatencyDataPoint]:
-        points = []
+    def _report_reply_measurements(self) -> list[ReplyMeasurement]:
+        measurements = []
         for message in self.report_messages:
             metrics = message.get("metrics") or {}
-            seconds = self._metric_seconds(metrics, "e2e_latency")
-            timestamp_ms = float(message.get("timestamp") or 0) / 1_000_000
-            if seconds is None or not timestamp_ms:
+            latency_ms = milliseconds(metrics.get("e2e_latency"))
+            if latency_ms is None:
                 continue
-            points.append(
-                UserBotLatencyDataPoint(
-                    timestamp_ms=timestamp_ms,
-                    relative_time_ms=timestamp_ms - self.session_start_ms,
-                    latency_ms=seconds * 1000,
+            measurements.append(
+                ReplyMeasurement(
+                    timestamp_nano=timestamp_nano(message.get("timestamp")),
+                    latency_ms=latency_ms,
                     span_id=self._report_span_id(message),
+                    source="livekit_session_report",
                 )
             )
-        return points
+        return measurements
 
-    def _collect_latency_data_points(self) -> list[UserBotLatencyDataPoint]:
-        data_points = []
-        for span in self.spans:
-            if span.get("name") not in ("turn", "agent_turn"):
+    def reply_measurements(self) -> list[ReplyMeasurement]:
+        """Use span measurements, falling back to the report for the whole series."""
+        measurements = []
+        reply_names = get_adapter(self.spans).reply_span_names
+        for span in unique_spans(self.spans):
+            if span.get("name") not in reply_names:
                 continue
-            data_point = self._extract_user_bot_latency_data_point(span)
-            if data_point:
-                data_points.append(data_point)
-        return data_points or self._report_latency_points()
+            measurement = self._span_reply_measurement(span)
+            if measurement is not None:
+                measurements.append(measurement)
+        return sorted(
+            measurements or self._report_reply_measurements(),
+            key=lambda measurement: (measurement.timestamp_nano is None, measurement.timestamp_nano or 0),
+        )
 
     def get_user_bot_latency_series(self) -> UserBotLatencySeries | None:
         if self._user_bot_latency_series is not None:
             return self._user_bot_latency_series
 
-        data_points = self._collect_latency_data_points()
-        if not data_points:
+        data_points = []
+        measurements = self.reply_measurements()
+        if not measurements:
             return None
-
-        data_points.sort(key=lambda dp: dp.timestamp_ms)
-        stats = self._compute_stats([dp.latency_ms for dp in data_points])
+        origin = self._session_start_nano
+        for measurement in measurements:
+            start = measurement.timestamp_nano
+            if start is None or origin is None:
+                continue
+            data_points.append(UserBotLatencyDataPoint(
+                timestamp_ms=start / 1_000_000,
+                relative_time_ms=(start - origin) / 1_000_000,
+                latency_ms=measurement.latency_ms,
+                span_id=measurement.span_id,
+            ))
+        stats = self._compute_stats([point.latency_ms for point in measurements])
         self._user_bot_latency_series = UserBotLatencySeries(
             data_points=data_points, stats=stats
         )
@@ -319,31 +333,28 @@ class Metrics:
         return user_turns or carrying
 
     def _livekit_turn_breakdown(self) -> dict[str, dict]:
-        mapping = {
-            "transcription": "transcription_delay_seconds",
-            "endpointing": "end_of_turn_delay_seconds",
-            "turn_hook": "on_user_turn_completed_delay_seconds",
-            "queue_wait": "queue_wait_seconds",
-        }
         result: dict[str, dict] = {}
-        for label, normalized_key in mapping.items():
+        origin = self._session_start_nano
+        for label, (normalized_key, _) in TURN_STAGE_FIELDS.items():
             points = []
             values_ms = []
             for span in self._turn_delay_spans(normalized_key):
-                value = span["_normalized"][normalized_key]
-                start_nano = int(span.get("start_time_unix_nano", 0))
-                timestamp_ms = start_nano / 1_000_000
-                value_ms = float(value) * 1000
+                value_ms = milliseconds(span["_normalized"][normalized_key])
+                if value_ms is None:
+                    continue
                 values_ms.append(value_ms)
+                start_nano = timestamp_nano(span.get("start_time_unix_nano"))
+                if start_nano is None or origin is None:
+                    continue
                 points.append(
                     {
-                        "timestamp_ms": timestamp_ms,
-                        "relative_time_ms": timestamp_ms - self.session_start_ms,
+                        "timestamp_ms": start_nano / 1_000_000,
+                        "relative_time_ms": (start_nano - origin) / 1_000_000,
                         "latency_ms": value_ms,
                         "span_id": span.get("span_id_hex", ""),
                     }
                 )
-            if points:
+            if values_ms:
                 result[label] = {
                     "data_points": points,
                     "stats": self._compute_stats(values_ms).to_dict(),
@@ -362,21 +373,22 @@ class Metrics:
             values_ms = []
             for message in self.report_messages:
                 metrics = message.get("metrics") or {}
-                seconds = self._metric_seconds(metrics, metric_key)
-                timestamp_ms = float(message.get("timestamp") or 0) / 1_000_000
-                if seconds is None or not timestamp_ms:
+                value_ms = milliseconds(metrics.get(metric_key))
+                if value_ms is None:
                     continue
-                value_ms = seconds * 1000
                 values_ms.append(value_ms)
+                start_nano = timestamp_nano(message.get("timestamp"))
+                if start_nano is None or origin is None:
+                    continue
                 points.append(
                     {
-                        "timestamp_ms": timestamp_ms,
-                        "relative_time_ms": timestamp_ms - self.session_start_ms,
+                        "timestamp_ms": start_nano / 1_000_000,
+                        "relative_time_ms": (start_nano - origin) / 1_000_000,
                         "latency_ms": value_ms,
                         "span_id": self._report_span_id(message),
                     }
                 )
-            if points:
+            if values_ms:
                 result[label] = {
                     "data_points": points,
                     "stats": self._compute_stats(values_ms).to_dict(),

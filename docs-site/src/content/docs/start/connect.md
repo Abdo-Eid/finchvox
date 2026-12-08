@@ -1,6 +1,8 @@
 ---
 title: Connect a LiveKit agent
 description: Redirect a room-based LiveKit agent’s observability uploads to your local Finchvox instance.
+prev: true
+next: true
 ---
 
 With Finchvox running, you can connect a room-based LiveKit agent by setting an environment variable. You don't need to install Finchvox in the agent's Python environment for this route.
@@ -19,13 +21,15 @@ While the variable is set, LiveKit Cloud's dashboard does not receive a second c
 
 ## Enable recording and traces
 
-On LiveKit Cloud, ensure session recording and traces are on in the project, or enable them in your agent. On self-hosted LiveKit, turn recording on in the `session.start()` call instead of relying on a Cloud project setting:
+On LiveKit Cloud, enable Agent observability in the project. The agent's `record` option cannot override a project-wide off setting. On self-hosted LiveKit, turn recording on in the `session.start()` call instead of relying on a Cloud project setting:
 
 ```python
 await session.start(agent=Assistant(), room=ctx.room, record=True)
 ```
 
 Even if you're only checking the transcript, keep traces enabled: Finchvox uses them to attach the session report and audio to the right call.
+
+Start with a test call. Finchvox can receive unredacted audio and transcripts; see [Data and privacy](../../reference/data-and-privacy/#what-goes-to-livekit-cloud) before recording real calls.
 
 ## Make and end a call
 

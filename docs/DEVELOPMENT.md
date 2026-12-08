@@ -111,11 +111,13 @@ Python compile check:
 uv run python -m compileall -q src tests examples/livekit
 ```
 
-Docker smoke test, which builds and runs the real container (takes a minute or so; see [`DOCKER.md`](DOCKER.md)):
+The Docker configuration checks run with the normal suite. The opt-in smoke test builds and runs the image, checks the served UI, sends telemetry, verifies recording upload and download, and checks that saved data survives a restart. It takes about a minute:
 
 ```bash
 FINCHVOX_DOCKER_TESTS=1 uv run --extra livekit --extra dev pytest tests/test_docker.py
 ```
+
+In PowerShell, set `$env:FINCHVOX_DOCKER_TESTS = "1"` before running the `uv` command.
 
 Lock file check, which confirms `uv.lock` still matches `pyproject.toml`:
 
@@ -137,6 +139,12 @@ otel-cli span \
 For a realistic LiveKit session, follow the [runnable LiveKit example](../examples/livekit/README.md).
 
 The automated tests and smoke checks above use local fixtures and synthetic sessions. They do not exercise a real LiveKit room or the speech, LLM and TTS providers, which need credentials and network access. Before a release, run the example against your own LiveKit deployment as an end-to-end check.
+
+## Publish the Docker image
+
+The [Publish Finchvox image workflow](../.github/workflows/image.yml) runs for pushes to `main` and can also be started from the Actions tab on `main`. It builds Linux `amd64` and `arm64` images and smoke-tests each without rebuilding. After both pass, it publishes `sha-<commit>` to GitHub Container Registry and updates `main` if the tested commit is still at the head of the branch.
+
+If the package is private on its first publish, change **Visibility** to **Public** in the package settings. From a Docker client that is not signed in to the registry, run `docker pull ghcr.io/abdo-eid/finchvox:main`, then start the image and open the dashboard using the [Docker quickstart](../docs-site/src/content/docs/start/install.md).
 
 ## UI work
 
@@ -216,12 +224,4 @@ library upgrade, load fresh assets (disable the browser cache or hard-refresh), 
 
 ## Test fixtures and screenshots
 
-The README screenshots live under `docs/`:
-
-```text
-livekit-insights-sessions.png
-livekit-insights-transcript.png
-livekit-insights-trace.png
-```
-
-They predate the November 2026 UI refresh (larger text, icons, settings, responsive layout), so they no longer match the current look. Retake them from a synthetic session, not a real call: the repository is public, and a real session shows transcripts.
+The README and docs homepage share the Sessions, Transcript, and Trace screenshots in [`docs-site/src/assets/`](../docs-site/src/assets/). These captures predate the November 2026 UI refresh. When replacing them, use a synthetic session: the repository is public, and replay screenshots show transcripts and tool payloads.

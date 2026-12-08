@@ -1,19 +1,16 @@
 ---
 title: Overview
 description: Learn what Finchvox captures and choose a path to your first replay.
+next: true
 ---
 
-Finchvox is a local session debugger for voice agents. Open one finished call and inspect its audio, transcript, traces, logs, and timings against the same clock. A **trace** is a timeline of the work the agent did, such as recognizing speech or calling a tool.
+Finchvox lets you replay a LiveKit voice-agent call on your machine. Audio, transcripts, logs, and the trace—the timed steps the agent took—share one timeline.
 
-If an agent takes too long to reply, start at the pause in the transcript and inspect the work happening at that moment. Finchvox helps explain that call; it does not send alerts or monitor performance across calls.
+## Choose a starting point
 
-## Get to your first replay
-
-1. [Pull and run Finchvox with Docker](../install/).
-2. [Point your LiveKit agent at Finchvox](../connect/) with `LIVEKIT_OBSERVABILITY_URL`.
-3. End a call and [open the replay](../replay/).
-
-Already running a LiveKit Agents Python project? Follow this path in order. If you don't have an agent yet, start with the [runnable LiveKit example](../../examples/livekit-agent/). If you just want a look, try the [synthetic replay](../replay/#try-a-synthetic-session).
+- **I have a LiveKit agent.** [Start Finchvox](../install/), [connect the agent](../connect/), then finish a test call and [open the replay](../replay/).
+- **I need an agent to test with.** Start with the [runnable LiveKit example](../../examples/livekit-agent/).
+- **I just want to see a replay.** Try the [interactive synthetic session](../replay/#try-a-synthetic-session) without installing anything.
 
 ## What stays local
 

@@ -14,8 +14,8 @@ from finchvox.audio_compressor import (
     check_ffmpeg_available,
     compress_to_opus,
     ffmpeg_available,
+    find_sessions_to_compress,
 )
-from finchvox.scheduler import find_sessions_to_compress
 from finchvox.session import Session
 from finchvox.ui_routes import register_ui_routes
 

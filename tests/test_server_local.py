@@ -34,7 +34,7 @@ def test_unified_server_defaults_to_loopback(tmp_path):
 @pytest.mark.parametrize(("module", "argv"), ENTRY_POINTS)
 def test_max_upload_flag_reaches_server(module, argv, monkeypatch):
     unified_server = Mock()
-    monkeypatch.setattr(module, "UnifiedServer", unified_server)
+    monkeypatch.setattr(cli_module, "UnifiedServer", unified_server)
     monkeypatch.setattr(sys, "argv", [*argv, "--max-upload-mb", "5"])
 
     module.main()
@@ -45,12 +45,21 @@ def test_max_upload_flag_reaches_server(module, argv, monkeypatch):
 @pytest.mark.parametrize(("module", "argv"), ENTRY_POINTS)
 def test_max_upload_defaults_to_one_gigabyte(module, argv, monkeypatch):
     unified_server = Mock()
-    monkeypatch.setattr(module, "UnifiedServer", unified_server)
+    monkeypatch.setattr(cli_module, "UnifiedServer", unified_server)
     monkeypatch.setattr(sys, "argv", argv)
 
     module.main()
 
     assert unified_server.call_args.kwargs["max_upload_bytes"] == 1024 * 1024 * 1024
+
+
+def test_module_exposes_the_same_read_command_as_the_installed_cli(monkeypatch, capsys):
+    for module in (cli_module, main_module):
+        monkeypatch.setattr(sys, "argv", ["finchvox", "spans", "--help"])
+        with pytest.raises(SystemExit) as exit_status:
+            module.main()
+        assert exit_status.value.code == 0
+        assert "session_id" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "lots"])

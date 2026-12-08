@@ -17,12 +17,10 @@ from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord, ResourceLogs, ScopeL
 from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span
 
 from finchvox import environment as environment_module
-from finchvox.collector import log_writer as log_writer_module
+from finchvox.collector import writer as writer_module
 from finchvox.collector.audio_handler import AudioHandler
-from finchvox.collector.log_service import LogCollectorServicer
-from finchvox.collector.log_writer import LogWriter
-from finchvox.collector.service import TraceCollectorServicer
-from finchvox.collector.writer import SpanWriter
+from finchvox.collector.service import LogCollectorServicer, TraceCollectorServicer
+from finchvox.collector.writer import LogWriter, SpanWriter
 from finchvox.environment import EnvironmentSpanProcessor
 
 # Braces matter: Loguru formats a message when given keyword arguments, so this
@@ -50,7 +48,7 @@ def test_unconvertible_log_does_not_drop_the_rest_of_its_batch(
     def failing_conversion(*args, **kwargs):
         raise SerializeToJsonError(ERROR_TEXT)
 
-    monkeypatch.setattr(log_writer_module, "MessageToDict", failing_conversion)
+    monkeypatch.setattr(writer_module, "MessageToDict", failing_conversion)
     log_record = LogRecord()
     log_record.trace_id = b"\xab" * 16
 

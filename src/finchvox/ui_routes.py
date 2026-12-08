@@ -1,10 +1,10 @@
 import json
+from collections.abc import Callable
 from functools import wraps
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi import Path as PathParameter
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
 from loguru import logger
@@ -33,11 +33,17 @@ from finchvox.livekit_report import (
 )
 from finchvox.metrics import Metrics
 from finchvox.server_info import ServerInfo
-from finchvox.session import MALFORMED_SESSION_ERRORS, SAFE_SESSION_ID, Session
+from finchvox.session import MALFORMED_SESSION_ERRORS, Session
 from finchvox.session_repository import SessionRepository
 from finchvox.static_files import RevalidatedStaticFiles, page_response
 from finchvox.temp_file_response import TempFileResponse, TempPathResponse
-from finchvox.turn_evidence import TurnEvidence, build_turn_evidence
+from finchvox.trace_fields import (
+    session_labels,
+    span_labels,
+    span_timing,
+    trace_bounds,
+    unique_spans,
+)
 
 UI_DIR = Path(__file__).parent / "ui"
 if not UI_DIR.exists():
@@ -122,24 +128,21 @@ def _get_session(data_dir: Path, session_id: str, *, load_metadata: bool = True)
 
 
 def _get_session_spans(data_dir: Path, session_id: str) -> list[dict]:
-    return _get_session(data_dir, session_id, load_metadata=False).get_spans()
-
-
-def _get_turn_evidence(data_dir: Path, session_id: str, span_id: str) -> TurnEvidence:
-    evidence = build_turn_evidence(_get_session_spans(data_dir, session_id), session_id, span_id)
-    if evidence is None:
-        raise HTTPException(status_code=404, detail="Saved LiveKit agent turn not found")
-    return evidence
+    return unique_spans(_get_session(data_dir, session_id, load_metadata=False).get_spans())
 
 
 def _read_session_trace(data_dir: Path, session_id: str) -> JSONResponse:
     spans = _get_session_spans(data_dir, session_id)
     adapter = get_adapter(spans)
     normalized_spans = adapter.normalize_spans(spans)
-    last_span_time = None
+    origin, end = trace_bounds(normalized_spans)
     for span in normalized_spans:
-        if "end_time_unix_nano" in span:
-            last_span_time = span["end_time_unix_nano"]
+        span.update(span_labels(span))
+        timing = span_timing(span, origin)
+        for key in ("start_time_unix_nano", "end_time_unix_nano"):
+            if timing[key] is not None:
+                timing[key] = str(timing[key])
+        span["timing"] = timing
     audio_start = None
     if adapter.get_platform() == "livekit":
         audio_start = recording_start(get_session_dir(data_dir, session_id))
@@ -147,7 +150,8 @@ def _read_session_trace(data_dir: Path, session_id: str) -> JSONResponse:
         {
             "spans": normalized_spans,
             "platform": adapter.get_platform(),
-            "last_span_time": last_span_time,
+            "service_name": session_labels(normalized_spans)["service_name"],
+            "last_span_time": str(end) if end is not None else None,
             "audio_start_time_unix_nano": audio_start,
         }
     )
@@ -199,7 +203,7 @@ def _read_session_conversation(
     data_dir: Path, session_id: str
 ) -> JSONResponse:
     session = _get_session(data_dir, session_id, load_metadata=False)
-    spans = session.get_spans()
+    spans = unique_spans(session.get_spans())
     adapter = get_adapter(spans)
     normalized_spans = adapter.normalize_spans(spans)
     trace_messages = Conversation(normalized_spans).to_dict_list()
@@ -291,7 +295,8 @@ def _handle_get_session_audio_status(
 
 
 async def _handle_upload_session(
-    sessions_base_dir: Path, file: UploadFile, max_upload_bytes: int
+    sessions_base_dir: Path, file: UploadFile, max_upload_bytes: int,
+    on_session_changed: Callable[[str], None] | None,
 ) -> JSONResponse:
     session, error_msg = await run_in_threadpool(
         Session.from_zip, file.file, sessions_base_dir, max_upload_bytes
@@ -299,6 +304,8 @@ async def _handle_upload_session(
     if error_msg:
         raise HTTPException(status_code=400, detail=error_msg)
 
+    if on_session_changed is not None:
+        on_session_changed(session.session_id)
     return JSONResponse({"success": True, "session_id": session.session_id})
 
 
@@ -312,7 +319,7 @@ async def _handle_get_session_exceptions(
 
 def _read_session_metrics(data_dir: Path, session_id: str) -> JSONResponse:
     session = _get_session(data_dir, session_id, load_metadata=False)
-    spans = session.get_spans()
+    spans = unique_spans(session.get_spans())
     adapter = get_adapter(spans)
     normalized_spans = adapter.normalize_spans(spans)
     trace_messages = Conversation(normalized_spans).to_dict_list()
@@ -357,6 +364,7 @@ def register_ui_routes(
     server_info: ServerInfo | None = None,
     *,
     recordings: LiveKitRecordingReceiver | None = None,
+    on_session_changed: Callable[[str], None] | None = None,
 ):
     if data_dir is None:
         data_dir = get_default_data_dir()
@@ -420,6 +428,8 @@ def register_ui_routes(
             raise HTTPException(
                 status_code=500, detail="Could not delete this session. See the server log."
             ) from e
+        if on_session_changed is not None:
+            on_session_changed(session_id)
 
     @app.get("/api/sessions/{session_id}/trace")
     @_explains_damaged_session
@@ -481,38 +491,12 @@ def register_ui_routes(
         A point's `span_id` refers to a saved span when non-empty. For reply
         latency this normally identifies the turn, not an individual request.
         For evidence attached to a saved LiveKit agent turn, see
-        `GET /api/sessions/{session_id}/turns/{span_id}`.
+        `GET /api/v1/sessions/{session_id}/spans/{span_id}`.
         A null `user_bot_latency` or absent series means no usable value,
-        not zero. `stats.count` counts measurements, not all turns; some
+        not zero. `stats.count` includes measurements without a chart timestamp; some
         report values are used only when the corresponding span series is empty.
         """
         return await run_in_threadpool(_read_session_metrics, data_dir, session_id)
-
-    @app.get(
-        "/api/sessions/{session_id}/turns/{span_id}",
-        responses={404: {"description": "No saved LiveKit agent turn with this ID"}},
-    )
-    @_explains_damaged_session
-    async def get_session_turn_evidence(
-        session_id: Annotated[str, PathParameter(pattern=rf"^{SAFE_SESSION_ID.pattern}$")],
-        span_id: str,
-    ) -> TurnEvidence:
-        """Read timing evidence and browser links for one saved LiveKit agent turn.
-
-        `timings_ms` contains values recorded on the turn span, not measured from
-        audio or inferred from the session report. `steps` contains model, speech
-        synthesis/playback, and tool spans nested under this turn in the trace; it
-        skips hidden wrappers and does not guess based on overlapping timestamps.
-        It returns up to 50 steps in start-time order; `step_count` is the number
-        before that limit. Use the full trace if more steps are needed.
-        `first_output_ms` is the wait for first model output or synthesized audio.
-        `null` means unavailable or not applicable, not zero. A saved agent turn
-        still returns evidence when its reply timing is missing. Timings overlap
-        and should not be added. `relative_time_ms` is relative to the first trace span.
-        Links in `trace_url` are relative to this server. No transcripts, prompts,
-        audio, tool arguments, or tool results are returned.
-        """
-        return await run_in_threadpool(_get_turn_evidence, data_dir, session_id, span_id)
 
     @app.get("/api/sessions/{session_id}/download")
     async def download_session(session_id: str):
@@ -520,7 +504,7 @@ def register_ui_routes(
 
     @app.post("/api/sessions/upload", max_body_size=max_upload_bytes)
     async def upload_session(file: Annotated[UploadFile, File()]):
-        return await _handle_upload_session(sessions_base_dir, file, max_upload_bytes)
+        return await _handle_upload_session(sessions_base_dir, file, max_upload_bytes, on_session_changed)
 
     @app.get("/api/sessions/{session_id}/environment")
     async def get_session_environment(session_id: str):

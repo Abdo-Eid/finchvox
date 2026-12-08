@@ -60,7 +60,7 @@ await session.start(
 )
 ```
 
-On LiveKit Cloud, `record=True` can also send audio and transcripts to LiveKit Cloud. If you need those artifacts in Finchvox only, configure LiveKit not to upload them (for example, `record=False`) and use `finalize_session(ctx, audio_path=...)` with a recording you made locally. This doesn't change where your call media or models run.
+On LiveKit Cloud, `record=True` can also send audio and transcripts to Cloud. `record=False` disables the SDK's session recording and observability uploads. Finchvox’s separate callback can still build and send a report with conversation history; it can also attach a recording you made locally through `finalize_session(ctx, audio_path=...)`. These settings don't change where your call media or models run.
 
 ## Decide what to capture
 

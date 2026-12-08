@@ -1,5 +1,7 @@
 from dataclasses import asdict, dataclass
 
+from finchvox.trace_fields import timestamp_nano
+
 
 @dataclass
 class Message:
@@ -127,7 +129,7 @@ class Conversation:
     def _build_messages_from_spans(
         self, spans: list[dict], check_interruption: bool = True
     ) -> list[Message]:
-        spans_sorted = sorted(spans, key=lambda s: s.get("start_time_unix_nano", 0))
+        spans_sorted = sorted(spans, key=lambda s: timestamp_nano(s.get("start_time_unix_nano")) or 0)
         messages: list[Message] = []
         acc = MessageAccumulator()
 
@@ -204,9 +206,10 @@ class Conversation:
             span
             for span in self.spans
             if span.get("name") in ("user_turn", "agent_turn")
+            or span.get("_normalized", {}).get("is_reply")
         ]
         for turn in sorted(
-            livekit_turns, key=lambda span: span.get("start_time_unix_nano", 0)
+            livekit_turns, key=lambda span: timestamp_nano(span.get("start_time_unix_nano")) or 0
         ):
             role = "user" if turn.get("name") == "user_turn" else "assistant"
             text, span_ids = self._text_for_livekit_turn(turn, role)

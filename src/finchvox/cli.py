@@ -1,15 +1,16 @@
-"""
-FinchVox CLI - Command-line interface for the finchvox package.
-
-Provides subcommands:
-- finchvox start: Start the unified server
-- finchvox version: Display version information
-"""
+"""Command-line entry points for running Finchvox and reading saved evidence."""
 
 import argparse
+import asyncio
+import json
 import sys
 from pathlib import Path
 
+from finchvox.analysis_client import (
+    DEFAULT_ANALYSIS_URL,
+    AnalysisClient,
+    AnalysisClientError,
+)
 from finchvox.collector.config import BYTES_PER_MB, DEFAULT_MAX_UPLOAD_MB, GRPC_PORT
 from finchvox.server import UnifiedServer
 from finchvox.server_info import package_version
@@ -72,7 +73,47 @@ def cmd_start(args):
     server.run()
 
 
-def main():
+def _read_query(path: str) -> dict:
+    if path == "-":
+        request = json.load(sys.stdin)
+    else:
+        with Path(path).open(encoding="utf-8") as handle:
+            request = json.load(handle)
+    if not isinstance(request, dict):
+        raise TypeError("The query must be a JSON object.")
+    return request
+
+
+def _run_read_command(args: argparse.Namespace) -> None:
+    try:
+        client = AnalysisClient(args.url)
+        match args.command:
+            case "mcp":
+                from finchvox.analysis_mcp import run_mcp
+
+                asyncio.run(run_mcp(client))
+                return
+            case "catalog":
+                result = asyncio.run(client.get_catalog())
+            case "query":
+                result = asyncio.run(client.query(_read_query(args.file)))
+            case "spans":
+                result = asyncio.run(client.list_spans(args.session_id, args.limit, args.cursor))
+            case "span":
+                result = asyncio.run(client.get_span(args.session_id, args.span_id))
+    except ModuleNotFoundError as error:
+        if error.name not in ("mcp", "mcp_types"):
+            raise
+        sys.exit("Install Finchvox with the [mcp] extra to run finchvox mcp.")
+    except AnalysisClientError as error:
+        print(json.dumps(error.to_dict()), file=sys.stderr)
+        sys.exit(1)
+    except (OSError, TypeError, ValueError) as error:
+        sys.exit(str(error))
+    print(json.dumps(result, indent=2))
+
+
+def main(argv: list[str] | None = None):
     """Main CLI entry point."""
     parser = argparse.ArgumentParser(
         prog="finchvox",
@@ -131,8 +172,23 @@ Examples:
     )
     version_parser.set_defaults(func=cmd_version)
 
+    catalog = subparsers.add_parser("catalog", help="Discover datasets, fields and example queries")
+    query = subparsers.add_parser("query", help="Read rows or counts using a JSON query")
+    query.add_argument("file", nargs="?", default="-", help="Query JSON file (default: stdin)")
+    spans = subparsers.add_parser("spans", help="List a page of timing-only spans in a session")
+    spans.add_argument("session_id")
+    spans.add_argument("--limit", type=int, default=50)
+    spans.add_argument("--cursor", help="Cursor returned by the preceding page")
+    span = subparsers.add_parser("span", help="Read timing evidence and a replay link for one span")
+    span.add_argument("session_id")
+    span.add_argument("span_id")
+    mcp = subparsers.add_parser("mcp", help="Serve the saved-session tools over stdio (requires [mcp])")
+    for command in (catalog, query, spans, span, mcp):
+        command.add_argument("--url", default=DEFAULT_ANALYSIS_URL, help="Local Finchvox server origin")
+        command.set_defaults(func=_run_read_command)
+
     # Parse arguments and dispatch to handler
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     args.func(args)
 
 

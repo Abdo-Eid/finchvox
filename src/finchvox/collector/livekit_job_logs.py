@@ -14,7 +14,7 @@ from finchvox.session_lock import session_write_lock
 
 from .config import LOG_BATCH_DIRECTORY, get_session_dir
 from .livekit_reports import livekit_job_id, resolve_livekit_trace_id
-from .log_writer import LogWriter
+from .writer import LogWriter
 
 MAX_PENDING_JOBS = 32
 MAX_JOB_LOG_BYTES = 4 * 1024 * 1024

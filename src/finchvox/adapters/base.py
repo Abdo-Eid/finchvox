@@ -13,6 +13,8 @@ class SpanTypeConfig:
 
 
 class BaseTraceAdapter(ABC):
+    reply_span_names: tuple[str, ...] = ("turn",)
+
     @abstractmethod
     def get_platform(self) -> str:
         pass
@@ -112,6 +114,7 @@ class BaseTraceAdapter(ABC):
             "platform": self.get_platform(),
             "display_name": config.display_name,
             "category": config.category,
+            "is_reply": span_name in self.reply_span_names,
             "css_class": config.css_class,
             "sort_order": config.sort_order,
             "hidden": config.hidden,

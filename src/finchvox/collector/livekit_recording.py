@@ -13,6 +13,7 @@ import json
 import shutil
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -105,8 +106,11 @@ async def _read_limited(upload: UploadFile, limit: int, name: str) -> bytes:
 class LiveKitRecordingReceiver:
     """Save session-end uploads before LiveKit flushes its last spans."""
 
-    def __init__(self, audio_handler: AudioHandler):
+    def __init__(
+        self, audio_handler: AudioHandler, *, on_session_changed: Callable[[str], None] | None = None,
+    ):
         self.audio_handler = audio_handler
+        self._on_session_changed = on_session_changed
         self.pending_dir = audio_handler.data_dir / PENDING_DIRECTORY
         self._enqueue_lock = asyncio.Lock()
         self._wake = asyncio.Event()
@@ -120,6 +124,8 @@ class LiveKitRecordingReceiver:
         """Retry attachment for pending uploads, including after a restart."""
         await run_in_threadpool(self._discard_incomplete_uploads)
         stop = asyncio.Event()
+        self._wake = asyncio.Event()
+        self._enqueue_lock = asyncio.Lock()
         self._loop = asyncio.get_running_loop()
         self._worker_failed = False
         worker = asyncio.create_task(self._reconcile_loop(stop))
@@ -294,4 +300,6 @@ class LiveKitRecordingReceiver:
                     audio, session_dir / audio.name, report=report
                 )
             publish_livekit_report(session_dir / "livekit_report.json", report)
+        if self._on_session_changed is not None:
+            self._on_session_changed(session_dir.name)
         shutil.rmtree(path)

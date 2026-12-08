@@ -1,7 +1,7 @@
 function sessionDetailApp() {
     return {
         sessionId: null,
-        serviceName: null,      // Service name from first span with resource.attributes
+        serviceName: null,      // Session service selected by the server
         platform: null,         // Platform type: 'pipecat' or 'livekit'
         spans: [],              // Original spans from API
         waterfallSpans: [],     // Flat array in display order for waterfall view
@@ -55,7 +55,7 @@ function sessionDetailApp() {
         // Real-time polling state
         isPolling: false,
         pollInterval: null,
-        lastSpanCount: 0,
+        fetchingTrace: false,
         consecutiveErrors: 0,
 
         // Hover marker state
@@ -135,48 +135,58 @@ function sessionDetailApp() {
         },
 
         enrichSpan(span) {
+            // Report-only events have their own display timestamp and no saved span timing.
+            const timing = span.timing;
             return {
                 ...span,
-                startMs: Number(span.start_time_unix_nano) / 1_000_000,
-                endMs: Number(span.end_time_unix_nano) / 1_000_000,
-                durationMs: (Number(span.end_time_unix_nano) - Number(span.start_time_unix_nano)) / 1_000_000
+                startMs: Number((timing ? timing.start_time_unix_nano : span.start_time_unix_nano) ?? NaN) / 1_000_000,
+                endMs: Number((timing ? timing.end_time_unix_nano : span.end_time_unix_nano) ?? NaN) / 1_000_000,
+                durationMs: timing ? timing.duration_ms
+                    : (Number(span.end_time_unix_nano) - Number(span.start_time_unix_nano)) / 1_000_000,
             };
         },
 
         updateTimelineBounds() {
-            if (this.spans.length === 0) return;
-            this.minTime = Math.min(...this.spans.map(s => s.startMs));
-            this.maxTime = Math.max(...this.spans.map(s => s.endMs));
-        },
-
-        extractServiceName() {
+            let start = Infinity;
+            let end = -Infinity;
             for (const span of this.spans) {
-                const attrs = span.resource?.attributes;
-                if (!attrs) continue;
-                const serviceAttr = attrs.find(attr => attr.key === 'service.name');
-                if (serviceAttr?.value?.string_value) {
-                    this.serviceName = serviceAttr.value.string_value;
-                    return;
-                }
+                if (Number.isFinite(span.startMs)) start = Math.min(start, span.startMs);
+                if (Number.isFinite(span.endMs)) end = Math.max(end, span.endMs);
             }
+            this.minTime = start === Infinity ? 0 : start;
+            this.maxTime = end === -Infinity ? this.minTime : end;
         },
 
         async loadTraceData() {
             try {
                 const response = await fetch(`/api/sessions/${this.sessionId}/trace`);
-                const data = await response.json();
-
-                this.spans = data.spans.map(span => this.enrichSpan(span));
-                this.platform = data.platform || 'pipecat';
-                this.audioStartMs = data.audio_start_time_unix_nano
-                    ? Number(data.audio_start_time_unix_nano) / 1_000_000
-                    : null;
-                this.extractServiceName();
-                this.updateTimelineBounds();
-                this.buildWaterfallTree();
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                this.applyTraceSnapshot(await response.json());
             } catch (error) {
                 console.error('Failed to load trace:', error);
             }
+        },
+
+        applyTraceSnapshot(data) {
+            const oldSpans = this.spans;
+            this.spans = data.spans.map(span => this.enrichSpan(span));
+            for (const key of ['selectedSpan', 'highlightedSpan', 'hoveredSpan', 'chunkHoveredSpan']) {
+                const id = this[key]?.span_id_hex;
+                if (id && oldSpans.some(span => span.span_id_hex === id)) {
+                    this[key] = this.spans.find(span => span.span_id_hex === id) ?? null;
+                }
+            }
+            if (!this.selectedSpan && this.isPanelOpen) this.closePanel();
+
+            const previousAudioStart = this.audioStartMs;
+            this.platform = data.platform || 'pipecat';
+            this.audioStartMs = data.audio_start_time_unix_nano
+                ? Number(data.audio_start_time_unix_nano) / 1_000_000
+                : null;
+            this.serviceName = data.service_name;
+            this.updateTimelineBounds();
+            this.buildWaterfallTree();
+            return oldSpans.length !== this.spans.length || previousAudioStart !== this.audioStartMs;
         },
 
         isSpanShownInTree(span) {
@@ -404,6 +414,9 @@ function sessionDetailApp() {
 
         getTimelineBarStyle(span) {
             const totalDuration = this.maxTime - this.minTime;
+            if (!Number.isFinite(span.startMs)) {
+                return { visibility: 'hidden', left: '0%', width: '0%', isShort: true };
+            }
             if (!Number.isFinite(totalDuration) || totalDuration <= 0) {
                 return { left: '0%', width: '0.15%', isShort: true };
             }
@@ -959,15 +972,15 @@ function sessionDetailApp() {
 
         formatSpanDuration(span) {
             // Format span duration using unified formatter
-            if (!span) return '';
+            if (!span || span.durationMs === null) return '';
             return formatDuration(span.durationMs);
         },
 
         formatRelativeStartTime(span) {
             // Format relative start time using unified formatter
             if (!span) return '';
-            const relativeMs = span.startMs - this.minTime;
-            return formatDuration(relativeMs);
+            const relativeMs = span.timing ? span.timing.relative_time_ms : span.startMs - this.minTime;
+            return relativeMs === null ? '' : formatDuration(relativeMs);
         },
 
         formatTimestamp(nanos) {
@@ -1093,14 +1106,10 @@ function sessionDetailApp() {
             return formatDuration(ttfbSeconds * 1000);
         },
 
-        // Get user-bot latency value from span attributes
+        // Use the same span measurement as the API. Report-only events have no saved timing.
         getUserBotLatency(span) {
-            if (!span) return null;
-            if (span._normalized?.e2e_latency_seconds !== null && span._normalized?.e2e_latency_seconds !== undefined) {
-                return Number(span._normalized.e2e_latency_seconds);
-            }
-            const value = this.getAttribute(span, 'turn.user_bot_latency_seconds') ?? this.getAttribute(span, 'lk.e2e_latency');
-            return value === null ? null : Number(value);
+            const ms = span?.timing?.reply_latency_ms;
+            return ms == null ? null : ms / 1000;
         },
 
         // Check if latency is >= 2 seconds (slow response)
@@ -1130,7 +1139,7 @@ function sessionDetailApp() {
 
         hasException(span) {
             if (!span) return false;
-            if (span._normalized?.is_error) return true;
+            if (typeof span._normalized?.is_error === 'boolean') return span._normalized.is_error;
             const status = span.status?.code;
             if (status === 2 || status === 'STATUS_CODE_ERROR' || status === 'ERROR') return true;
             if (this.hasAttribute(span, 'error.type') || this.getAttribute(span, 'lk.function_tool.is_error') === true) return true;
@@ -1598,6 +1607,8 @@ function sessionDetailApp() {
                 'error.type'
             ];
             const result = [];
+            if (span.service_name) result.push({ key: 'service.name', value: span.service_name });
+            if (span.service_version) result.push({ key: 'service.version', value: span.service_version });
             preferred.forEach(key => {
                 const value = this.getAttribute(span, key);
                 if (value !== null && value !== undefined && value !== '') result.push({ key, value });
@@ -1658,22 +1669,22 @@ function sessionDetailApp() {
 
         getSpanTimingMetrics(span) {
             if (!span) return [];
-            const normalized = span._normalized || {};
+            const timing = span.timing || {};
+            const category = span._normalized?.category;
+            const playback = this.getAttribute(span, 'lk.playback_latency');
             const entries = [
-                ['e2e', 'E2E', normalized.e2e_latency_seconds ?? this.getAttribute(span, 'lk.e2e_latency')],
-                ['transcription', 'STT', normalized.transcription_delay_seconds ?? this.getAttribute(span, 'lk.transcription_delay')],
-                ['endpointing', 'EOU', normalized.end_of_turn_delay_seconds ?? this.getAttribute(span, 'lk.end_of_turn_delay')],
-                ['turn_hook', 'Turn hook', normalized.on_user_turn_completed_delay_seconds ?? this.getAttribute(span, 'lk.on_user_turn_completed_delay')],
-                ['queue', 'Queue', normalized.queue_wait_seconds ?? this.getAttribute(span, 'lk.speech.queue_wait')],
-                ['llm_ttft', 'LLM TTFT', this.getAttribute(span, 'lk.response.ttft') ?? this.getAttribute(span, 'gen_ai.response.time_to_first_chunk')],
-                ['tts_ttfb', 'TTS TTFB', this.getAttribute(span, 'lk.response.ttfb')],
-                ['playback', 'Playback', this.getAttribute(span, 'lk.playback_latency')],
+                ['e2e', 'E2E', timing.reply_latency_ms],
+                ['transcription', 'STT', timing.transcription_delay_ms],
+                ['endpointing', 'EOU', timing.end_of_turn_delay_ms],
+                ['turn_hook', 'Turn hook', timing.turn_hook_ms],
+                ['queue', 'Queue', timing.queue_wait_ms],
+                ['llm_ttft', 'LLM TTFT', category === 'llm' ? timing.first_output_ms : null],
+                ['tts_ttfb', 'TTS TTFB', category === 'tts' ? timing.first_output_ms : null],
+                ['playback', 'Playback', playback == null || playback === '' ? null : Number(playback) * 1000],
             ];
-            return entries.flatMap(([key, label, raw]) => {
-                if (raw === null || raw === undefined || raw === '') return [];
-                const seconds = Number(raw);
-                if (!Number.isFinite(seconds)) return [];
-                return [{ key, label, value: `${Math.round(seconds * 1000)} ms` }];
+            return entries.flatMap(([key, label, ms]) => {
+                if (!Number.isFinite(ms)) return [];
+                return [{ key, label, value: `${Math.round(ms)} ms` }];
             });
         },
 
@@ -1687,7 +1698,6 @@ function sessionDetailApp() {
             if (this.isPolling) return;
 
             this.isPolling = true;
-            this.lastSpanCount = this.spans.length;
             console.log('Starting real-time polling for synchronized trace updates');
 
             // Poll for new spans every 1 second (audio reloads when spans update)
@@ -1718,7 +1728,7 @@ function sessionDetailApp() {
 
         isConversationComplete(data) {
             const rootSpan = data.spans.find(s => s._normalized?.category === 'root');
-            return rootSpan && rootSpan.end_time_unix_nano;
+            return Boolean(rootSpan?.timing?.end_time_unix_nano);
         },
 
         isTraceAbandoned(data) {
@@ -1728,35 +1738,22 @@ function sessionDetailApp() {
             return (Date.now() - lastSpanMs) > tenMinutesMs;
         },
 
-        mergeNewSpans(data) {
-            if (data.spans.length <= this.lastSpanCount) return false;
-
-            const existingSpanIds = new Set(this.spans.map(s => s.span_id_hex));
-            const newSpans = data.spans
-                .filter(s => !existingSpanIds.has(s.span_id_hex))
-                .map(s => this.enrichSpan(s));
-
-            this.spans.push(...newSpans);
-            this.updateTimelineBounds();
-            this.lastSpanCount = this.spans.length;
-            return newSpans.length > 0;
-        },
-
         async pollForSpans() {
+            if (!this.isPolling || this.fetchingTrace) return;
+            this.fetchingTrace = true;
             try {
                 const response = await fetch(`/api/sessions/${this.sessionId}/trace`);
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
                 const data = await response.json();
+                if (!this.isPolling) return;
                 this.consecutiveErrors = 0;
 
+                const audioMayHaveChanged = this.applyTraceSnapshot(data);
                 if (this.isConversationComplete(data) || this.isTraceAbandoned(data)) {
                     this.stopPolling();
-                    return;
                 }
-
-                if (this.mergeNewSpans(data)) {
-                    this.buildWaterfallTree();
+                if (audioMayHaveChanged) {
                     await this.reloadAudioIfNotPlaying();
                 }
             } catch (error) {
@@ -1765,6 +1762,8 @@ function sessionDetailApp() {
                 if (this.consecutiveErrors >= 3) {
                     this.stopPolling();
                 }
+            } finally {
+                this.fetchingTrace = false;
             }
         },
 

@@ -31,7 +31,7 @@ If audio is unavailable in replay and Finchvox can find an upload for the trace'
 Use the project's recording setting on LiveKit Cloud or set `record=` on `session.start()` in your agent. A self-hosted LiveKit server has no Cloud project setting to fall back to. With redirected uploads, `record=True` enables recording and upload; a dictionary lets you select what to send. For example, `record={"audio": False}` omits audio. The Python exporter's `allow_pii` flag does not apply to redirected SDK uploads.
 
 :::caution[LiveKit Cloud redaction does not apply to local recordings]
-[LiveKit Cloud masks sensitive information in audio and transcripts](https://docs.livekit.io/testing/observability/pii-redaction/#how-detection-works) when it processes the recording upload. When you redirect that upload, Finchvox stores the audio and transcript it receives as-is. Neither the project setting nor `record={"redaction": True}` masks sensitive information in the local replay or in session exports. The SDK can still remove sensitive fields from traces before sending them; that does not redact the recording or transcript.
+When you redirect the upload, Finchvox stores the audio and transcript it receives as-is. Neither the Cloud project setting nor `record={"redaction": True}` masks them in local replay or exports. See [Data and privacy](../data-and-privacy/#what-goes-to-livekit-cloud).
 :::
 
 Terminal recording uses two switches: `lk agent console --record` writes a local audio file, and `record=True` enables the SDK upload. See the [terminal example](../../examples/terminal-recording/).

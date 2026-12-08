@@ -8,10 +8,13 @@ This module provides a single server that handles both data collection
 import asyncio
 import signal
 from concurrent import futures
+from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 
 import grpc
 import uvicorn
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI
 from loguru import logger
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2_grpc import (
@@ -21,6 +24,9 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2_grpc import (
     add_TraceServiceServicer_to_server,
 )
 
+from finchvox.analysis_index import AnalysisIndex
+from finchvox.analysis_routes import register_analysis_routes
+from finchvox.audio_compressor import compress_pending_sessions
 from finchvox.collector.audio_handler import AudioHandler
 from finchvox.collector.collector_routes import register_collector_routes
 from finchvox.collector.config import (
@@ -30,12 +36,10 @@ from finchvox.collector.config import (
     get_default_data_dir,
 )
 from finchvox.collector.livekit_recording import LiveKitRecordingReceiver
-from finchvox.collector.log_service import LogCollectorServicer
-from finchvox.collector.log_writer import LogWriter
 from finchvox.collector.observability_routes import register_observability_routes
 from finchvox.collector.otlp_http import OtlpHttpReceiver
-from finchvox.collector.service import TraceCollectorServicer
-from finchvox.collector.writer import SpanWriter
+from finchvox.collector.service import LogCollectorServicer, TraceCollectorServicer
+from finchvox.collector.writer import LogWriter, SpanWriter
 from finchvox.server_info import ServerInfo
 from finchvox.ui_routes import register_ui_routes
 
@@ -77,8 +81,11 @@ class UnifiedServer:
         # Initialize shared writer instances
         self.log_writer = LogWriter(self.data_dir)
         self.audio_handler = AudioHandler(self.data_dir)
-        self.recordings = LiveKitRecordingReceiver(self.audio_handler)
-        self.span_writer = SpanWriter(self.data_dir, on_write=self.recordings.notify_trace_written)
+        self.analysis = AnalysisIndex(self.data_dir)
+        self.recordings = LiveKitRecordingReceiver(
+            self.audio_handler, on_session_changed=self.analysis.notify_session_changed,
+        )
+        self.span_writer = SpanWriter(self.data_dir, on_write=self._notify_trace_written)
 
         # Server instances
         self.grpc_server = None
@@ -88,6 +95,15 @@ class UnifiedServer:
 
         # Create unified FastAPI app
         self.app = self._create_app()
+
+    def _notify_trace_written(self, session_id: str) -> None:
+        self.recordings.notify_trace_written()
+        self.analysis.notify_session_changed(session_id)
+
+    @asynccontextmanager
+    async def _lifespan(self, app: FastAPI):
+        async with self.analysis.running(), self.recordings.lifespan(app):
+            yield
 
     def _create_app(self) -> FastAPI:
         """
@@ -100,7 +116,7 @@ class UnifiedServer:
             title="FinchVox Unified Server",
             description="Combined collector and UI server for voice AI observability",
             version="0.1.0",
-            lifespan=self.recordings.lifespan,
+            lifespan=self._lifespan,
         )
 
         # Register UI routes first (includes static file mounts)
@@ -112,11 +128,16 @@ class UnifiedServer:
             grpc_port=self.grpc_port,
         )
         register_ui_routes(
-            app, self.data_dir, self.max_upload_bytes, server_info, recordings=self.recordings
+            app, self.data_dir, self.max_upload_bytes, server_info, recordings=self.recordings,
+            on_session_changed=self.analysis.notify_session_changed,
         )
+        register_analysis_routes(app, self.analysis)
 
         # Register collector routes with /collector prefix
-        register_collector_routes(app, self.audio_handler, prefix="/collector")
+        register_collector_routes(
+            app, self.audio_handler, prefix="/collector",
+            on_session_changed=self.analysis.notify_session_changed,
+        )
 
         # LiveKit's own uploads, for agents pointed here with LIVEKIT_OBSERVABILITY_URL
         register_observability_routes(
@@ -176,11 +197,19 @@ class UnifiedServer:
         """Start both gRPC and HTTP servers concurrently."""
         await self.start_grpc()
 
-        from finchvox.scheduler import start_scheduler
-
-        start_scheduler(self.data_dir)
-
-        await self.start_http()
+        scheduler = AsyncIOScheduler()
+        scheduler.add_job(
+            compress_pending_sessions,
+            args=(self.data_dir,),
+            trigger="interval",
+            minutes=1,
+            next_run_time=datetime.now(scheduler.timezone),
+        )
+        scheduler.start()
+        try:
+            await self.start_http()
+        finally:
+            scheduler.shutdown(wait=False)
 
     async def stop(self, grace_period: int = 5):
         """

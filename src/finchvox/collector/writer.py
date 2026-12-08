@@ -1,3 +1,5 @@
+"""Persist OpenTelemetry spans and logs as session JSONL records."""
+
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -9,10 +11,34 @@ from finchvox.collector.config import get_session_dir
 from finchvox.session_lock import session_write_lock
 
 
+def _record_dict(record, resource, scope) -> dict:
+    data = MessageToDict(record, preserving_proto_field_name=True)
+    # Protobuf JSON uses base64 for IDs; the archive also keeps the hex form.
+    data["trace_id_hex"] = record.trace_id.hex()
+    if record.span_id:
+        data["span_id_hex"] = record.span_id.hex()
+    if resource:
+        data["resource"] = MessageToDict(resource, preserving_proto_field_name=True)
+    if scope:
+        data["instrumentation_scope"] = MessageToDict(scope, preserving_proto_field_name=True)
+    return data
+
+
+def _append_record(path: Path, record: dict) -> bool:
+    session_dir = path.parent
+    with session_write_lock(session_dir):
+        session_dir.mkdir(parents=True, exist_ok=True)
+        first_record = not path.exists()
+        with path.open("a") as file:
+            json.dump(record, file)
+            file.write("\n")
+    return first_record
+
+
 class SpanWriter:
     """Handles writing spans to JSONL files organized by trace_id."""
 
-    def __init__(self, data_dir: Path, *, on_write: Callable[[], None] | None = None):
+    def __init__(self, data_dir: Path, *, on_write: Callable[[str], None] | None = None):
         """
         Initialize SpanWriter.
 
@@ -29,18 +55,13 @@ class SpanWriter:
             trace_id_hex = span.trace_id.hex()
 
             session_dir = get_session_dir(self.data_dir, trace_id_hex)
-            span_dict = self._convert_span_to_dict(span, resource_spans, scope_spans)
-
+            span_dict = _record_dict(span, resource_spans.resource, scope_spans.scope)
+            span_dict.setdefault("span_id_hex", "")
+            if span.parent_span_id:
+                span_dict["parent_span_id_hex"] = span.parent_span_id.hex()
             trace_file = session_dir / f"trace_{trace_id_hex}.jsonl"
-
-            with session_write_lock(session_dir):
-                session_dir.mkdir(parents=True, exist_ok=True)
-                if not trace_file.exists():
-                    span_name = span.name if span.name else "UNKNOWN"
-                    logger.info(f"New session {trace_id_hex} - first span type: {span_name}")
-                with trace_file.open("a") as f:
-                    json.dump(span_dict, f)
-                    f.write("\n")
+            if _append_record(trace_file, span_dict):
+                logger.info(f"New session {trace_id_hex} - first span type: {span.name or 'UNKNOWN'}")
 
             logger.debug(f"Wrote span {span.span_id.hex()} to {trace_file}")
         except (OSError, SerializeToJsonError, TypeError, ValueError) as e:
@@ -48,31 +69,32 @@ class SpanWriter:
             logger.exception(f"Failed to write span: {e}")
             return False
         if self.on_write is not None:
-            self.on_write()
+            self.on_write(trace_id_hex)
         return True
 
-    def _convert_span_to_dict(self, span, resource_spans, scope_spans):
-        """Convert protobuf span to dictionary, preserving all fields."""
-        # Use MessageToDict for automatic conversion
-        span_data = MessageToDict(span, preserving_proto_field_name=True)
 
-        # Note: MessageToDict converts bytes to base64 by default
-        # We'll enhance with hex representation for trace_id/span_id
-        span_data["trace_id_hex"] = span.trace_id.hex()
-        span_data["span_id_hex"] = span.span_id.hex()
-        if span.parent_span_id:
-            span_data["parent_span_id_hex"] = span.parent_span_id.hex()
+class LogWriter:
+    """Write logs that have a trace ID to their session."""
 
-        # Include resource attributes for context
-        if resource_spans.resource:
-            span_data["resource"] = MessageToDict(
-                resource_spans.resource, preserving_proto_field_name=True
-            )
+    def __init__(self, data_dir: Path):
+        self.data_dir = data_dir
 
-        # Include instrumentation scope
-        if scope_spans.scope:
-            span_data["instrumentation_scope"] = MessageToDict(
-                scope_spans.scope, preserving_proto_field_name=True
-            )
+    def write_log(self, log_record, resource_logs, scope_logs) -> bool:
+        trace_id = log_record.trace_id
+        if trace_id in (b"", b"\x00" * 16):
+            return False
+        try:
+            trace_id_hex = trace_id.hex()
+            session_dir = get_session_dir(self.data_dir, trace_id_hex)
+            log_file = session_dir / f"logs_{trace_id_hex}.jsonl"
+            _append_record(log_file, self.convert_log(log_record, resource_logs, scope_logs))
+            logger.debug(f"Wrote log to {log_file}")
+            return True
+        except (OSError, SerializeToJsonError, TypeError, ValueError) as e:
+            # One unwritable log must not drop the rest of its export batch.
+            logger.exception(f"Failed to write log: {e}")
+            return False
 
-        return span_data
+    @staticmethod
+    def convert_log(log_record, resource_logs, scope_logs) -> dict:
+        return _record_dict(log_record, resource_logs.resource, scope_logs.scope)

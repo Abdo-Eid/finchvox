@@ -2,9 +2,31 @@
 import { Image } from 'astro:assets';
 import { LinkButton } from '@astrojs/starlight/components';
 import bird from '../../../ui/images/finchvox-logo.png';
-import screenshot from '../assets/livekit-replay-screenshot.png';
+import sessions from '../assets/livekit-insights-sessions.png';
+import transcript from '../assets/livekit-insights-transcript.png';
+import trace from '../assets/livekit-insights-trace.png';
 
 const base = import.meta.env.BASE_URL;
+const screenshots = [
+  {
+    title: 'Sessions',
+    description: 'See the agent, start time, and errors for each saved call.',
+    image: sessions,
+    alt: 'The sessions list with three saved calls and one error.',
+  },
+  {
+    title: 'Transcript',
+    description: 'Follow the conversation alongside the recording.',
+    image: transcript,
+    alt: 'A booking conversation below the caller and agent audio waveforms.',
+  },
+  {
+    title: 'Trace',
+    description: 'Inspect the timed steps and open the exact error.',
+    image: trace,
+    alt: 'The trace timeline focused on a booking tool timeout with its details open.',
+  },
+];
 ---
 
 <section class="home-hero">
@@ -14,36 +36,37 @@ const base = import.meta.env.BASE_URL;
     <p class="lede">Replay a LiveKit session with audio, transcripts, traces, and logs on one timeline. See what happened without leaving your machine.</p>
     <LinkButton href={`${base}start/overview/`} icon="right-arrow">Start here</LinkButton>
   </div>
-  <figure class="replay-screenshot">
-    <a href={screenshot.src} aria-label="Open full Finchvox replay screenshot">
-      <Image
-        src={screenshot}
-        width={1000}
-        widths={[480, 720, 1000]}
-        sizes="(min-width: 58rem) 32rem, 100vw"
-        loading="eager"
-        alt="Finchvox Trace view with separate caller and agent waveforms and a 2.7-second language model span"
-      />
-    </a>
-    <figcaption>Screenshot from a synthetic call</figcaption>
-  </figure>
+  <ul class="screenshot-gallery" aria-label="Finchvox screenshots from synthetic calls">
+    {screenshots.map(({ title, description, image, alt }) => (
+      <li>
+        <a class="screenshot-card" href={image.src} aria-label={`Open full ${title} screenshot`}>
+          <Image src={image} width={720} widths={[360, 540, 720]}
+            sizes="(min-width: 52rem) 33vw, 100vw" loading="eager" alt={alt} />
+          <div class="caption">
+            <span>{title}</span>
+            <p>{description}</p>
+          </div>
+        </a>
+      </li>
+    ))}
+  </ul>
 </section>
 
 <style>
   .home-hero {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    align-items: center;
-    gap: 2.25rem;
-    padding-block: clamp(2rem, 7vw, 5rem) clamp(2.5rem, 6vw, 4.5rem);
-    background: radial-gradient(ellipse at 83% 40%, var(--fx-glow) 0%, transparent 56%);
+    gap: clamp(2rem, 5vw, 3rem);
+    padding-block: clamp(2rem, 5vw, 4rem);
+    background: radial-gradient(ellipse closest-side at 50% 65%, var(--fx-glow), transparent);
   }
 
-  .intro { min-width: 0; }
+  .intro { text-align: center; }
 
   .eyebrow {
     display: flex;
     align-items: center;
+    justify-content: center;
     gap: 0.55rem;
     margin: 0 0 1.1rem;
     color: var(--sl-color-accent-high);
@@ -55,7 +78,7 @@ const base = import.meta.env.BASE_URL;
 
   h1 {
     margin: 0;
-    max-width: 13ch;
+    margin: 0;
     color: var(--sl-color-white);
     font-size: clamp(2.55rem, 5vw, 4.4rem);
     font-weight: 700;
@@ -65,8 +88,8 @@ const base = import.meta.env.BASE_URL;
   }
 
   .lede {
-    max-width: 41ch;
-    margin: 1.35rem 0 0;
+    max-width: 50ch;
+    margin: 1.35rem auto 0;
     color: var(--sl-color-gray-2);
     font-size: clamp(1rem, 2vw, 1.2rem);
     line-height: 1.6;
@@ -80,40 +103,53 @@ const base = import.meta.env.BASE_URL;
     font-weight: 650;
   }
 
-  .replay-screenshot { min-width: 0; margin: 0; }
+  .screenshot-gallery {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
 
-  .replay-screenshot a {
+  .screenshot-card {
     display: block;
+    height: 100%;
     border: 1px solid var(--sl-color-gray-5);
     border-radius: 0.75rem;
     overflow: hidden;
-    background: #0b0c0f;
-    box-shadow: var(--sl-shadow-md);
+    background: var(--sl-color-bg-nav);
+    color: var(--sl-color-white);
+    text-decoration: none;
   }
 
-  .replay-screenshot a:focus-visible {
+  .screenshot-card:hover { border-color: var(--sl-color-accent); }
+
+  .screenshot-card:focus-visible {
     outline: 2px solid var(--sl-color-accent);
     outline-offset: 3px;
   }
 
-  .replay-screenshot img {
+  .screenshot-card img {
     display: block;
     width: 100%;
     height: auto;
-    aspect-ratio: 2 / 1;
+    aspect-ratio: 16 / 9;
     object-fit: cover;
     object-position: top;
   }
 
-  figcaption {
-    margin-top: 0.6rem;
+  .caption { padding: 0.85rem 1rem 1rem; }
+
+  .caption span { font-weight: 650; }
+
+  .caption p {
+    margin: 0.25rem 0 0;
     color: var(--sl-color-gray-3);
-    font-size: 0.8rem;
-    text-align: center;
+    font-size: 0.9rem;
   }
 
-  @media (min-width: 58rem) {
-    .home-hero { grid-template-columns: 1.04fr 1fr; gap: clamp(1.75rem, 4vw, 4rem); }
-    h1 { max-width: none; text-wrap: initial; }
+  @media (min-width: 52rem) {
+    .screenshot-gallery { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   }
 </style>

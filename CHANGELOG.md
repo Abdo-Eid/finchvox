@@ -5,6 +5,26 @@ All notable changes to **Finchvox** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Search saved LiveKit sessions, reply timings, and spans across a time window with the local analysis API, CLI, or optional MCP tools. Results include counts and exact replay links where evidence exists. The background index can be rebuilt from existing saved sessions.
+- Read the same indexed span through `/api/v1/sessions/{session_id}/spans` or its detail route, which also returns the child timings for an agent turn. Use `finchvox catalog`, `finchvox query`, `finchvox spans`, and `finchvox span` from either CLI entry point.
+
+### Changed
+
+- The slow-reply and tool-error recipes are in the **Analysis API, CLI and MCP** reference. The former guide links redirect to the slow-reply recipe, and index recovery is under **Troubleshooting**.
+- The quickstart puts both server install options on one page and ends at the first replay. The docs clarify when LiveKit Cloud redaction applies and what the separate Finchvox report hook can still collect.
+- The docs homepage shows clickable previews of Sessions, Transcript, and Trace using the same screenshots as the README.
+
+### Fixed
+
+- Missing or invalid LiveKit end-to-end reply timings no longer suppress usable session-report measurements. A real zero remains a measurement.
+- Replay and analysis use the same span timing rules. Cross-service queries attribute a span to the service that emitted it.
+- A malformed saved trace is counted as unreadable without taking other analysis reads offline. Notifications using different capitalization update the same index entry when they refer to the same archive folder.
+- Replay keeps untimed replies in its statistics without plotting them at epoch zero. Legacy reply spans can receive exact citations, and the final trace update refreshes the replay timeline before polling stops.
+
 ## [0.0.18] - 2026-12-07 — LiveKit local insights fork
 
 This release merges the LiveKit insights fork into `main`, on top of upstream 0.0.14–0.0.17 (listed below). From those releases it keeps sessions-list pagination, resizable inspectors and the log message formatter, rebuilt for this UI. It leaves out:
@@ -32,11 +52,11 @@ This release merges the LiveKit insights fork into `main`, on top of upstream 0.
 - LiveKit-style synchronized session replay UI with Transcript, Trace, Logs, Metrics, Environment, error markers, and inspectors.
 - Support for the telemetry LiveKit Agents 1.8.9+ writes, including `lk.pii.*` content attributes.
 - LiveKit voice latency normalization for E2E, transcription/end-of-turn delays, LLM TTFT, TTS TTFB, and queue wait where available.
-- `docs/LIVEKIT_LOCAL_SETUP.md` and a runnable `examples/livekit/agent.py`.
+- A [LiveKit setup guide](docs-site/src/content/docs/start/overview.md) and a runnable `examples/livekit/agent.py`.
 - `--max-upload-mb` to configure the session upload limit (default 1024 MB). Unzipped size limits scale with it.
 - `finchvox.livekit.on_session_end`, so connecting a LiveKit agent takes two lines: `init_livekit()` and `@server.rtc_session(on_session_end=on_session_end)`. It flushes, uploads the session report and recording, and never raises during the job's shutdown. `finalize_session(ctx)` does the same from an agent's own callback. `flush_livekit()` no longer needs the provider passed in.
 - A no-code LiveKit hookup: with `LIVEKIT_OBSERVABILITY_URL=http://localhost:3000` in the agent's `.env`, the SDK sends the traces, logs, metrics, transcript and recording it normally uploads to LiveKit Cloud to Finchvox instead. Finchvox accepts OpenTelemetry over HTTP for this, matches the recording to its trace by job ID, ignores LiveKit's upload token, and does not store metrics yet. `init_livekit()` warns when both hookups are active. See [LiveKit capture and uploads](docs-site/src/content/docs/reference/livekit-capture.md).
-- A `Dockerfile` and `compose.yaml` for the Finchvox server, publishing its ports on this machine only and keeping sessions in a named volume. See `docs/DOCKER.md`.
+- A `Dockerfile` and `compose.yaml` for the Finchvox server, publishing its ports on this machine only and keeping sessions in a named volume. See [Docker Compose and networking](docs-site/src/content/docs/examples/docker.md).
 - LiveKit spans from Agents 1.8: `eou_detection`, `event_loop_blocked`, the LLM/TTS fallback and stream adapters, `amd`, and `wait_for_audio_track`. Lifecycle spans (`job_entrypoint`, `on_enter`, `session_close`, `rpc_call` and others) are hidden from the timeline unless they fail.
 - The Metrics tab shows blocked moments of the agent's event loop, job dispatch latency, and per-model usage from the `SessionReport`.
 - The Environment tab now works for LiveKit agents started with `init_livekit()`.

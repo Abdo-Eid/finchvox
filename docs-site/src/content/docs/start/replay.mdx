@@ -1,6 +1,7 @@
 ---
 title: Replay your first call
 description: Follow the transcript to a slow tool call using a synthetic session, then try the same steps with your own call.
+prev: true
 ---
 
 import ReplayPreview from '../../../components/ReplayPreview.astro';
@@ -27,14 +28,4 @@ If nothing appears or the waveform is missing, follow [Troubleshooting](../../gu
 
 ## Read saved calls from a script
 
-On your local **Sessions** page, **API reference (JSON)** opens `/openapi.json`. For a browser-friendly version, open `/docs` on the same server. Use test calls when trying a script or an analyst client. See [what API clients can access](../../reference/data-and-privacy/#api-access).
-
-To find the slowest measured reply in a saved LiveKit call:
-
-1. `GET /api/sessions` — find the call and copy its `session_id`. The list shows full call duration, not reply latency.
-2. `GET /api/sessions/{session_id}/metrics` — find the highest `latency_ms` in `user_bot_latency.data_points`. If `user_bot_latency` is `null`, there are no usable reply measurements. If the selected point has no `span_id`, report the timing without linking it to a trace step.
-3. `GET /api/sessions/{session_id}/turns/{span_id}` — if the ID identifies a saved LiveKit agent turn, this returns its timings and recorded model, speech, and tool steps without the transcript. Open a `trace_url` on the same Finchvox server to inspect the exact step.
-
-For example, a result might support: “LiveKit reported a 3.6-second reply latency. The model took 2.8 seconds to return its first output.” The timings come from what LiveKit recorded about the agent's work. They do not measure what the caller heard or explain why the model was slow. Stages can overlap, so don't add their timings. A `null` timing means unavailable or not applicable, not zero.
-
-To compare several calls, use the [reply-timing notebook example](../../guides/analyze-reply-times/).
+See [Find and cite a slow reply](../../reference/analysis/#find-and-cite-a-slow-reply) to search a time window and open the exact trace step. The same reference lists the commands, HTTP routes, and assistant tools.
