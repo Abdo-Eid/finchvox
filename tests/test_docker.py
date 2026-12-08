@@ -207,7 +207,7 @@ class TestContainerSmoke:
             time.sleep(0.5)
         assert trace_id in self._sessions(base_url)
 
-        # The base image can index saved LiveKit spans without the optional SDK or MCP extra.
+        # The base image can index saved LiveKit spans without the optional SDK.
         analysis_spans = f"{base_url}/api/v1/sessions/{trace_id}/spans"
         deadline = time.monotonic() + 15
         while True:

@@ -16,6 +16,7 @@ function setup({ response = { ok: true } } = {}) {
     const mixin = () => ({});
     const app = vm.runInNewContext(`${logsSource}\n${source}\nsessionDetailApp()`, {
         window,
+        URLSearchParams,
         document: { activeElement: null, querySelector: () => null },
         conversationViewMixin: mixin,
         metricsViewMixin: mixin,
@@ -29,7 +30,7 @@ function setup({ response = { ok: true } } = {}) {
         close() { this.open = false; },
     };
     app.$refs = { deleteDialog: dialog };
-    return { app, calls, dialog };
+    return { app, calls, dialog, location: window.location };
 }
 
 test('opening and canceling the dialog leaves the session untouched', async () => {
@@ -93,6 +94,30 @@ test('ArrowDown and Enter open the first visible log after filtering', () => {
 
     assert.equal(app.highlightedLog, error);
     assert.equal(app.selectedLog, error);
+});
+
+test('a second citation in the same session selects its exact span', () => {
+    const { app, location } = setup();
+    app.selectedView = 'logs';
+    app.isLogPanelOpen = true;
+    const first = { span_id_hex: 'reply' };
+    const second = { span_id_hex: 'tool+retry' };
+    app.spans = [first, second];
+    app.expandToSpan = () => {};
+    app.selectSpan = (span, seek) => {
+        assert.equal(seek, true);
+        app.selectedSpan = span;
+    };
+
+    location.hash = '#trace?span=reply';
+    app.openCitedSpan();
+    assert.equal(app.selectedView, 'trace');
+    assert.equal(app.isLogPanelOpen, false);
+    assert.equal(app.selectedSpan, first);
+
+    location.hash = '#trace?span=tool%2Bretry';
+    app.openCitedSpan();
+    assert.equal(app.selectedSpan, second);
 });
 
 test('the final poll applies its spans and updates the clock for the selected span', async () => {

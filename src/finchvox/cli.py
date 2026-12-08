@@ -88,11 +88,6 @@ def _run_read_command(args: argparse.Namespace) -> None:
     try:
         client = AnalysisClient(args.url)
         match args.command:
-            case "mcp":
-                from finchvox.analysis_mcp import run_mcp
-
-                asyncio.run(run_mcp(client))
-                return
             case "catalog":
                 result = asyncio.run(client.get_catalog())
             case "query":
@@ -101,10 +96,6 @@ def _run_read_command(args: argparse.Namespace) -> None:
                 result = asyncio.run(client.list_spans(args.session_id, args.limit, args.cursor))
             case "span":
                 result = asyncio.run(client.get_span(args.session_id, args.span_id))
-    except ModuleNotFoundError as error:
-        if error.name not in ("mcp", "mcp_types"):
-            raise
-        sys.exit("Install Finchvox with the [mcp] extra to run finchvox mcp.")
     except AnalysisClientError as error:
         print(json.dumps(error.to_dict()), file=sys.stderr)
         sys.exit(1)
@@ -182,8 +173,7 @@ Examples:
     span = subparsers.add_parser("span", help="Read timing evidence and a replay link for one span")
     span.add_argument("session_id")
     span.add_argument("span_id")
-    mcp = subparsers.add_parser("mcp", help="Serve the saved-session tools over stdio (requires [mcp])")
-    for command in (catalog, query, spans, span, mcp):
+    for command in (catalog, query, spans, span):
         command.add_argument("--url", default=DEFAULT_ANALYSIS_URL, help="Local Finchvox server origin")
         command.set_defaults(func=_run_read_command)
 

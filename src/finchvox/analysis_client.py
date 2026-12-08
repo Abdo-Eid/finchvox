@@ -1,4 +1,4 @@
-"""HTTP client shared by the local CLI and MCP tools."""
+"""HTTP client for the local analysis CLI."""
 
 from ipaddress import ip_address
 from urllib.parse import quote, urlsplit

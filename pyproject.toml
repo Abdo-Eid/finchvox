@@ -43,9 +43,6 @@ dev = [
 livekit = [
     "livekit-agents>=1.8.9,<2",
 ]
-mcp = [
-    "mcp>=2.3.0,<3",
-]
 
 [build-system]
 requires = ["hatchling>=1.32.4,<2"]

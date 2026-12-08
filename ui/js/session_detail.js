@@ -95,11 +95,7 @@ function sessionDetailApp() {
             this.initPreferenceUpdates();
             this.initCleanup();
 
-            const hashParams = new URLSearchParams(window.location.hash.split('?')[1] || '');
-            const spanId = hashParams.get('span');
-            if (spanId && this.selectedView === 'trace') {
-                this.selectSpanById(spanId);
-            }
+            this.openCitedSpan();
         },
 
         isAgentInsightsView() {
@@ -1781,16 +1777,21 @@ function sessionDetailApp() {
             this.buildWaterfallTree();
         },
 
-        selectSpanById(spanId) {
-            const span = this.spans.find(s => s.span_id_hex === spanId);
+        openCitedSpan() {
+            const [view, query] = window.location.hash.split('?');
+            if (view !== '#trace') return;
+            const spanId = new URLSearchParams(query).get('span');
+            const span = spanId && this.spans.find(s => s.span_id_hex === spanId);
             if (!span) return;
+            this.closeLogPanel();
+            this.selectedView = 'trace';
             this.expandToSpan(span);
             this.selectSpan(span, true);
         },
 
         updateUrlWithSpan(span) {
             const baseHash = this.selectedView;
-            const newHash = span ? `${baseHash}?span=${span.span_id_hex}` : baseHash;
+            const newHash = span ? `${baseHash}?span=${encodeURIComponent(span.span_id_hex)}` : baseHash;
             history.replaceState(null, '', `#${newHash}`);
         },
 

@@ -11,7 +11,7 @@
     <script src="/lib/wavesurfer.min.js"></script>
     <script src="/lib/chart.min.js"></script>
 </head>
-<body class="insights-body" x-data="sessionDetailApp()">
+<body class="insights-body" x-data="sessionDetailApp()" @hashchange.window="openCitedSpan()">
 <dialog x-ref="deleteDialog" class="session-delete-dialog" aria-labelledby="delete-session-title"
         aria-describedby="delete-session-description" @cancel="if (deletingSession) $event.preventDefault()">
     <h2 id="delete-session-title">Delete this session?</h2>

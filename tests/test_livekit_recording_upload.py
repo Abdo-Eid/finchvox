@@ -2,17 +2,19 @@
 points at Finchvox: a protobuf header holding the session report, the chat history,
 and the audio."""
 
+import asyncio
 import json
 import time
 from threading import Event
 
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 from livekit.protocol.metrics import MetricsRecordingHeader
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
 from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span
 
-from finchvox.collector import livekit_recording
+from finchvox.collector import livekit_recording, livekit_reports
 from finchvox.collector.config import get_session_dir
 from finchvox.collector.livekit_reports import resolve_livekit_trace_id
 from finchvox.server import UnifiedServer
@@ -171,6 +173,45 @@ def test_two_call_traces_with_the_same_job_are_still_ambiguous(server):
     write_span(unified, trace_id=OTHER_TRACE_ID)
 
     assert resolve_livekit_trace_id(unified.data_dir, {"job_id": JOB_ID}, exact_job=True) is None
+
+
+@pytest.mark.asyncio
+async def test_concurrent_python_reports_share_one_scan_and_keep_ambiguous_jobs_unmatched(
+    tmp_path, monkeypatch,
+):
+    unified = UnifiedServer(data_dir=tmp_path)
+    unique = "ab" * 16
+    second_job = "AJ_other"
+    write_span(unified)
+    write_span(unified, trace_id=OTHER_TRACE_ID)
+    write_span(unified, job_id=second_job, trace_id=unique)
+    trace = get_session_dir(tmp_path, unique) / f"trace_{unique}.jsonl"
+    trace.write_text(trace.read_text(encoding="utf-8").replace('"job_id"', r'"\u006aob_id"'),
+                     encoding="utf-8")
+
+    scanned = []
+    resolve_jobs = livekit_reports._resolve_jobs
+
+    def count_scan(data_dir, jobs, **options):
+        scanned.append(jobs)
+        return resolve_jobs(data_dir, jobs, **options)
+
+    monkeypatch.setattr(livekit_reports, "_BATCH_SECONDS", 0)
+    monkeypatch.setattr(livekit_reports, "_resolve_jobs", count_scan)
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=unified.app), base_url="http://test",
+    ) as client:
+        path = "/collector/livekit/report"
+        ambiguous, matched = await asyncio.gather(
+            client.post(path, json={"job_id": JOB_ID, "room_id": "RM_1"}),
+            client.post(path, json={"jobId": second_job, "room_id": "RM_1"}),
+        )
+
+    assert scanned == [{JOB_ID, second_job}]
+    assert ambiguous.status_code == 404
+    assert matched.status_code == 201 and matched.json()["trace_id"] == unique
+    for trace_id in (TRACE_ID, OTHER_TRACE_ID):
+        assert not (get_session_dir(tmp_path, trace_id) / "livekit_report.json").exists()
 
 
 def test_audio_status_distinguishes_missing_pending_retrying_and_attached(server, monkeypatch):

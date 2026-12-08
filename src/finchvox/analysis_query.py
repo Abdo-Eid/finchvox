@@ -148,6 +148,10 @@ _DATASETS = {
 }
 
 _EXAMPLES = {
+    "reply_overview": {
+        "dataset": "sessions", "from": "2026-12-08T09:00:00Z", "to": "2026-12-08T10:00:00Z",
+        "sort": {"field": "max_reply_latency_ms", "direction": "desc"}, "limit": MAX_PAGE_SIZE,
+    },
     "slow_sessions": {
         "dataset": "sessions", "from": "2026-12-08T09:00:00Z", "to": "2026-12-08T10:00:00Z",
         "filters": [{"field": "max_reply_latency_ms", "op": "gt", "value": 3000}],
@@ -160,6 +164,10 @@ _EXAMPLES = {
         "dataset": "spans", "from": "2026-12-08T09:00:00Z", "to": "2026-12-08T10:00:00Z",
         "filters": [{"field": "category", "op": "eq", "value": "tool"},
                     {"field": "is_error", "op": "eq", "value": True}],
+    },
+    "tool_context": {
+        "dataset": "spans", "from": "2026-12-08T09:00:00Z", "to": "2026-12-08T10:00:00Z",
+        "sort": {"field": "start_time", "direction": "asc"}, "limit": MAX_PAGE_SIZE,
     },
     "measured_replies_by_service": {
         "dataset": "replies", "from": "2026-12-08T09:00:00Z", "to": "2026-12-08T10:00:00Z",
@@ -209,6 +217,20 @@ def catalog(index: AnalysisIndex) -> dict:
             for name, dataset in _DATASETS.items()
         },
         "examples": _EXAMPLES,
+        "workflows": {
+            "reply_overview": (
+                "On a complete page (no next_cursor), count measured sessions by measured_reply_count > 0, "
+                "missing sessions by measured_reply_count == 0, and slow sessions by maximum latency. "
+                "Read the slowest cited turn's span detail: it includes its model and speech steps, "
+                "first-output timings, and replay links. For larger windows use slow_sessions and reply_timing_coverage."
+            ),
+            "tool_context": (
+                "For a small window, one complete span page contains the failed tool rows, later attempts, "
+                "and their parents. Follow parent_span_id within each session to determine turn ancestry. "
+                "Cite trace_url directly; read more only if the rows needed are missing. A later unflagged "
+                "attempt can suggest a retry but does not establish a business outcome."
+            ),
+        },
     }
 
 

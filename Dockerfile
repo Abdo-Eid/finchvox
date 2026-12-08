@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # The Finchvox server: UI, HTTP uploads and the OTLP/gRPC collector.
-# Usually started with `docker compose up -d`; see docs/DOCKER.md.
+# Usually started with `docker compose up -d`; see docs-site/src/content/docs/examples/docker.md.
 
 ARG PYTHON_VERSION=3.13
 

@@ -173,6 +173,9 @@ class AnalysisIndex:
             raise _RebuildIndex
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("PRAGMA journal_mode = WAL")
+        # A power loss may roll back recent index transactions. The archive
+        # stays authoritative and startup reconciles any missing updates.
+        db.execute("PRAGMA synchronous = NORMAL")
         with db:
             db.execute("DELETE FROM index_state")
             db.execute("INSERT INTO index_state(revision) VALUES(?)", (uuid4().hex,))

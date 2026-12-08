@@ -9,12 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Search saved LiveKit sessions, reply timings, and spans across a time window with the local analysis API, CLI, or optional MCP tools. Results include counts and exact replay links where evidence exists. The background index can be rebuilt from existing saved sessions.
+- Search saved LiveKit sessions, reply timings, and spans across a time window with the local analysis API or CLI. Results include counts and exact replay links where evidence exists. The background index can be rebuilt from existing saved sessions.
 - Read the same indexed span through `/api/v1/sessions/{session_id}/spans` or its detail route, which also returns the child timings for an agent turn. Use `finchvox catalog`, `finchvox query`, `finchvox spans`, and `finchvox span` from either CLI entry point.
 
 ### Changed
 
-- The slow-reply and tool-error recipes are in the **Analysis API, CLI and MCP** reference. The former guide links redirect to the slow-reply recipe, and index recovery is under **Troubleshooting**.
+- The slow-reply and tool-error recipes are in the **Analysis API and CLI** reference. The former guide links redirect to the slow-reply recipe, and index recovery is under **Troubleshooting**.
+- The analysis catalog shows how to answer slow-reply and tool-error questions from one page when the window is small.
 - The quickstart puts both server install options on one page and ends at the first replay. The docs clarify when LiveKit Cloud redaction applies and what the separate Finchvox report hook can still collect.
 - The docs homepage shows clickable previews of Sessions, Transcript, and Trace using the same screenshots as the README.
 
@@ -24,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Replay and analysis use the same span timing rules. Cross-service queries attribute a span to the service that emitted it.
 - A malformed saved trace is counted as unreadable without taking other analysis reads offline. Notifications using different capitalization update the same index entry when they refer to the same archive folder.
 - Replay keeps untimed replies in its statistics without plotting them at epoch zero. Legacy reply spans can receive exact citations, and the final trace update refreshes the replay timeline before polling stops.
+- Opening a second trace link for the same saved session selects the newly cited step.
+- Concurrent Python LiveKit reports share a background trace lookup so large archives do not block HTTP reads while reports are matched.
+- Rebuilding the analysis index no longer forces a disk sync for each saved session.
 
 ## [0.0.18] - 2026-12-07 — LiveKit local insights fork
 

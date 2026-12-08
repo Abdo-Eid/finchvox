@@ -178,6 +178,7 @@ class Catalog(TypedDict):
     limits: Limits
     datasets: dict[DatasetName, DatasetInfo]
     examples: dict[str, dict]
+    workflows: dict[str, str]
 
 
 class Group(TypedDict):

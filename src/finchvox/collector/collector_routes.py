@@ -28,7 +28,7 @@ from .config import (
     UPLOAD_BODY_MARGIN_BYTES,
     get_session_dir,
 )
-from .livekit_reports import resolve_livekit_trace_id, store_livekit_report
+from .livekit_reports import LiveKitReportMatcher, store_livekit_report
 
 # What request.json() raises for a bad body. Catching only these matters: the body
 # limit's 413 is also raised through request.json() and must not become a 400.
@@ -47,6 +47,8 @@ def register_collector_routes(
         audio_handler: AudioHandler instance for managing audio storage
         prefix: URL prefix for all collector routes (default: "/collector")
     """
+
+    reports = LiveKitReportMatcher(audio_handler.data_dir)
 
     @app.post(
         f"{prefix}/audio/{{trace_id}}/chunk",
@@ -191,7 +193,7 @@ def register_collector_routes(
                 detail="SessionReport must be a JSON object",
             )
 
-        trace_id = resolve_livekit_trace_id(audio_handler.data_dir, report)
+        trace_id = await reports.resolve(report)
         if not trace_id:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

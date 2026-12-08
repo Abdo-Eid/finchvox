@@ -140,6 +140,12 @@ For a realistic LiveKit session, follow the [runnable LiveKit example](../exampl
 
 The automated tests and smoke checks above use local fixtures and synthetic sessions. They do not exercise a real LiveKit room or the speech, LLM and TTS providers, which need credentials and network access. Before a release, run the example against your own LiveKit deployment as an end-to-end check.
 
+## Local analysis release checks
+
+- Build the wheel and Docker image from the same candidate. In a fresh wheel install, index a copy of a synthetic archive saved before the upgrade. Compare HTTP and CLI answers. [Rebuild the index](../docs-site/src/content/docs/guides/troubleshooting.md#replay-works-but-analysis-results-are-missing) and check that the same query and replay still work and that the saved evidence is unchanged.
+- Capture a full synthetic LiveKit room call with the image. Confirm the recording, transcript, trace, and logs belong to the same call. Open the exact span cited by an analysis query and play the recording in the browser. Run the [compatibility and Docker smoke tests](#tests) on the candidate.
+- If discovery or timing behavior changes, rerun the slow-reply, failed-tool, and service-comparison queries against known synthetic results. Repeat the [local load check](DEVELOPER_NOTES.md#local-analysis-performance) when the storage or ingest path changes. Record the setup, acceptance criteria, result, and what would trigger another run.
+
 ## Publish the Docker image
 
 The [Publish Finchvox image workflow](../.github/workflows/image.yml) runs for pushes to `main` and can also be started from the Actions tab on `main`. It builds Linux `amd64` and `arm64` images and smoke-tests each without rebuilding. After both pass, it publishes `sha-<commit>` to GitHub Container Registry and updates `main` if the tested commit is still at the head of the branch.
