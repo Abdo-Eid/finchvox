@@ -1,19 +1,25 @@
-"""The saved-session field catalog and its SQLite read path."""
+"""Saved-session query semantics shared by SQL readers."""
 
 import hashlib
 import json
-import sqlite3
+from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass
 from math import isfinite
+from typing import Protocol
 from urllib.parse import quote
 
-from finchvox.analysis_index import AnalysisIndex, AnalysisUnavailable, IndexChanged
 from finchvox.analysis_types import (
     MAX_PAGE_SIZE,
     MAX_WINDOW_DAYS,
+    AnalysisUnavailable,
+    Catalog,
     Comparison,
     DatasetName,
+    IndexChanged,
     QueryRequest,
+    QueryResult,
+    SpanDetail,
+    SpanPage,
     format_timestamp,
     parse_timestamp,
 )
@@ -22,6 +28,15 @@ from finchvox.trace_fields import MAX_TIMESTAMP
 MAX_TURN_STEPS = 50
 _COMPARISONS = {"eq": "=", "ne": "!=", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
 _NULL_OPERATORS = {"is_null": "IS NULL", "not_null": "IS NOT NULL"}
+
+
+class AnalysisSource(Protocol):
+    def read(self) -> AbstractContextManager: ...
+
+
+def _named_rows(cursor) -> list[dict]:
+    names = [column[0] for column in cursor.description]
+    return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
 
 
 @dataclass(frozen=True)
@@ -176,25 +191,23 @@ _EXAMPLES = {
 }
 
 
-def _index_status(db: sqlite3.Connection) -> dict:
+def _index_status(db) -> dict:
     state = db.execute("SELECT revision, reconciled_at FROM index_state").fetchone()
-    coverage = db.execute("""
+    [coverage] = _named_rows(db.execute("""
         SELECT
-            (SELECT count(*) FROM sources WHERE status = 'unreadable') AS unreadable_sessions,
-            (SELECT count(*) FROM sources WHERE status = 'unreadable_report') AS unreadable_reports,
             (SELECT count(*) FROM sessions WHERE start_time IS NULL) AS sessions_without_start_time,
             (SELECT count(*) FROM replies WHERE measured_at IS NULL) AS replies_without_measured_at,
             (SELECT count(*) FROM spans WHERE start_time IS NULL) AS spans_without_start_time
-        """).fetchone()
+    """))
     return {
         "ready": True,
-        "revision": state["revision"],
-        "reconciled_at": format_timestamp(state["reconciled_at"]),
+        "revision": state[0],
+        "reconciled_at": format_timestamp(state[1]),
         **dict(coverage),
     }
 
 
-def catalog(index: AnalysisIndex) -> dict:
+def catalog(index: AnalysisSource) -> Catalog:
     try:
         with index.read() as db:
             status = _index_status(db)
@@ -274,7 +287,7 @@ def _span_trace_url(session_id: str, span_id: str) -> str:
     return f"{_session_url(session_id)}#trace?span={quote(span_id, safe='')}"
 
 
-def _row(dataset: DatasetName, record: sqlite3.Row) -> dict:
+def _row(dataset: DatasetName, record: dict) -> dict:
     row = dict(record)
     for field, spec in _DATASETS[dataset].fields.items():
         if spec.type == "timestamp":
@@ -297,7 +310,7 @@ def _projection(dataset: DatasetName) -> str:
     )
 
 
-def query(index: AnalysisIndex, request: QueryRequest) -> dict:
+def query(index: AnalysisSource, request: QueryRequest) -> QueryResult:
     """Use only validated catalog fields in SQL and bind all client values."""
     dataset = _DATASETS[request.dataset]
     time_column = f"d.{dataset.window_field}"
@@ -338,26 +351,27 @@ def query(index: AnalysisIndex, request: QueryRequest) -> dict:
                 f"ORDER BY {column} {direction} NULLS LAST, {tie_break} LIMIT ? OFFSET ?",
                 (*parameters, request.limit, offset),
             )
-            result["rows"] = [_row(request.dataset, row) for row in rows]
+            result["rows"] = [_row(request.dataset, row) for row in _named_rows(rows)]
             result["next_cursor"] = _next_cursor(offset + request.limit, total, key, status)
         elif request.group_by:
             columns = ", ".join(f"d.{field}" for field in request.group_by)
             grouped = f"FROM {source} GROUP BY {columns}"
             group_count = db.execute(f"SELECT count(*) FROM (SELECT 1 {grouped})", parameters).fetchone()[0]
             rows = db.execute(
-                f"SELECT {columns}, count(*) AS count {grouped} ORDER BY {columns} LIMIT ? OFFSET ?",
+                f"SELECT {columns}, count(*) AS count {grouped} "
+                f"ORDER BY {', '.join(f'd.{field} NULLS FIRST' for field in request.group_by)} LIMIT ? OFFSET ?",
                 (*parameters, request.limit, offset),
             )
             result["groups"] = [
                 {"values": {field: bool(row[field]) if dataset.fields[field].type == "boolean"
                             else row[field] for field in request.group_by}, "count": row["count"]}
-                for row in rows
+                for row in _named_rows(rows)
             ]
             result["next_cursor"] = _next_cursor(offset + request.limit, group_count, key, status)
         return result
 
 
-def list_spans(index: AnalysisIndex, session_id: str, limit: int, cursor: str | None) -> dict | None:
+def list_spans(index: AnalysisSource, session_id: str, limit: int, cursor: str | None) -> SpanPage | None:
     key = hashlib.sha256(f"spans/{session_id}/{limit}".encode()).hexdigest()[:32]
     with index.read() as db:
         status = _index_status(db)
@@ -372,19 +386,19 @@ def list_spans(index: AnalysisIndex, session_id: str, limit: int, cursor: str | 
         )
         return {
             "session_id": session_id,
-            "spans": [_row("spans", row) for row in rows],
+            "spans": [_row("spans", row) for row in _named_rows(rows)],
             "total_count": total,
             "next_cursor": _next_cursor(offset + limit, total, key, status),
             "index": status,
         }
 
 
-def _turn_evidence(db: sqlite3.Connection, session_id: str, span_id: str, timings: str) -> dict:
+def _turn_evidence(db, session_id: str, span_id: str, timings: str) -> dict:
     # UNION deduplicates span IDs, so a damaged parent cycle cannot repeat a step
     # or loop forever. Hidden wrappers are followed but omitted from the result.
-    rows = db.execute(f"""
+    rows = _named_rows(db.execute(f"""
         WITH RECURSIVE descendants(span_id) AS (
-            SELECT ?
+            SELECT CAST(? AS VARCHAR)
             UNION
             SELECT d.span_id FROM spans AS d JOIN descendants ON d.parent_span_id = descendants.span_id
             WHERE d.session_id = ?
@@ -394,7 +408,7 @@ def _turn_evidence(db: sqlite3.Connection, session_id: str, span_id: str, timing
         WHERE d.session_id = ? AND d.span_id != ? AND NOT d.hidden
             AND d.category IN ('llm', 'tts', 'tool')
         ORDER BY d.start_time NULLS LAST, d.span_id LIMIT ?
-    """, (span_id, session_id, session_id, span_id, MAX_TURN_STEPS)).fetchall()
+    """, (span_id, session_id, session_id, span_id, MAX_TURN_STEPS)))
     steps = [_row("spans", row) for row in rows]
     for step in steps:
         del step["step_count"]
@@ -405,17 +419,36 @@ def _turn_evidence(db: sqlite3.Connection, session_id: str, span_id: str, timing
     }
 
 
-def get_span(index: AnalysisIndex, session_id: str, span_id: str) -> dict | None:
+def get_span(index: AnalysisSource, session_id: str, span_id: str) -> SpanDetail | None:
     with index.read() as db:
         status = _index_status(db)
-        row = db.execute(
+        rows = _named_rows(db.execute(
             f"SELECT {_projection('spans')}, d.turn_timings FROM spans AS d "
             "WHERE d.session_id = ? AND d.span_id = ?",
             (session_id, span_id),
-        ).fetchone()
-        if row is None:
+        ))
+        if not rows:
             return None
-        span = _row("spans", row)
+        span = _row("spans", rows[0])
         timings = span.pop("turn_timings")
         turn = _turn_evidence(db, session_id, span_id, timings) if timings is not None else None
         return {"span": span, "turn": turn, "index": status}
+
+
+class SQLAnalysisReader:
+    """Read the public datasets from a consistent SQL snapshot."""
+
+    def __init__(self, index: AnalysisSource):
+        self.index = index
+
+    def catalog(self) -> Catalog:
+        return catalog(self.index)
+
+    def query(self, request: QueryRequest) -> QueryResult:
+        return query(self.index, request)
+
+    def list_spans(self, session_id: str, limit: int, cursor: str | None) -> SpanPage | None:
+        return list_spans(self.index, session_id, limit, cursor)
+
+    def get_span(self, session_id: str, span_id: str) -> SpanDetail | None:
+        return get_span(self.index, session_id, span_id)

@@ -31,6 +31,7 @@ from .otlp_http import (
     OtlpHttpReceiver,
     UnsupportedEncoding,
 )
+from .otlp_records import ExportUnavailable
 
 _OTLP_ERRORS = {
     UnsupportedEncoding: status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
@@ -57,6 +58,8 @@ def _add_otlp_route(
             )
         except tuple(_OTLP_ERRORS) as e:
             raise HTTPException(status_code=_OTLP_ERRORS[type(e)], detail=str(e)) from e
+        except ExportUnavailable as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
         return Response(content=content, media_type=PROTOBUF_MEDIA_TYPE)
 
     app.add_api_route(

@@ -6,10 +6,12 @@ as if they had arrived over gRPC; metrics are not stored.
 """
 
 import zlib
+from collections.abc import Callable
 
 from google.protobuf.message import DecodeError
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceRequest,
+    ExportLogsServiceResponse,
 )
 from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
     ExportMetricsServiceRequest,
@@ -17,12 +19,10 @@ from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
 )
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
+    ExportTraceServiceResponse,
 )
 
 from .config import MAX_OTLP_BYTES
-from .livekit_job_logs import LiveKitJobLogs
-from .otlp_requests import write_logs_request, write_trace_request
-from .writer import LogWriter, SpanWriter
 
 PROTOBUF_MEDIA_TYPE = "application/x-protobuf"
 
@@ -79,19 +79,20 @@ class OtlpHttpReceiver:
     """Stores OTLP/HTTP exports with the same writers the gRPC collector uses."""
 
     def __init__(
-        self, span_writer: SpanWriter, log_writer: LogWriter, job_logs: LiveKitJobLogs
+        self,
+        export_traces: Callable[[ExportTraceServiceRequest], ExportTraceServiceResponse],
+        export_logs: Callable[[ExportLogsServiceRequest], ExportLogsServiceResponse],
     ):
-        self.span_writer = span_writer
-        self.log_writer = log_writer
-        self.job_logs = job_logs
+        self.export_traces = export_traces
+        self.export_logs = export_logs
 
     def receive_traces(self, body: bytes, content_encoding: str | None) -> bytes:
         request = _parse(ExportTraceServiceRequest, unpack_body(body, content_encoding))
-        return write_trace_request(request, self.span_writer).SerializeToString()
+        return self.export_traces(request).SerializeToString()
 
     def receive_logs(self, body: bytes, content_encoding: str | None) -> bytes:
         request = _parse(ExportLogsServiceRequest, unpack_body(body, content_encoding))
-        return write_logs_request(request, self.log_writer, self.job_logs.save).SerializeToString()
+        return self.export_logs(request).SerializeToString()
 
     def receive_metrics(self, body: bytes, content_encoding: str | None) -> bytes:
         request = _parse(ExportMetricsServiceRequest, unpack_body(body, content_encoding))

@@ -9,25 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Search saved LiveKit sessions, reply timings, and spans across a time window with the local analysis API or CLI. Results include counts and exact replay links where evidence exists. The background index can be rebuilt from existing saved sessions.
-- Read the same indexed span through `/api/v1/sessions/{session_id}/spans` or its detail route, which also returns the child timings for an agent turn. Use `finchvox catalog`, `finchvox query`, `finchvox spans`, and `finchvox span` from either CLI entry point.
+- Search saved LiveKit sessions, reply timings, and spans across a time window with the [local analysis API or CLI](docs-site/src/content/docs/reference/analysis.md). Results include counts and exact replay links where evidence exists.
+- Read a saved span through `/api/v1/sessions/{session_id}/spans` or its detail route, which also returns the child timings for an agent turn. Use `finchvox catalog`, `finchvox query`, `finchvox spans`, and `finchvox span` from either CLI entry point.
 
 ### Changed
 
-- The slow-reply and tool-error recipes are in the **Analysis API and CLI** reference. The former guide links redirect to the slow-reply recipe, and index recovery is under **Troubleshooting**.
+- Finchvox now saves call evidence and search tables in one local DuckDB file. Recordings remain on disk. Use a [clean data directory](docs-site/src/content/docs/reference/data-and-privacy.md#start-with-a-clean-data-directory) when switching from an earlier development build.
+- Python report uploads match by unique LiveKit job ID or explicit trace ID. A room alone does not identify a call.
+- Updated the locked FastAPI version from 0.165.0 to 0.166.0.
+- Updated the locked LiveKit Agents SDK to 1.9.1 and its LiveKit API and Protocol dependencies to 2.0.1.
+- The slow-reply and tool-error recipes are in the **Analysis API and CLI** reference. The former guide links redirect to the slow-reply recipe, and **Troubleshooting** explains how to check missing analysis results.
 - The analysis catalog shows how to answer slow-reply and tool-error questions from one page when the window is small.
 - The quickstart puts both server install options on one page and ends at the first replay. The docs clarify when LiveKit Cloud redaction applies and what the separate Finchvox report hook can still collect.
 - The docs homepage shows clickable previews of Sessions, Transcript, and Trace using the same screenshots as the README.
 
 ### Fixed
 
+- Rejected spans cannot change LiveKit job matching. A malformed redirected recording report is rejected without stopping attachment for other calls.
+- Recordings uploaded ahead of a trace stay unavailable in replay until the trace is published.
+- Replay uses a log's observed time when the event time is absent, including when the request limits the number of logs.
 - Missing or invalid LiveKit end-to-end reply timings no longer suppress usable session-report measurements. A real zero remains a measurement.
 - Replay and analysis use the same span timing rules. Cross-service queries attribute a span to the service that emitted it.
-- A malformed saved trace is counted as unreadable without taking other analysis reads offline. Notifications using different capitalization update the same index entry when they refer to the same archive folder.
+- A ZIP with malformed trace data is rejected without replacing the previously saved session.
 - Replay keeps untimed replies in its statistics without plotting them at epoch zero. Legacy reply spans can receive exact citations, and the final trace update refreshes the replay timeline before polling stops.
 - Opening a second trace link for the same saved session selects the newly cited step.
-- Concurrent Python LiveKit reports share a background trace lookup so large archives do not block HTTP reads while reports are matched.
-- Rebuilding the analysis index no longer forces a disk sync for each saved session.
 
 ## [0.0.18] - 2026-12-07 — LiveKit local insights fork
 

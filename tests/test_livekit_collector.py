@@ -1,43 +1,41 @@
-import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+    ExportTraceServiceRequest,
+)
+from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
 
-from finchvox.collector import audio_handler as audio_handler_module
 from finchvox.collector import collector_routes
-from finchvox.collector.audio_handler import AudioHandler
-from finchvox.collector.collector_routes import register_collector_routes
-from finchvox.collector.config import get_session_dir
-from finchvox.ui_routes import register_ui_routes
+from finchvox.server import UnifiedServer
 
 
 @pytest.fixture
 def livekit_collector(tmp_path: Path):
-    app = FastAPI()
-    audio_handler = AudioHandler(tmp_path)
-    register_collector_routes(app, audio_handler)
-    return TestClient(app), tmp_path
+    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+        yield client
 
 
 def test_livekit_report_is_saved_with_session(livekit_collector):
-    client, data_dir = livekit_collector
+    client = livekit_collector
     trace_id = "0123456789abcdef0123456789abcdef"
     report = {"room_name": "local-room", "events": [{"type": "handoff"}]}
 
     response = client.post(f"/collector/livekit/{trace_id}/report", json=report)
 
     assert response.status_code == 201
-    report_file = get_session_dir(data_dir, trace_id) / "livekit_report.json"
-    assert json.loads(report_file.read_text()) == report
+    _write_trace_with_livekit_identity(client, trace_id)
+    assert client.get(f"/api/sessions/{trace_id}/raw").json()["livekit_session_report"] == report
 
 
 def test_livekit_audio_accepts_supported_finalized_recording(livekit_collector):
-    client, data_dir = livekit_collector
+    client = livekit_collector
     trace_id = "abcdef0123456789abcdef0123456789"
     audio = b"webm" + (b"\x00" * 128)
+    _write_trace_with_livekit_identity(client, trace_id)
 
     response = client.post(
         f"/collector/livekit/{trace_id}/audio",
@@ -48,11 +46,11 @@ def test_livekit_audio_accepts_supported_finalized_recording(livekit_collector):
     payload = response.json()
     assert payload["format"] == "webm"
     assert payload["size_bytes"] == len(audio)
-    assert (get_session_dir(data_dir, trace_id) / "audio.webm").read_bytes() == audio
+    assert client.get(f"/api/sessions/{trace_id}/audio").content == audio
 
 
 def test_livekit_collector_rejects_bad_trace_id(livekit_collector):
-    client, _ = livekit_collector
+    client = livekit_collector
 
     report_response = client.post("/collector/livekit/not-a-trace/report", json={})
     audio_response = client.post(
@@ -65,7 +63,7 @@ def test_livekit_collector_rejects_bad_trace_id(livekit_collector):
 
 
 def test_livekit_collector_rejects_unsupported_audio(livekit_collector):
-    client, _ = livekit_collector
+    client = livekit_collector
     trace_id = "0123456789abcdef0123456789abcdef"
 
     response = client.post(
@@ -81,7 +79,7 @@ def test_livekit_audio_enforces_final_recording_limit_and_cleans_partial_file(
 ):
     from finchvox.collector import collector_routes
 
-    client, data_dir = livekit_collector
+    client = livekit_collector
     trace_id = "fedcba9876543210fedcba9876543210"
     monkeypatch.setattr(collector_routes, "MAX_FINAL_AUDIO_FILE_SIZE", 4)
 
@@ -91,7 +89,7 @@ def test_livekit_audio_enforces_final_recording_limit_and_cleans_partial_file(
     )
 
     assert response.status_code == 413
-    assert not (get_session_dir(data_dir, trace_id) / "audio.webm").exists()
+    assert client.get(f"/api/sessions/{trace_id}/audio").status_code == 404
 
 
 class TestAudioBodyLimits:
@@ -113,9 +111,8 @@ class TestAudioBodyLimits:
         monkeypatch.setattr(collector_routes, "MAX_AUDIO_FILE_SIZE", 10)
         monkeypatch.setattr(collector_routes, "MAX_FINAL_AUDIO_FILE_SIZE", 10)
         monkeypatch.setattr(collector_routes, "UPLOAD_BODY_MARGIN_BYTES", 1024)
-        app = FastAPI()
-        register_collector_routes(app, AudioHandler(tmp_path))
-        return TestClient(app), tmp_path
+        with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+            yield client
 
     def _final_url(self):
         return f"/collector/livekit/{self.TRACE_ID}/audio"
@@ -124,7 +121,7 @@ class TestAudioBodyLimits:
         return f"/collector/audio/{self.TRACE_ID}/chunk"
 
     def test_oversized_final_recording_is_refused_on_arrival(self, limited_collector):
-        client, data_dir = limited_collector
+        client = limited_collector
 
         response = client.post(
             self._final_url(),
@@ -134,10 +131,10 @@ class TestAudioBodyLimits:
         assert response.status_code == 413
         # This wording comes from the body limit, not the route's later file check.
         assert response.text == "Content Too Large"
-        assert not (get_session_dir(data_dir, self.TRACE_ID) / "audio.webm").exists()
+        assert client.get(f"/api/sessions/{self.TRACE_ID}/audio").status_code == 404
 
     def test_oversized_chunk_is_refused_on_arrival(self, limited_collector):
-        client, data_dir = limited_collector
+        client = limited_collector
 
         response = client.post(
             self._chunk_url(),
@@ -147,13 +144,13 @@ class TestAudioBodyLimits:
 
         assert response.status_code == 413
         assert response.text == "Content Too Large"
-        assert not (get_session_dir(data_dir, self.TRACE_ID) / "audio").exists()
+        assert client.get(f"/collector/audio/{self.TRACE_ID}/chunks").json()["chunk_count"] == 0
 
     @pytest.mark.parametrize("url_name", ["_final_url", "_chunk_url"])
     def test_oversized_upload_without_content_length_is_refused(
         self, limited_collector, url_name
     ):
-        client, _ = limited_collector
+        client = limited_collector
         boundary = "finchvoxtestboundary"
         body = (
             f"--{boundary}\r\n"
@@ -175,7 +172,7 @@ class TestAudioBodyLimits:
     def test_file_just_over_its_limit_still_gets_the_precise_error(
         self, limited_collector
     ):
-        client, _ = limited_collector
+        client = limited_collector
 
         response = client.post(
             self._final_url(),
@@ -186,7 +183,7 @@ class TestAudioBodyLimits:
         assert "exceeds" in response.json()["detail"]
 
     def test_file_exactly_at_its_limit_is_accepted(self, limited_collector):
-        client, _ = limited_collector
+        client = limited_collector
 
         final = client.post(
             self._final_url(),
@@ -204,7 +201,7 @@ class TestAudioBodyLimits:
     def test_body_limit_does_not_affect_other_collector_routes(
         self, limited_collector
     ):
-        client, _ = limited_collector
+        client = limited_collector
 
         response = client.post(
             f"/collector/livekit/{self.TRACE_ID}/report",
@@ -212,21 +209,6 @@ class TestAudioBodyLimits:
         )
 
         assert response.status_code == 201
-
-
-class _FakeUpload:
-    """An upload that hands over its data in small pieces, yielding in between."""
-
-    def __init__(self, data: bytes, piece: int = 4):
-        self._data = data
-        self._piece = piece
-        self._position = 0
-
-    async def read(self, size: int = -1) -> bytes:
-        await asyncio.sleep(0)
-        chunk = self._data[self._position : self._position + self._piece]
-        self._position += len(chunk)
-        return chunk
 
 
 class TestRecordingReplacement:
@@ -237,10 +219,12 @@ class TestRecordingReplacement:
     @pytest.fixture
     def collector(self, tmp_path: Path, monkeypatch):
         monkeypatch.setattr(collector_routes, "MAX_FINAL_AUDIO_FILE_SIZE", 10)
-        app = FastAPI()
-        register_collector_routes(app, AudioHandler(tmp_path))
-        register_ui_routes(app, tmp_path)
-        return TestClient(app), get_session_dir(tmp_path, self.TRACE_ID)
+        with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+            _write_trace_with_livekit_identity(client, self.TRACE_ID)
+            yield client
+
+    def _audio_url(self):
+        return f"/api/sessions/{self.TRACE_ID}/audio"
 
     def _upload(self, client, filename: str, data: bytes):
         return client.post(
@@ -249,41 +233,33 @@ class TestRecordingReplacement:
         )
 
     def test_upload_replaces_the_previous_recording(self, collector):
-        client, session_dir = collector
+        client = collector
 
         assert self._upload(client, "a.ogg", b"first").status_code == 201
         assert self._upload(client, "b.ogg", b"second").status_code == 201
 
-        assert (session_dir / "audio.ogg").read_bytes() == b"second"
-        assert sorted(p.name for p in session_dir.iterdir()) == ["audio.ogg"]
+        assert client.get(self._audio_url()).content == b"second"
 
     def test_failed_upload_keeps_the_previous_recording(self, collector):
-        client, session_dir = collector
+        client = collector
         self._upload(client, "a.ogg", b"original")
 
         response = self._upload(client, "b.ogg", b"x" * 11)
 
         assert response.status_code == 413
-        assert (session_dir / "audio.ogg").read_bytes() == b"original"
-        assert sorted(p.name for p in session_dir.iterdir()) == ["audio.ogg"]
+        assert client.get(self._audio_url()).content == b"original"
 
     def test_playback_start_changes_only_when_replacement_audio_is_published(self, collector):
-        client, session_dir = collector
-        session_dir.mkdir(parents=True)
-        (session_dir / f"trace_{self.TRACE_ID}.jsonl").write_text(
-            json.dumps({"name": "agent_session"}) + "\n", encoding="utf-8"
-        )
-        (session_dir / "audio.ogg").write_bytes(b"original")
-        (session_dir / "livekit_report.json").write_text(
-            json.dumps({"audio_recording_started_at": 1_790_000_000}), encoding="utf-8"
-        )
+        client = collector
         report = f"/collector/livekit/{self.TRACE_ID}/report"
         trace = f"/api/sessions/{self.TRACE_ID}/trace"
 
+        assert client.post(report, json={"audio_recording_started_at": 1_790_000_000}).status_code == 201
+        assert self._upload(client, "old.ogg", b"original").status_code == 201
         assert client.post(report, json={"audio_recording_started_at": 1_790_000_005}).status_code == 201
         assert self._upload(client, "new.ogg", b"x" * 11).status_code == 413
         assert client.get(trace).json()["audio_start_time_unix_nano"] == 1_790_000_000_000_000_000
-        assert (session_dir / "audio.ogg").read_bytes() == b"original"
+        assert client.get(self._audio_url()).content == b"original"
 
         archive = client.get(f"/api/sessions/{self.TRACE_ID}/download")
         assert archive.status_code == 200
@@ -295,91 +271,25 @@ class TestRecordingReplacement:
 
         assert self._upload(client, "new.ogg", b"new").status_code == 201
         assert client.get(trace).json()["audio_start_time_unix_nano"] == 1_790_000_005_000_000_000
-        assert (session_dir / "audio.ogg").read_bytes() == b"new"
+        assert client.get(self._audio_url()).content == b"new"
 
     def test_new_format_replaces_a_recording_in_another_format(self, collector):
-        client, session_dir = collector
+        client = collector
         self._upload(client, "a.webm", b"webm")
 
         response = self._upload(client, "b.ogg", b"ogg")
 
         assert response.status_code == 201
-        assert sorted(p.name for p in session_dir.iterdir()) == ["audio.ogg"]
+        playback = client.get(self._audio_url())
+        assert playback.content == b"ogg"
+        assert playback.headers["content-type"] == "audio/ogg"
 
-    def test_recording_in_use_gets_a_clear_409_and_is_kept(
-        self, collector, monkeypatch
-    ):
-        client, session_dir = collector
-        self._upload(client, "a.ogg", b"original")
-
-        def busy_replace(source, destination):
-            raise PermissionError("in use")
-
-        monkeypatch.setattr(audio_handler_module.os, "replace", busy_replace)
-        response = self._upload(client, "b.ogg", b"new")
-
-        assert response.status_code == 409
-        assert "retry" in response.json()["detail"].lower()
-        assert (session_dir / "audio.ogg").read_bytes() == b"original"
-        assert sorted(p.name for p in session_dir.iterdir()) == ["audio.ogg"]
-
-    def test_other_format_in_use_gets_a_409_and_nothing_changes(
-        self, collector, monkeypatch
-    ):
-        """Leaving the old file would let it keep winning playback over the upload."""
-        client, session_dir = collector
-        self._upload(client, "a.webm", b"webm")
-        real_replace = Path.replace
-
-        def busy_replace(self, target):
-            if self.name == "audio.webm":
-                raise PermissionError("in use")
-            return real_replace(self, target)
-
-        monkeypatch.setattr(Path, "replace", busy_replace)
-        response = self._upload(client, "b.ogg", b"ogg")
-
-        assert response.status_code == 409
-        assert sorted(p.name for p in session_dir.iterdir()) == ["audio.webm"]
-        assert (session_dir / "audio.webm").read_bytes() == b"webm"
-
-    def test_failed_cross_format_publication_restores_previous_recording(
-        self, collector, monkeypatch
-    ):
-        client, session_dir = collector
-        assert self._upload(client, "a.webm", b"original").status_code == 201
-        real_replace = audio_handler_module.os.replace
-
-        def fail_publication(source, destination):
-            if Path(destination).name == "audio.ogg":
-                raise PermissionError("publish failed")
-            return real_replace(source, destination)
-
-        monkeypatch.setattr(audio_handler_module.os, "replace", fail_publication)
-
-        assert self._upload(client, "b.ogg", b"new").status_code == 409
-        assert (session_dir / "audio.webm").read_bytes() == b"original"
-        assert sorted(p.name for p in session_dir.iterdir()) == ["audio.webm"]
-
-    def test_concurrent_uploads_leave_one_complete_recording(self, tmp_path):
-        handler = AudioHandler(tmp_path)
-        first, second = b"A" * 40, b"B" * 40
-
-        async def both():
-            await asyncio.gather(
-                handler.save_final_recording(
-                    self.TRACE_ID, _FakeUpload(first), ".ogg", 1000
-                ),
-                handler.save_final_recording(
-                    self.TRACE_ID, _FakeUpload(second), ".ogg", 1000
-                ),
-            )
-
-        asyncio.run(both())
-
-        session_dir = get_session_dir(tmp_path, self.TRACE_ID)
-        assert sorted(p.name for p in session_dir.iterdir()) == ["audio.ogg"]
-        assert (session_dir / "audio.ogg").read_bytes() in (first, second)
+    def test_concurrent_uploads_leave_one_complete_recording(self, collector):
+        first, second = b"A" * 10, b"B" * 10
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            uploads = [pool.submit(self._upload, collector, "a.ogg", data) for data in (first, second)]
+            assert all(upload.result(timeout=8).status_code == 201 for upload in uploads)
+        assert collector.get(self._audio_url()).content in (first, second)
 
 
 _JSON_TRACE_ID = "fedcba9876543210fedcba9876543210"
@@ -399,9 +309,8 @@ class TestJsonBodyLimits:
     def limited_client(self, tmp_path: Path, monkeypatch):
         # Limits are read when the routes are registered, so patch them first.
         monkeypatch.setattr(collector_routes, "MAX_JSON_BODY_BYTES", 1024)
-        app = FastAPI()
-        register_collector_routes(app, AudioHandler(tmp_path))
-        return TestClient(app)
+        with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+            yield client
 
     @pytest.mark.parametrize("url", JSON_ROUTES)
     def test_oversized_body_is_refused(self, limited_client, url):
@@ -433,48 +342,40 @@ class TestJsonBodyLimits:
             assert response.json()["detail"] == "Invalid JSON"
 
     def test_deeply_nested_json_is_a_400(self, tmp_path):
-        app = FastAPI()
-        register_collector_routes(app, AudioHandler(tmp_path))
-
-        response = TestClient(app).post(
-            f"/collector/environment/{self.TRACE_ID}",
-            content=b"[" * 200_000,
-        )
+        with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+            response = client.post(
+                f"/collector/environment/{self.TRACE_ID}",
+                content=b"[" * 200_000,
+            )
 
         assert response.status_code == 400
 
-    def test_body_within_the_limit_is_stored(self, limited_client, tmp_path):
+    def test_body_within_the_limit_is_stored(self, limited_client):
         response = limited_client.post(
             f"/collector/livekit/{self.TRACE_ID}/report", json={"note": "small"}
         )
 
         assert response.status_code == 201
-        report = get_session_dir(tmp_path, self.TRACE_ID) / "livekit_report.json"
-        assert json.loads(report.read_text()) == {"note": "small"}
+        _write_trace_with_livekit_identity(limited_client, self.TRACE_ID)
+        assert limited_client.get(f"/api/sessions/{self.TRACE_ID}/raw").json()["livekit_session_report"] == {"note": "small"}
 
 
-def _write_trace_with_livekit_identity(data_dir: Path, trace_id: str, **identity):
-    session_dir = get_session_dir(data_dir, trace_id)
-    session_dir.mkdir(parents=True, exist_ok=True)
-    attrs = []
-    for key, value in identity.items():
-        attrs.append({"key": key, "value": {"string_value": value}})
-    span = {
-        "trace_id_hex": trace_id,
-        "span_id_hex": "0123456789abcdef",
-        "name": "agent_turn",
-        "start_time_unix_nano": "1",
-        "end_time_unix_nano": "2",
-        "attributes": attrs,
-    }
-    (session_dir / f"trace_{trace_id}.jsonl").write_text(json.dumps(span) + "\n")
+def _write_trace_with_livekit_identity(client, trace_id: str, **identity):
+    request = ExportTraceServiceRequest()
+    request.resource_spans.add().scope_spans.add().spans.add(
+        trace_id=bytes.fromhex(trace_id), span_id=b"\x01" * 8, name="agent_session",
+        start_time_unix_nano=1, end_time_unix_nano=2,
+        attributes=[KeyValue(key=key, value=AnyValue(string_value=value)) for key, value in identity.items()],
+    )
+    response = client.post("/observability/traces/otlp/v0", content=request.SerializeToString())
+    assert response.status_code == 200 and response.content == b""
 
 
 def test_livekit_report_can_resolve_trace_from_job_id(livekit_collector):
-    client, data_dir = livekit_collector
+    client = livekit_collector
     trace_id = "11111111111111111111111111111111"
     _write_trace_with_livekit_identity(
-        data_dir,
+        client,
         trace_id,
         **{"lk.job_id": "AJ_local_123", "lk.room_sid": "RM_local_123"},
     )
@@ -489,15 +390,14 @@ def test_livekit_report_can_resolve_trace_from_job_id(livekit_collector):
 
     assert response.status_code == 201
     assert response.json()["trace_id"] == trace_id
-    report_file = get_session_dir(data_dir, trace_id) / "livekit_report.json"
-    assert json.loads(report_file.read_text()) == report
+    assert client.get(f"/api/sessions/{trace_id}/raw").json()["livekit_session_report"] == report
 
 
 def test_livekit_report_can_resolve_trace_from_current_bare_context_ids(livekit_collector):
-    client, data_dir = livekit_collector
+    client = livekit_collector
     trace_id = "33333333333333333333333333333333"
     _write_trace_with_livekit_identity(
-        data_dir,
+        client,
         trace_id,
         job_id="AJ_current_123",
         room_id="RM_current_123",
@@ -517,11 +417,11 @@ def test_livekit_report_can_resolve_trace_from_current_bare_context_ids(livekit_
     assert response.json()["trace_id"] == trace_id
 
 
-def test_livekit_report_auto_resolve_falls_back_to_room_name(livekit_collector):
-    client, data_dir = livekit_collector
+def test_livekit_report_requires_a_job_or_explicit_trace_id(livekit_collector):
+    client = livekit_collector
     trace_id = "22222222222222222222222222222222"
     _write_trace_with_livekit_identity(
-        data_dir,
+        client,
         trace_id,
         **{"lk.pii.room_name": "room-by-name"},
     )
@@ -531,12 +431,12 @@ def test_livekit_report_auto_resolve_falls_back_to_room_name(livekit_collector):
         json={"room": "room-by-name", "events": []},
     )
 
-    assert response.status_code == 201
-    assert response.json()["trace_id"] == trace_id
+    assert response.status_code == 404
+    assert client.post(f"/collector/livekit/{trace_id}/report", json={"room": "room-by-name"}).status_code == 201
 
 
 def test_livekit_report_auto_resolve_returns_actionable_404(livekit_collector):
-    client, _ = livekit_collector
+    client = livekit_collector
 
     response = client.post(
         "/collector/livekit/report",
@@ -548,16 +448,16 @@ def test_livekit_report_auto_resolve_returns_actionable_404(livekit_collector):
 
 
 def test_livekit_report_does_not_attach_to_an_older_job_in_the_same_room(livekit_collector):
-    client, data_dir = livekit_collector
+    client = livekit_collector
     previous_trace = "4" * 32
-    _write_trace_with_livekit_identity(data_dir, previous_trace, job_id="AJ_old", room_id="RM_1")
+    _write_trace_with_livekit_identity(client, previous_trace, job_id="AJ_old", room_id="RM_1")
     report = {"job_id": "AJ_new", "room_id": "RM_1"}
 
     assert client.post("/collector/livekit/report", json=report).status_code == 404
-    assert not (get_session_dir(data_dir, previous_trace) / "livekit_report.json").exists()
+    assert "livekit_session_report" not in client.get(f"/api/sessions/{previous_trace}/raw").json()
 
     matching_trace = "5" * 32
-    _write_trace_with_livekit_identity(data_dir, matching_trace, job_id="AJ_new", room_id="RM_1")
+    _write_trace_with_livekit_identity(client, matching_trace, job_id="AJ_new", room_id="RM_1")
     response = client.post("/collector/livekit/report", json=report)
     assert response.status_code == 201
     assert response.json()["trace_id"] == matching_trace

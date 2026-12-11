@@ -88,12 +88,9 @@ def _text_content(content: Any) -> str:
 
 def _chat_items(report: dict[str, Any]) -> list[dict[str, Any]]:
     history = report.get("chat_history")
-    if isinstance(history, dict):
-        items = history.get("items", [])
-    elif isinstance(history, list):
-        items = history
-    else:
-        items = []
+    items = history.get("items", []) if isinstance(history, dict) else history
+    if not isinstance(items, list):
+        return []
     return [item for item in items if isinstance(item, dict)]
 
 

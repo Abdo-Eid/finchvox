@@ -2,7 +2,7 @@
 
 import re
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Literal, NotRequired
+from typing import Annotated, Literal, NotRequired, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import TypedDict
@@ -24,6 +24,14 @@ FilterOperator = Literal["eq", "ne", "gt", "gte", "lt", "lte", "is_null", "not_n
 Cursor = Annotated[str, Field(pattern=CURSOR_PATTERN)]
 ReplySource = Literal["span", "livekit_session_report"]
 Timestamp = Annotated[str, Field(pattern=f"^{_TIMESTAMP.pattern}$", max_length=35)]
+
+
+class AnalysisUnavailable(Exception):
+    """Saved evidence is temporarily unavailable for analysis."""
+
+
+class IndexChanged(Exception):
+    """The evidence revision no longer matches the cursor."""
 
 
 def parse_timestamp(text: str) -> int:
@@ -139,8 +147,6 @@ class IndexReady(TypedDict):
     ready: Literal[True]
     revision: str
     reconciled_at: str
-    unreadable_sessions: int
-    unreadable_reports: int
     sessions_without_start_time: int
     replies_without_measured_at: int
     spans_without_start_time: int
@@ -222,3 +228,13 @@ class SpanDetail(TypedDict):
     span: SpanRow
     turn: TurnEvidence | None
     index: IndexReady
+
+
+class AnalysisReader(Protocol):
+    def catalog(self) -> Catalog: ...
+
+    def query(self, request: QueryRequest) -> QueryResult: ...
+
+    def list_spans(self, session_id: str, limit: int, cursor: str | None) -> SpanPage | None: ...
+
+    def get_span(self, session_id: str, span_id: str) -> SpanDetail | None: ...

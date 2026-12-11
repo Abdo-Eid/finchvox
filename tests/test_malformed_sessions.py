@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from finchvox.session import Session
-from finchvox.ui_routes import register_ui_routes
+from tests.file_session_fixtures import register_file_fixture_routes
 
 GOOD_SPAN = {"name": "agent_turn", "start_time_unix_nano": "1000000000"}
 
@@ -51,7 +51,7 @@ def data_dir(tmp_path):
 @pytest.fixture
 def client(data_dir):
     app = FastAPI()
-    register_ui_routes(app, data_dir)
+    register_file_fixture_routes(app, data_dir)
     # Fail on the status code rather than re-raising, as a real server would.
     return TestClient(app, raise_server_exceptions=False)
 

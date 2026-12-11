@@ -142,9 +142,10 @@ The automated tests and smoke checks above use local fixtures and synthetic sess
 
 ## Local analysis release checks
 
-- Build the wheel and Docker image from the same candidate. In a fresh wheel install, index a copy of a synthetic archive saved before the upgrade. Compare HTTP and CLI answers. [Rebuild the index](../docs-site/src/content/docs/guides/troubleshooting.md#replay-works-but-analysis-results-are-missing) and check that the same query and replay still work and that the saved evidence is unchanged.
+- Build the wheel and Docker image from the same candidate and use a clean data directory for each. In a fresh wheel install, [import a synthetic session ZIP](../docs-site/src/content/docs/reference/data-and-privacy.md#move-or-remove-a-session). Compare HTTP and CLI answers, check that a citation opens the exact span, delete the session, then restart and verify it stays absent.
 - Capture a full synthetic LiveKit room call with the image. Confirm the recording, transcript, trace, and logs belong to the same call. Open the exact span cited by an analysis query and play the recording in the browser. Run the [compatibility and Docker smoke tests](#tests) on the candidate.
-- If discovery or timing behavior changes, rerun the slow-reply, failed-tool, and service-comparison queries against known synthetic results. Repeat the [local load check](DEVELOPER_NOTES.md#local-analysis-performance) when the storage or ingest path changes. Record the setup, acceptance criteria, result, and what would trigger another run.
+- If discovery or timing behavior changes, rerun the slow-reply, failed-tool, and service-comparison queries against known synthetic results. Repeat the [mixed DuckDB load check](DEVELOPER_NOTES.md#unified-duckdb-capture-trial) when the storage or ingest path changes. Record the setup, acceptance criteria, result, and what would trigger another run.
+- Verify the [offline restore procedure](../docs-site/src/content/docs/reference/data-and-privacy.md#restore-an-older-backup) against a backup taken before deleting a synthetic call. Check that the deleted call is absent from replay, audio, and analysis, that late uploads cannot recreate it, and that a different call still has the same recording bytes and exact citation.
 
 ## Publish the Docker image
 

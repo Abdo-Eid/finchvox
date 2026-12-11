@@ -14,7 +14,15 @@ Finchvox lets you replay a LiveKit voice-agent call on your machine. Audio, tran
 
 ## What stays local
 
-Finchvox runs on your machine and stores the data it receives there. It does not sit in the call or listen to LiveKit server traffic. Your agent sends traces and logs as it works, then sends its session report and a finished recording when configured to do so.
+Finchvox runs on your machine and stores the data it receives there. The call and the replay use separate paths:
+
+```text
+Live call: Caller <--> LiveKit <--> Agent
+Uploads:   Agent --> Finchvox
+Replay:    Browser <--> Finchvox
+```
+
+Your agent sends traces and logs as it works, then sends its session report and a finished recording when configured to do so. Finchvox receives those uploads rather than listening to LiveKit server traffic.
 
 Your LiveKit server and model providers still handle the call and inference as configured. See [Data and privacy](../../reference/data-and-privacy/) before recording real calls.
 

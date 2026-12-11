@@ -12,13 +12,13 @@ from finchvox.cli import main
 from finchvox.collector.config import BYTES_PER_MB
 from finchvox.server import UnifiedServer
 from finchvox.server_info import ServerInfo
-from finchvox.ui_routes import register_ui_routes
+from tests.file_session_fixtures import register_file_fixture_routes
 
 
 @pytest.fixture
 def client(tmp_path):
     app = FastAPI()
-    register_ui_routes(app, tmp_path, max_upload_bytes=256 * BYTES_PER_MB)
+    register_file_fixture_routes(app, tmp_path, max_upload_bytes=256 * BYTES_PER_MB)
     return TestClient(app)
 
 

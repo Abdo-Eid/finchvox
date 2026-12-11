@@ -1,5 +1,3 @@
-import json
-from collections.abc import Callable
 from functools import wraps
 from pathlib import Path
 from typing import Annotated
@@ -10,23 +8,14 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from loguru import logger
 
 from finchvox.adapters import get_adapter
-from finchvox.audio_utils import (
-    combine_chunks_to_temp_file,
-    find_chunks,
-    find_finalized_audio,
-)
-from finchvox.collector.audio_handler import recording_start
+from finchvox.audio_utils import combine_chunks_to_temp_file
 from finchvox.collector.config import (
     DEFAULT_MAX_UPLOAD_BYTES,
     get_default_data_dir,
-    get_session_audio_dir,
-    get_session_dir,
-    get_sessions_base_dir,
 )
 from finchvox.collector.livekit_recording import LiveKitRecordingReceiver
 from finchvox.conversation import Conversation
 from finchvox.livekit_report import (
-    load_livekit_report,
     report_events,
     report_messages,
     report_usage,
@@ -34,7 +23,7 @@ from finchvox.livekit_report import (
 from finchvox.metrics import Metrics
 from finchvox.server_info import ServerInfo
 from finchvox.session import MALFORMED_SESSION_ERRORS, Session
-from finchvox.session_repository import SessionRepository
+from finchvox.session_repository import ReplayRepository
 from finchvox.static_files import RevalidatedStaticFiles, page_response
 from finchvox.temp_file_response import TempFileResponse, TempPathResponse
 from finchvox.trace_fields import (
@@ -86,20 +75,14 @@ _FINALIZED_AUDIO_MEDIA_TYPES = {
 }
 
 
-def _get_finalized_audio_file(data_dir: Path, session_id: str) -> Path | None:
-    return find_finalized_audio(get_session_dir(data_dir, session_id))
-
-
-def _find_session_chunks(data_dir: Path, session_id: str) -> list[tuple[int, Path]]:
-    audio_dir = get_session_audio_dir(data_dir, session_id)
-    if not audio_dir.exists():
+def _find_session_chunks(repository: ReplayRepository, session_id: str) -> list[tuple[int, Path]]:
+    chunks = repository.audio_chunks(session_id)
+    if chunks is None:
         raise HTTPException(
             status_code=404, detail=f"Audio for session {session_id} not found"
         )
 
     logger.info(f"Finding audio chunks for session {session_id}")
-    chunks = find_chunks(get_sessions_base_dir(data_dir), session_id)
-
     if not chunks:
         raise HTTPException(
             status_code=404, detail=f"No audio chunks found for session {session_id}"
@@ -110,29 +93,23 @@ def _find_session_chunks(data_dir: Path, session_id: str) -> list[tuple[int, Pat
 
 
 async def _handle_list_sessions(
-    sessions_base_dir: Path, max_upload_bytes: int, page: int
+    repository: ReplayRepository, max_upload_bytes: int, page: int
 ) -> JSONResponse:
     # Reads every session's trace file, so keep it off the event loop.
-    result = await run_in_threadpool(SessionRepository(sessions_base_dir).list_paginated, page)
+    result = await run_in_threadpool(repository.list_paginated, page)
     return JSONResponse({**result.to_dict(), "max_upload_bytes": max_upload_bytes})
 
 
-def _get_session(data_dir: Path, session_id: str, *, load_metadata: bool = True) -> Session:
-    session_dir = get_session_dir(data_dir, session_id)
-    if not session_dir.exists():
+def _get_session(repository: ReplayRepository, session_id: str, *, load_metadata: bool = True) -> Session:
+    session = repository.open(session_id, load_metadata=load_metadata)
+    if session is None:
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
-    trace_file = session_dir / f"trace_{session_id}.jsonl"
-    if not trace_file.exists():
-        raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
-    return Session(session_dir, load_metadata=load_metadata)
+    return session
 
 
-def _get_session_spans(data_dir: Path, session_id: str) -> list[dict]:
-    return unique_spans(_get_session(data_dir, session_id, load_metadata=False).get_spans())
-
-
-def _read_session_trace(data_dir: Path, session_id: str) -> JSONResponse:
-    spans = _get_session_spans(data_dir, session_id)
+def _read_session_trace(repository: ReplayRepository, session_id: str) -> JSONResponse:
+    session = _get_session(repository, session_id, load_metadata=False)
+    spans = unique_spans(session.get_spans())
     adapter = get_adapter(spans)
     normalized_spans = adapter.normalize_spans(spans)
     origin, end = trace_bounds(normalized_spans)
@@ -143,9 +120,7 @@ def _read_session_trace(data_dir: Path, session_id: str) -> JSONResponse:
             if timing[key] is not None:
                 timing[key] = str(timing[key])
         span["timing"] = timing
-    audio_start = None
-    if adapter.get_platform() == "livekit":
-        audio_start = recording_start(get_session_dir(data_dir, session_id))
+    audio_start = repository.trace_recording_start(session) if adapter.get_platform() == "livekit" else None
     return JSONResponse(
         {
             "spans": normalized_spans,
@@ -158,19 +133,18 @@ def _read_session_trace(data_dir: Path, session_id: str) -> JSONResponse:
 
 
 @_explains_damaged_session
-async def _handle_get_session_raw(data_dir: Path, session_id: str) -> JSONResponse:
-    session = _get_session(data_dir, session_id)
+async def _handle_get_session_raw(repository: ReplayRepository, session_id: str) -> JSONResponse:
+    session = _get_session(repository, session_id)
     spans = session.get_spans()
     logs = session.get_logs()
 
     content = {"traces": spans, "logs": logs}
 
-    report_file = session.session_dir / "livekit_report.json"
-    if report_file.exists():
-        content["livekit_session_report"] = json.loads(report_file.read_text(encoding="utf-8"))
+    if session.has_report:
+        content["livekit_session_report"] = session.read_raw_report()
 
     if session.has_environment:
-        content["environment"] = json.loads(session.environment_file.read_text())
+        content["environment"] = session.read_environment()
 
     return JSONResponse(
         content=content,
@@ -181,12 +155,10 @@ async def _handle_get_session_raw(data_dir: Path, session_id: str) -> JSONRespon
 
 @_explains_damaged_session
 async def _handle_get_session_logs(
-    data_dir: Path, session_id: str, limit: int
+    repository: ReplayRepository, session_id: str, limit: int
 ) -> JSONResponse:
-    session = _get_session(data_dir, session_id)
+    session = _get_session(repository, session_id)
     logs = session.get_logs()
-
-    logs.sort(key=lambda log: int(log.get("time_unix_nano", 0)))
     total_count = len(logs)
 
     return JSONResponse(
@@ -200,15 +172,15 @@ async def _handle_get_session_logs(
 
 
 def _read_session_conversation(
-    data_dir: Path, session_id: str
+    repository: ReplayRepository, session_id: str
 ) -> JSONResponse:
-    session = _get_session(data_dir, session_id, load_metadata=False)
+    session = _get_session(repository, session_id, load_metadata=False)
     spans = unique_spans(session.get_spans())
     adapter = get_adapter(spans)
     normalized_spans = adapter.normalize_spans(spans)
     trace_messages = Conversation(normalized_spans).to_dict_list()
 
-    report = load_livekit_report(session.session_dir)
+    report = session.livekit_report()
     if report:
         enriched_messages = report_messages(report, trace_messages)
         if enriched_messages:
@@ -227,7 +199,7 @@ def _read_session_conversation(
 
 @_explains_damaged_session
 async def _handle_get_session_audio(
-    data_dir: Path,
+    repository: ReplayRepository,
     session_id: str,
     as_download: bool = False,
 ) -> FileResponse:
@@ -238,7 +210,7 @@ async def _handle_get_session_audio(
             "Content-Disposition": f"{disposition}; filename=session_{session_id}{extension}"
         }
 
-    finalized = _get_finalized_audio_file(data_dir, session_id)
+    finalized = repository.finalized_recording(session_id)
     if finalized:
         media_type = _FINALIZED_AUDIO_MEDIA_TYPES.get(
             finalized.suffix, "application/octet-stream"
@@ -247,7 +219,7 @@ async def _handle_get_session_audio(
             str(finalized), media_type=media_type, headers=headers(finalized.suffix)
         )
 
-    chunks = _find_session_chunks(data_dir, session_id)
+    chunks = _find_session_chunks(repository, session_id)
     merged_audio = await run_in_threadpool(combine_chunks_to_temp_file, chunks)
     return TempPathResponse(
         str(merged_audio), media_type="audio/wav", headers=headers(".wav")
@@ -255,9 +227,9 @@ async def _handle_get_session_audio(
 
 
 def _handle_get_session_audio_status(
-    data_dir: Path, session_id: str, recordings: LiveKitRecordingReceiver | None
+    repository: ReplayRepository, session_id: str, recordings: LiveKitRecordingReceiver | None
 ) -> JSONResponse:
-    finalized = _get_finalized_audio_file(data_dir, session_id)
+    finalized = repository.finalized_recording(session_id)
     if finalized:
         return JSONResponse(
             {
@@ -268,18 +240,14 @@ def _handle_get_session_audio_status(
             }
         )
 
-    audio_dir = get_session_audio_dir(data_dir, session_id)
-
-    if not audio_dir.exists():
+    chunks = repository.audio_chunks(session_id)
+    if chunks is None:
         result = {"finalized": False, "chunk_count": 0, "last_modified": None}
         if recordings is not None:
-            session = Session(get_session_dir(data_dir, session_id), load_metadata=False)
-            state = recordings.audio_attachment_status(session.get_spans())
+            state = recordings.audio_attachment_status(repository.read_spans(session_id))
             if state is not None:
                 result["attachment_status"] = state
         return JSONResponse(result)
-
-    chunks = find_chunks(get_sessions_base_dir(data_dir), session_id)
 
     last_modified = None
     if chunks:
@@ -295,35 +263,32 @@ def _handle_get_session_audio_status(
 
 
 async def _handle_upload_session(
-    sessions_base_dir: Path, file: UploadFile, max_upload_bytes: int,
-    on_session_changed: Callable[[str], None] | None,
+    repository: ReplayRepository, file: UploadFile, max_upload_bytes: int,
 ) -> JSONResponse:
     session, error_msg = await run_in_threadpool(
-        Session.from_zip, file.file, sessions_base_dir, max_upload_bytes
+        repository.import_zip, file.file, max_upload_bytes
     )
     if error_msg:
         raise HTTPException(status_code=400, detail=error_msg)
 
-    if on_session_changed is not None:
-        on_session_changed(session.session_id)
     return JSONResponse({"success": True, "session_id": session.session_id})
 
 
 @_explains_damaged_session
 async def _handle_get_session_exceptions(
-    data_dir: Path, session_id: str
+    repository: ReplayRepository, session_id: str
 ) -> JSONResponse:
-    session = _get_session(data_dir, session_id)
+    session = _get_session(repository, session_id)
     return JSONResponse({"exceptions": session.get_exceptions()})
 
 
-def _read_session_metrics(data_dir: Path, session_id: str) -> JSONResponse:
-    session = _get_session(data_dir, session_id, load_metadata=False)
+def _read_session_metrics(repository: ReplayRepository, session_id: str) -> JSONResponse:
+    session = _get_session(repository, session_id, load_metadata=False)
     spans = unique_spans(session.get_spans())
     adapter = get_adapter(spans)
     normalized_spans = adapter.normalize_spans(spans)
     trace_messages = Conversation(normalized_spans).to_dict_list()
-    report = load_livekit_report(session.session_dir)
+    report = session.livekit_report()
     report_message_list = report_messages(report, trace_messages) if report else []
     usage = report_usage(report) if report else []
     metrics = Metrics(normalized_spans, report_messages=report_message_list, usage=usage)
@@ -331,9 +296,9 @@ def _read_session_metrics(data_dir: Path, session_id: str) -> JSONResponse:
 
 
 async def _handle_download_session(
-    data_dir: Path, session_id: str
+    repository: ReplayRepository, session_id: str
 ) -> TempFileResponse:
-    session = _get_session(data_dir, session_id)
+    session = _get_session(repository, session_id)
     zip_file = await run_in_threadpool(session.to_zip)
     return TempFileResponse(
         zip_file,
@@ -346,15 +311,12 @@ async def _handle_download_session(
 
 @_explains_damaged_session
 async def _handle_get_session_environment(
-    data_dir: Path, session_id: str
+    repository: ReplayRepository, session_id: str
 ) -> JSONResponse:
-    session_dir = get_session_dir(data_dir, session_id)
-    env_file = session_dir / f"environment_{session_id}.json"
-
-    if not env_file.exists():
-        raise HTTPException(status_code=404, detail="Environment data not found")
-
-    return JSONResponse(json.loads(env_file.read_text()))
+    try:
+        return JSONResponse(repository.read_environment(session_id))
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail="Environment data not found") from error
 
 
 def register_ui_routes(
@@ -364,14 +326,12 @@ def register_ui_routes(
     server_info: ServerInfo | None = None,
     *,
     recordings: LiveKitRecordingReceiver | None = None,
-    on_session_changed: Callable[[str], None] | None = None,
+    repository: ReplayRepository,
 ):
     if data_dir is None:
         data_dir = get_default_data_dir()
     if server_info is None:
         server_info = ServerInfo.describe(data_dir=data_dir, max_upload_bytes=max_upload_bytes)
-
-    sessions_base_dir = get_sessions_base_dir(data_dir)
 
     for folder in ("css", "js", "lib", "images"):
         app.mount(f"/{folder}", RevalidatedStaticFiles(directory=str(UI_DIR / folder)), name=folder)
@@ -407,12 +367,12 @@ def register_ui_routes(
         For LiveKit, `trace.turn_count` counts caller and agent turns, not replies.
         Pages are numbered from 1. `has_next_page` indicates more results.
         """
-        return await _handle_list_sessions(sessions_base_dir, max_upload_bytes, page)
+        return await _handle_list_sessions(repository, max_upload_bytes, page)
 
     @app.delete("/api/sessions/{session_id}", status_code=204, response_class=Response)
     def delete_session(session_id: str) -> None:
         try:
-            SessionRepository(sessions_base_dir).delete(session_id)
+            repository.delete(session_id)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         except FileNotFoundError as e:
@@ -428,8 +388,6 @@ def register_ui_routes(
             raise HTTPException(
                 status_code=500, detail="Could not delete this session. See the server log."
             ) from e
-        if on_session_changed is not None:
-            on_session_changed(session_id)
 
     @app.get("/api/sessions/{session_id}/trace")
     @_explains_damaged_session
@@ -444,34 +402,34 @@ def register_ui_routes(
         seconds. The response includes spans hidden by default in the UI.
         A saved span can be opened at `/sessions/{session_id}#trace?span={span_id_hex}`.
         """
-        return await run_in_threadpool(_read_session_trace, data_dir, session_id)
+        return await run_in_threadpool(_read_session_trace, repository, session_id)
 
     @app.get("/api/sessions/{session_id}/raw")
     async def get_session_raw(session_id: str) -> JSONResponse:
-        return await _handle_get_session_raw(data_dir, session_id)
+        return await _handle_get_session_raw(repository, session_id)
 
     @app.get("/api/sessions/{session_id}/logs")
     async def get_session_logs(session_id: str, limit: int = 1000) -> JSONResponse:
-        return await _handle_get_session_logs(data_dir, session_id, limit)
+        return await _handle_get_session_logs(repository, session_id, limit)
 
     @app.get("/api/sessions/{session_id}/conversation")
     @_explains_damaged_session
     async def get_session_conversation(session_id: str) -> JSONResponse:
-        return await run_in_threadpool(_read_session_conversation, data_dir, session_id)
+        return await run_in_threadpool(_read_session_conversation, repository, session_id)
 
     @app.get("/api/sessions/{session_id}/exceptions")
     async def get_session_exceptions(session_id: str) -> JSONResponse:
-        return await _handle_get_session_exceptions(data_dir, session_id)
+        return await _handle_get_session_exceptions(repository, session_id)
 
     @app.get("/api/sessions/{session_id}/audio")
     async def get_session_audio(session_id: str):
-        return await _handle_get_session_audio(data_dir, session_id)
+        return await _handle_get_session_audio(repository, session_id)
 
     @app.get("/api/sessions/{session_id}/audio/status")
     @_explains_damaged_session
     async def get_session_audio_status(session_id: str) -> JSONResponse:
         return await run_in_threadpool(
-            _handle_get_session_audio_status, data_dir, session_id, recordings
+            _handle_get_session_audio_status, repository, session_id, recordings
         )
 
     @app.get("/api/sessions/{session_id}/metrics")
@@ -496,16 +454,16 @@ def register_ui_routes(
         not zero. `stats.count` includes measurements without a chart timestamp; some
         report values are used only when the corresponding span series is empty.
         """
-        return await run_in_threadpool(_read_session_metrics, data_dir, session_id)
+        return await run_in_threadpool(_read_session_metrics, repository, session_id)
 
     @app.get("/api/sessions/{session_id}/download")
     async def download_session(session_id: str):
-        return await _handle_download_session(data_dir, session_id)
+        return await _handle_download_session(repository, session_id)
 
     @app.post("/api/sessions/upload", max_body_size=max_upload_bytes)
     async def upload_session(file: Annotated[UploadFile, File()]):
-        return await _handle_upload_session(sessions_base_dir, file, max_upload_bytes, on_session_changed)
+        return await _handle_upload_session(repository, file, max_upload_bytes)
 
     @app.get("/api/sessions/{session_id}/environment")
     async def get_session_environment(session_id: str):
-        return await _handle_get_session_environment(data_dir, session_id)
+        return await _handle_get_session_environment(repository, session_id)

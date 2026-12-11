@@ -46,7 +46,7 @@ Reply latency describes what the SDK measured rather than what the caller heard.
 
 For comparisons, use `service_name`, `service_version`, or `deployment_id`. Spans and replies measured on those spans use the emitting service’s labels. Report measurements have no service label. Sessions use labels from `agent_session`, or from the trace when the service and its labels can be identified without ambiguity.
 
-Check `index` for missing timestamps and unreadable archives across all saved data. A reply without a timestamp still counts toward its session’s reply statistics, but it cannot match a `replies` time window. For missing results, see [Troubleshooting](../../guides/troubleshooting/#replay-works-but-analysis-results-are-missing).
+Check `index` for counts of saved sessions, replies, and spans without the timestamps the query needs. A reply without a timestamp still counts toward its session’s reply statistics, but it cannot match a `replies` time window. For missing results, see [Troubleshooting](../../guides/troubleshooting/#replay-works-but-analysis-results-are-missing).
 
 ## Operations
 

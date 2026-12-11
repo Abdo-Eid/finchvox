@@ -62,6 +62,10 @@ await session.start(
 
 On LiveKit Cloud, `record=True` can also send audio and transcripts to Cloud. `record=False` disables the SDK's session recording and observability uploads. Finchvox’s separate callback can still build and send a report with conversation history; it can also attach a recording you made locally through `finalize_session(ctx, audio_path=...)`. These settings don't change where your call media or models run.
 
+## Verify a local copy alongside LiveKit Cloud
+
+Keep your existing Cloud observability and recording settings, and leave `LIVEKIT_OBSERVABILITY_URL` unset. Make a test call with synthetic content and let the agent finish shutting down. Open the call in both Finchvox and LiveKit Cloud and check the evidence you expect in each: the trace, transcript, and recording if you enabled it. Seeing the call in one tool does not confirm that the other received its own copy.
+
 ## Decide what to capture
 
 Log capture and span content are on by default. Use `capture_logs=False` to turn off Finchvox's Python log export, or `allow_pii=False` to omit LiveKit conversation content from exported spans. That option does **not** redact logs, session reports, or recordings. You can also pass `metadata={"environment": "local"}` to `init_livekit()` to label the telemetry. See [Data and privacy](../../reference/data-and-privacy/) before using a real call, or look up the [session upload endpoints](../../reference/livekit-capture/#python-exporter-and-session-uploads).

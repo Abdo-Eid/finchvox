@@ -5,13 +5,14 @@ from typing import Annotated
 
 from fastapi import APIRouter, FastAPI, HTTPException, Path, Query
 
-from finchvox.analysis_index import AnalysisIndex, AnalysisUnavailable, IndexChanged
-from finchvox.analysis_query import catalog, get_span, list_spans, query
 from finchvox.analysis_types import (
     API_PREFIX,
     CURSOR_PATTERN,
     MAX_PAGE_SIZE,
+    AnalysisReader,
+    AnalysisUnavailable,
     Catalog,
+    IndexChanged,
     QueryRequest,
     QueryResult,
     SpanDetail,
@@ -23,7 +24,7 @@ SessionId = Annotated[str, Path(pattern=f"^{SAFE_SESSION_ID.pattern}$")]
 _INDEX_RESPONSES = {
     400: {"description": "Unsupported query field, operator, value, or mismatched cursor."},
     409: {"description": "Analysis evidence changed; restart from the first page."},
-    503: {"description": "The background index is not ready; retry shortly."},
+    503: {"description": "Analysis storage is temporarily unavailable."},
 }
 
 
@@ -36,16 +37,16 @@ def _analysis_errors():
     except IndexChanged as error:
         raise HTTPException(409, "Analysis evidence changed. Retry from the first page.") from error
     except AnalysisUnavailable as error:
-        raise HTTPException(503, "The analysis index is not ready. Retry shortly.") from error
+        raise HTTPException(503, "Analysis storage is temporarily unavailable. Retry shortly.") from error
 
 
-def register_analysis_routes(app: FastAPI, index: AnalysisIndex) -> None:
+def register_analysis_routes(app: FastAPI, reader: AnalysisReader) -> None:
     router = APIRouter(prefix=API_PREFIX, tags=["Local analysis"])
 
     @router.get("/catalog")
     def analysis_catalog() -> Catalog:
         """Discover analysis datasets, counting units, supported fields and examples."""
-        return catalog(index)
+        return reader.catalog()
 
     @router.post("/query", responses=_INDEX_RESPONSES, max_body_size=32 * 1024)
     def analysis_query(request: QueryRequest) -> QueryResult:
@@ -57,7 +58,7 @@ def register_analysis_routes(app: FastAPI, index: AnalysisIndex) -> None:
         page. Counts and rows use the same index revision.
         """
         with _analysis_errors():
-            return query(index, request)
+            return reader.query(request)
 
     @router.get("/sessions/{session_id}/spans", responses={
         **_INDEX_RESPONSES, 404: {"description": "No indexed LiveKit session with this ID."},
@@ -69,7 +70,7 @@ def register_analysis_routes(app: FastAPI, index: AnalysisIndex) -> None:
     ) -> SpanPage:
         """Read a page of timing-only spans, including hidden wrappers and untimed spans."""
         with _analysis_errors():
-            page = list_spans(index, session_id, limit, cursor)
+            page = reader.list_spans(session_id, limit, cursor)
         if page is None:
             raise HTTPException(404, "Indexed LiveKit session not found.")
         return page
@@ -84,7 +85,7 @@ def register_analysis_routes(app: FastAPI, index: AnalysisIndex) -> None:
         may link to this span even when the span's own reply latency is null.
         """
         with _analysis_errors():
-            result = get_span(index, session_id, span_id)
+            result = reader.get_span(session_id, span_id)
         if result is None:
             raise HTTPException(404, "Indexed LiveKit span not found.")
         return result

@@ -7,7 +7,7 @@ which handle data ingestion from LiveKit Agents and Pipecat applications.
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Annotated
 
@@ -16,9 +16,7 @@ from fastapi.responses import JSONResponse, Response
 from loguru import logger
 from starlette.concurrency import run_in_threadpool
 
-from finchvox.session_lock import session_write_lock
-
-from .audio_handler import AudioHandler, RecordingInUseError, RecordingTooLargeError
+from .audio_handler import AudioHandler, RecordingTooLargeError
 from .config import (
     ALLOWED_AUDIO_FORMATS,
     ALLOWED_FINAL_AUDIO_FORMATS,
@@ -26,30 +24,14 @@ from .config import (
     MAX_FINAL_AUDIO_FILE_SIZE,
     MAX_JSON_BODY_BYTES,
     UPLOAD_BODY_MARGIN_BYTES,
-    get_session_dir,
 )
-from .livekit_reports import LiveKitReportMatcher, store_livekit_report
 
 # What request.json() raises for a bad body. Catching only these matters: the body
 # limit's 413 is also raised through request.json() and must not become a 400.
 _INVALID_JSON_ERRORS = (ValueError, RecursionError)
 
 
-def register_collector_routes(
-    app: FastAPI, audio_handler: AudioHandler, prefix: str = "/collector",
-    *, on_session_changed: Callable[[str], None] | None = None,
-):
-    """
-    Register collector routes on an existing FastAPI app with URL prefix.
-
-    Args:
-        app: Existing FastAPI application to register routes on
-        audio_handler: AudioHandler instance for managing audio storage
-        prefix: URL prefix for all collector routes (default: "/collector")
-    """
-
-    reports = LiveKitReportMatcher(audio_handler.data_dir)
-
+def register_audio_chunk_routes(app: FastAPI, audio_handler: AudioHandler, prefix: str = "/collector") -> None:
     @app.post(
         f"{prefix}/audio/{{trace_id}}/chunk",
         max_body_size=MAX_AUDIO_FILE_SIZE + UPLOAD_BODY_MARGIN_BYTES,
@@ -167,6 +149,8 @@ def register_collector_routes(
                 },
             )
 
+        except FileNotFoundError as error:
+            raise HTTPException(status_code=404, detail="Session not found") from error
         except HTTPException:
             raise
         except (OSError, KeyError, TypeError, ValueError) as e:
@@ -178,6 +162,30 @@ def register_collector_routes(
                 detail="Internal server error processing audio upload",
             )
 
+    @app.get(f"{prefix}/audio/{{trace_id}}/chunks")
+    async def list_audio_chunks(trace_id: str):
+        try:
+            chunks = audio_handler.list_chunks(trace_id)
+            return {
+                "trace_id": trace_id,
+                "chunk_count": len(chunks),
+                "chunks": [{"path": str(p), "name": p.name} for p in chunks],
+            }
+        except OSError as e:
+            logger.error(f"Failed to list chunks for trace {trace_id}: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to list audio chunks",
+            )
+
+
+def register_livekit_artifact_routes(
+    app: FastAPI,
+    prefix: str,
+    write_report: Callable[[object, str | None], Awaitable[str | None]],
+    write_recording: Callable[[str, UploadFile, str, int], Awaitable[int]],
+    write_environment: Callable[[str, object], None],
+) -> None:
     @app.post(f"{prefix}/livekit/report", max_body_size=MAX_JSON_BODY_BYTES)
     async def receive_livekit_report_auto(request: Request):
         """Resolve a SessionReport to its local trace using LiveKit identifiers."""
@@ -193,7 +201,7 @@ def register_collector_routes(
                 detail="SessionReport must be a JSON object",
             )
 
-        trace_id = await reports.resolve(report)
+        trace_id = await write_report(report, None)
         if not trace_id:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -203,9 +211,6 @@ def register_collector_routes(
                 ),
             )
 
-        await run_in_threadpool(store_livekit_report, audio_handler.data_dir, trace_id, report)
-        if on_session_changed is not None:
-            on_session_changed(trace_id)
         logger.info(
             f"Resolved LiveKit SessionReport to trace {trace_id[:8]}..."
         )
@@ -228,9 +233,10 @@ def register_collector_routes(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON"
             )
 
-        await run_in_threadpool(store_livekit_report, audio_handler.data_dir, trace_id, report)
-        if on_session_changed is not None:
-            on_session_changed(trace_id)
+        try:
+            await write_report(report, trace_id)
+        except FileNotFoundError as error:
+            raise HTTPException(status_code=404, detail="Session not found") from error
         logger.info(f"Received LiveKit SessionReport for {trace_id[:8]}...")
         return JSONResponse(
             status_code=status.HTTP_201_CREATED,
@@ -261,18 +267,15 @@ def register_collector_routes(
             )
 
         try:
-            total = await audio_handler.save_final_recording(
+            total = await write_recording(
                 trace_id, audio, extension, MAX_FINAL_AUDIO_FILE_SIZE
             )
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail="Session not found") from e
         except RecordingTooLargeError as e:
             raise HTTPException(
                 status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(e)
             ) from e
-        except RecordingInUseError as e:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT, detail=str(e)
-            ) from e
-
         logger.info(f"Received LiveKit audio for {trace_id[:8]}... ({total} bytes)")
         return JSONResponse(
             status_code=status.HTTP_201_CREATED,
@@ -294,34 +297,6 @@ def register_collector_routes(
         """
         return {"status": "healthy", "service": "finchvox-collector"}
 
-    @app.get(f"{prefix}/audio/{{trace_id}}/chunks")
-    async def list_audio_chunks(trace_id: str):
-        """
-        List all audio chunks for a trace.
-
-        Args:
-            trace_id: OpenTelemetry trace ID
-
-        Returns:
-            JSON with list of chunks
-
-        Raises:
-            HTTPException: If listing fails
-        """
-        try:
-            chunks = audio_handler.list_chunks(trace_id)
-            return {
-                "trace_id": trace_id,
-                "chunk_count": len(chunks),
-                "chunks": [{"path": str(p), "name": p.name} for p in chunks],
-            }
-        except OSError as e:
-            logger.error(f"Failed to list chunks for trace {trace_id}: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Failed to list audio chunks",
-            )
-
     @app.post(f"{prefix}/environment/{{trace_id}}", max_body_size=MAX_JSON_BODY_BYTES)
     async def receive_environment(trace_id: str, request: Request):
         if not re.match(r"^[a-f0-9]{32}$", trace_id):
@@ -338,15 +313,10 @@ def register_collector_routes(
                 detail="Invalid JSON",
             )
 
-        session_dir = get_session_dir(audio_handler.data_dir, trace_id)
-        env_file = session_dir / f"environment_{trace_id}.json"
-
-        def save_environment():
-            with session_write_lock(session_dir):
-                session_dir.mkdir(parents=True, exist_ok=True)
-                env_file.write_text(json.dumps(env_data, indent=2))
-
-        await run_in_threadpool(save_environment)
+        try:
+            await run_in_threadpool(write_environment, trace_id, env_data)
+        except FileNotFoundError as error:
+            raise HTTPException(status_code=404, detail="Session not found") from error
 
         logger.info(f"Received environment data for trace {trace_id[:8]}...")
 

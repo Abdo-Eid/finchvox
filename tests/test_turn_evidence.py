@@ -1,12 +1,10 @@
 """A client can read turn timings and cite the trace without the full trace."""
 
-import json
-import time
-
 import pytest
 from fastapi.testclient import TestClient
 
 from finchvox.server import UnifiedServer
+from tests.test_analysis_records import upload_trace
 
 SPANS = "/api/v1/sessions/example/spans"
 
@@ -34,19 +32,11 @@ def span(name, span_id, start_ms, duration_ms, parent="", **attributes):
 @pytest.fixture
 def make_client(tmp_path, request):
     def start(*spans):
-        session = tmp_path / "sessions" / "example"
-        session.mkdir(parents=True)
-        (session / "trace_example.jsonl").write_text(
-            "".join(json.dumps(item) + "\n" for item in spans), encoding="utf-8"
-        )
         server = UnifiedServer(data_dir=tmp_path)
         client = TestClient(server.app)
         client.__enter__()
         request.addfinalizer(lambda: client.__exit__(None, None, None))
-        deadline = time.monotonic() + 8
-        while not server.analysis.ready:
-            assert time.monotonic() < deadline, "Analysis did not become ready"
-            time.sleep(0.02)
+        assert upload_trace(client, "example", *spans).is_success
         return client
 
     return start

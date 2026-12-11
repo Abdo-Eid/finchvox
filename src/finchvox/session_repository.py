@@ -1,12 +1,10 @@
 import math
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, BinaryIO, Protocol
 
-from loguru import logger
-
-from finchvox.session import MALFORMED_SESSION_ERRORS, SAFE_SESSION_ID, Session
-from finchvox.session_lock import session_write_lock
+if TYPE_CHECKING:
+    from finchvox.session import Session
 
 DEFAULT_PAGE_SIZE = 50
 
@@ -39,79 +37,39 @@ class PaginatedSessions:
         }
 
 
-class SessionRepository:
-    def __init__(self, sessions_base_dir: Path, page_size: int = DEFAULT_PAGE_SIZE):
-        self.sessions_base_dir = sessions_base_dir
-        self.page_size = page_size
+class ReplayRepository(Protocol):
+    """Operations the replay routes need from the selected store."""
 
-    def delete(self, session_id: str) -> None:
-        if not SAFE_SESSION_ID.fullmatch(session_id):
-            raise ValueError("Invalid session ID")
-        session_dir = self.sessions_base_dir / session_id
-        # Move the whole folder out of the live list before removing any files.
-        # On Windows an open file can block the move; leave the session intact.
-        with (
-            tempfile.TemporaryDirectory(dir=self.sessions_base_dir, prefix=".delete-") as staging,
-            session_write_lock(session_dir),
-        ):
-            if session_dir.is_symlink() or session_dir.is_junction():
-                raise ValueError("Cannot delete a linked session folder")
-            if not (session_dir / f"trace_{session_id}.jsonl").is_file():
-                raise FileNotFoundError(session_id)
-            session_dir.replace(Path(staging) / session_id)
+    def open(self, session_id: str, *, load_metadata: bool = True) -> "Session | None": ...
+    def list_paginated(self, page: int = 1) -> PaginatedSessions: ...
+    def read_spans(self, session_id: str) -> list[dict]: ...
+    def read_environment(self, session_id: str) -> object: ...
+    def trace_recording_start(self, session: "Session") -> int | None: ...
+    def finalized_recording(self, session_id: str) -> Path | None: ...
+    def audio_chunks(self, session_id: str) -> list[tuple[int, Path]] | None: ...
+    def import_zip(self, upload: BinaryIO, max_upload_bytes: int) -> "tuple[Session | None, str | None]": ...
+    def delete(self, session_id: str) -> None: ...
 
-    def _load_all_sessions(self) -> list[dict]:
-        if not self.sessions_base_dir.exists():
-            return []
 
-        sessions = []
-        for session_dir in self.sessions_base_dir.iterdir():
-            if not session_dir.is_dir():
-                continue
-
-            session_id = session_dir.name
-            trace_file = session_dir / f"trace_{session_id}.jsonl"
-
-            if not trace_file.exists():
-                continue
-
-            try:
-                session = Session(session_dir)
-                sessions.append(session.to_dict())
-            except MALFORMED_SESSION_ERRORS:
-                logger.exception(f"Could not read session {session_dir}")
-                continue
-
-        sessions.sort(key=lambda s: s.get("start_time") or 0, reverse=True)
-        return sessions
-
-    @staticmethod
-    def _totals(sessions: list[dict]) -> dict[str, int]:
-        return {
-            "sessions": len(sessions),
-            "livekit": sum(1 for s in sessions if s.get("platform") == "livekit"),
-            "errors": sum(s.get("error_count") or 0 for s in sessions),
-        }
-
-    def list_paginated(self, page: int = 1) -> PaginatedSessions:
-        all_sessions = self._load_all_sessions()
-        total_count = len(all_sessions)
-        total_pages = max(1, math.ceil(total_count / self.page_size))
-
-        page = max(1, min(page, total_pages))
-
-        start_index = (page - 1) * self.page_size
-        end_index = start_index + self.page_size
-        page_sessions = all_sessions[start_index:end_index]
-
-        return PaginatedSessions(
-            sessions=page_sessions,
-            total_count=total_count,
-            total_pages=total_pages,
-            page=page,
-            page_size=self.page_size,
-            has_previous_page=page > 1,
-            has_next_page=page < total_pages,
-            data_dir=str(self.sessions_base_dir),
-            totals=self._totals(all_sessions),
-        )
+def paginate_sessions(
+    sessions: list[dict], data_dir: str, page: int, page_size: int = DEFAULT_PAGE_SIZE,
+) -> PaginatedSessions:
+    total_count = len(sessions)
+    total_pages = max(1, math.ceil(total_count / page_size))
+    page = max(1, min(page, total_pages))
+    start_index = (page - 1) * page_size
+    return PaginatedSessions(
+        sessions=sessions[start_index:start_index + page_size],
+        total_count=total_count,
+        total_pages=total_pages,
+        page=page,
+        page_size=page_size,
+        has_previous_page=page > 1,
+        has_next_page=page < total_pages,
+        data_dir=data_dir,
+        totals={
+            "sessions": total_count,
+            "livekit": sum(1 for session in sessions if session.get("platform") == "livekit"),
+            "errors": sum(session.get("error_count") or 0 for session in sessions),
+        },
+    )

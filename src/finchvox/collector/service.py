@@ -1,3 +1,4 @@
+import grpc
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2_grpc import (
     LogsServiceServicer,
 )
@@ -5,25 +6,30 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2_grpc import (
     TraceServiceServicer,
 )
 
-from .otlp_requests import write_logs_request, write_trace_request
-from .writer import LogWriter, SpanWriter
+from .otlp_records import ExportUnavailable
 
 
 class TraceCollectorServicer(TraceServiceServicer):
     """Implements the OTLP TraceService gRPC interface."""
 
-    def __init__(self, span_writer: SpanWriter):
-        self.span_writer = span_writer
+    def __init__(self, export_traces):
+        self.export_traces = export_traces
 
     def Export(self, request, context):
-        return write_trace_request(request, self.span_writer)
+        try:
+            return self.export_traces(request)
+        except ExportUnavailable as error:
+            context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
 
 
 class LogCollectorServicer(LogsServiceServicer):
     """Implements the OTLP LogsService gRPC interface."""
 
-    def __init__(self, log_writer: LogWriter):
-        self.log_writer = log_writer
+    def __init__(self, export_logs):
+        self.export_logs = export_logs
 
     def Export(self, request, context):
-        return write_logs_request(request, self.log_writer)
+        try:
+            return self.export_logs(request)
+        except ExportUnavailable as error:
+            context.abort(grpc.StatusCode.UNAVAILABLE, str(error))

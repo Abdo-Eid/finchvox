@@ -23,12 +23,16 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2_grpc import (
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2_grpc import (
     add_TraceServiceServicer_to_server,
 )
+from starlette.concurrency import run_in_threadpool
 
-from finchvox.analysis_index import AnalysisIndex
+from finchvox.analysis_query import SQLAnalysisReader
 from finchvox.analysis_routes import register_analysis_routes
 from finchvox.audio_compressor import compress_pending_sessions
-from finchvox.collector.audio_handler import AudioHandler
-from finchvox.collector.collector_routes import register_collector_routes
+from finchvox.collector.audio_handler import AudioHandler, stage_final_recording
+from finchvox.collector.collector_routes import (
+    register_audio_chunk_routes,
+    register_livekit_artifact_routes,
+)
 from finchvox.collector.config import (
     DEFAULT_MAX_UPLOAD_BYTES,
     GRPC_PORT,
@@ -39,7 +43,8 @@ from finchvox.collector.livekit_recording import LiveKitRecordingReceiver
 from finchvox.collector.observability_routes import register_observability_routes
 from finchvox.collector.otlp_http import OtlpHttpReceiver
 from finchvox.collector.service import LogCollectorServicer, TraceCollectorServicer
-from finchvox.collector.writer import LogWriter, SpanWriter
+from finchvox.duckdb_capture import DuckDBCapture
+from finchvox.duckdb_replay import DuckDBReplay
 from finchvox.server_info import ServerInfo
 from finchvox.ui_routes import register_ui_routes
 
@@ -78,14 +83,14 @@ class UnifiedServer:
         self.data_dir = data_dir if data_dir else get_default_data_dir()
         self.max_upload_bytes = max_upload_bytes
 
-        # Initialize shared writer instances
-        self.log_writer = LogWriter(self.data_dir)
-        self.audio_handler = AudioHandler(self.data_dir)
-        self.analysis = AnalysisIndex(self.data_dir)
+        self.capture = DuckDBCapture(self.data_dir)
+        self.sessions = DuckDBReplay(self.capture)
+        self.audio_handler = AudioHandler(self.capture.chunk_dir, is_deleted=self.capture.trace_deleted)
         self.recordings = LiveKitRecordingReceiver(
-            self.audio_handler, on_session_changed=self.analysis.notify_session_changed,
+            self.data_dir, resolve_trace=self.capture.resolve_recording,
+            publish_upload=self.capture.publish_recording, deleted_job=self.capture.deleted_job,
         )
-        self.span_writer = SpanWriter(self.data_dir, on_write=self._notify_trace_written)
+        self._storage_ready = False
 
         # Server instances
         self.grpc_server = None
@@ -96,14 +101,26 @@ class UnifiedServer:
         # Create unified FastAPI app
         self.app = self._create_app()
 
-    def _notify_trace_written(self, session_id: str) -> None:
+    def _export_traces(self, request):
+        response = self.capture.export_traces(request)
         self.recordings.notify_trace_written()
-        self.analysis.notify_session_changed(session_id)
+        return response
+
+    async def _prepare_storage(self) -> None:
+        if not self._storage_ready:
+            await run_in_threadpool(self.capture.recover_artifacts)
+            self._storage_ready = True
 
     @asynccontextmanager
     async def _lifespan(self, app: FastAPI):
-        async with self.analysis.running(), self.recordings.lifespan(app):
-            yield
+        try:
+            await self._prepare_storage()
+            async with self.recordings.lifespan(app):
+                yield
+        finally:
+            if self.grpc_server is not None:
+                await run_in_threadpool(self.grpc_server.stop(5).wait)
+            self.capture.close()
 
     def _create_app(self) -> FastAPI:
         """
@@ -129,20 +146,26 @@ class UnifiedServer:
         )
         register_ui_routes(
             app, self.data_dir, self.max_upload_bytes, server_info, recordings=self.recordings,
-            on_session_changed=self.analysis.notify_session_changed,
+            repository=self.sessions,
         )
-        register_analysis_routes(app, self.analysis)
+        capture = self.capture
 
-        # Register collector routes with /collector prefix
-        register_collector_routes(
-            app, self.audio_handler, prefix="/collector",
-            on_session_changed=self.analysis.notify_session_changed,
-        )
+        async def write_report(report, trace_id):
+            return await run_in_threadpool(capture.store_report, report, trace_id)
+
+        async def write_recording(trace_id, upload, extension, max_bytes):
+            async with stage_final_recording(capture.staging_dir, upload, extension, max_bytes) as (audio, size):
+                await run_in_threadpool(capture.store_recording, trace_id, audio)
+                return size
+
+        register_analysis_routes(app, SQLAnalysisReader(capture))
+        register_livekit_artifact_routes(app, "/collector", write_report, write_recording, capture.store_environment)
+        register_audio_chunk_routes(app, self.audio_handler)
 
         # LiveKit's own uploads, for agents pointed here with LIVEKIT_OBSERVABILITY_URL
         register_observability_routes(
             app,
-            OtlpHttpReceiver(self.span_writer, self.log_writer, self.recordings.job_logs),
+            OtlpHttpReceiver(self._export_traces, capture.export_logs),
             self.recordings,
         )
 
@@ -150,17 +173,18 @@ class UnifiedServer:
 
     async def start_grpc(self):
         """Start the gRPC server for OTLP trace collection."""
+        await self._prepare_storage()
         # Create gRPC server with thread pool
         self.grpc_server = grpc.server(
             futures.ThreadPoolExecutor(max_workers=MAX_WORKERS)
         )
 
         # Register trace service
-        trace_servicer = TraceCollectorServicer(self.span_writer)
+        trace_servicer = TraceCollectorServicer(self._export_traces)
         add_TraceServiceServicer_to_server(trace_servicer, self.grpc_server)
 
         # Register logs service
-        log_servicer = LogCollectorServicer(self.log_writer)
+        log_servicer = LogCollectorServicer(self.capture.export_logs)
         add_LogsServiceServicer_to_server(log_servicer, self.grpc_server)
 
         # Bind gRPC to the same interface as the HTTP UI. Keeping the default
@@ -174,6 +198,7 @@ class UnifiedServer:
         bound_port = self.grpc_server.add_insecure_port(bind_address)
         if bound_port == 0:
             raise RuntimeError(f"Failed to bind OTLP gRPC server to {bind_address}")
+        self.grpc_port = bound_port
 
         # Start serving
         self.grpc_server.start()
@@ -200,7 +225,7 @@ class UnifiedServer:
         scheduler = AsyncIOScheduler()
         scheduler.add_job(
             compress_pending_sessions,
-            args=(self.data_dir,),
+            args=(self.capture.chunk_dir,),
             trigger="interval",
             minutes=1,
             next_run_time=datetime.now(scheduler.timezone),

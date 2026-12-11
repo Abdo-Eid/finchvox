@@ -26,20 +26,13 @@ from starlette.concurrency import run_in_threadpool
 
 from finchvox.session_lock import session_write_lock
 
-from .audio_handler import (
-    AudioHandler,
-    RecordingInUseError,
-    RecordingTooLargeError,
-    publish_livekit_report,
-)
+from .audio_handler import RecordingTooLargeError
 from .config import (
     ALLOWED_FINAL_AUDIO_FORMATS,
     MAX_FINAL_AUDIO_FILE_SIZE,
     MAX_JSON_BODY_BYTES,
-    get_session_dir,
 )
-from .livekit_job_logs import LiveKitJobLogs
-from .livekit_reports import livekit_job_id, resolve_livekit_trace_id
+from .livekit_reports import livekit_job_id
 
 PENDING_CHECK_SECONDS = 30
 PENDING_MAX_AGE_SECONDS = 24 * 60 * 60
@@ -59,6 +52,18 @@ class PendingRecordingsFull(Exception):
     """The pending recording directory has reached its configured limit."""
 
 
+def _checked_report(report: object) -> dict:
+    if not isinstance(report, dict):
+        raise RecordingUploadError("SessionReport must be a JSON object")
+    if not isinstance(report.get("job_id"), str) or not report["job_id"].strip():
+        raise RecordingUploadError("recording carries no LiveKit job ID")
+    history = report.get("chat_history")
+    items = history.get("items", []) if isinstance(history, dict) else history
+    if history is not None and not isinstance(items, list):
+        raise RecordingUploadError("chat_history must contain an items list")
+    return report
+
+
 def report_from_upload(header: bytes, chat_history: bytes | None) -> dict:
     """Rebuild the SessionReport from the header and the chat history parts."""
     try:
@@ -70,10 +75,11 @@ def report_from_upload(header: bytes, chat_history: bytes | None) -> dict:
     if message.session_summary:
         try:
             summary = json.loads(message.session_summary)
-        except ValueError as e:
+        except (ValueError, RecursionError) as e:
             raise RecordingUploadError("session_summary is not valid JSON") from e
-        if isinstance(summary, dict):
-            report.update(summary)
+        if not isinstance(summary, dict):
+            raise RecordingUploadError("session_summary must be a JSON object")
+        report.update(summary)
     for key, value in (
         ("job_id", message.job_id),
         ("room_id", message.room_id),
@@ -83,17 +89,16 @@ def report_from_upload(header: bytes, chat_history: bytes | None) -> dict:
             report[key] = value
     if message.job_id and report.get("job_id") != message.job_id:
         raise RecordingUploadError("header and session summary disagree on job ID")
-    if not isinstance(report.get("job_id"), str) or not report["job_id"].strip():
-        raise RecordingUploadError("recording carries no LiveKit job ID")
-
     if chat_history:
         try:
-            history = json.loads(chat_history)
-        except ValueError as e:
+            report["chat_history"] = json.loads(chat_history)
+        except (ValueError, RecursionError) as e:
             raise RecordingUploadError("chat_history is not valid JSON") from e
-        if isinstance(history, dict):
-            report["chat_history"] = history
-    return report
+    return _checked_report(report)
+
+
+def pending_recording_key(job_id: str) -> str:
+    return hashlib.sha256(job_id.encode()).hexdigest()
 
 
 async def _read_limited(upload: UploadFile, limit: int, name: str) -> bytes:
@@ -107,17 +112,20 @@ class LiveKitRecordingReceiver:
     """Save session-end uploads before LiveKit flushes its last spans."""
 
     def __init__(
-        self, audio_handler: AudioHandler, *, on_session_changed: Callable[[str], None] | None = None,
+        self, data_dir: Path, *,
+        resolve_trace: Callable[[dict], str | None],
+        publish_upload: Callable[[Path, str, dict], None],
+        deleted_job: Callable[[str], bool],
     ):
-        self.audio_handler = audio_handler
-        self._on_session_changed = on_session_changed
-        self.pending_dir = audio_handler.data_dir / PENDING_DIRECTORY
+        self._resolve_trace = resolve_trace
+        self._publish = publish_upload
+        self._deleted_job = deleted_job
+        self.pending_dir = data_dir / PENDING_DIRECTORY
         self._enqueue_lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._worker_failed = False
         self._failed_attachments: set[str] = set()
-        self.job_logs = LiveKitJobLogs(audio_handler.data_dir, self.notify_trace_written)
 
     @asynccontextmanager
     async def lifespan(self, app):
@@ -147,7 +155,7 @@ class LiveKitRecordingReceiver:
         job_ids = {job_id for span in spans if (job_id := livekit_job_id(span))}
         if len(job_ids) != 1:
             return None
-        key = hashlib.sha256(job_ids.pop().encode()).hexdigest()
+        key = pending_recording_key(job_ids.pop())
         if not any((self.pending_dir / key).glob("audio.*")):
             return None
         if self._worker_failed:
@@ -182,7 +190,13 @@ class LiveKitRecordingReceiver:
             else None
         )
         report = report_from_upload(header_bytes, chat_bytes)
-        key = hashlib.sha256(report["job_id"].encode()).hexdigest()
+        try:
+            report_bytes = json.dumps(report, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+        except (ValueError, RecursionError) as error:
+            raise RecordingUploadError("SessionReport cannot be saved as UTF-8 JSON") from error
+        if await run_in_threadpool(self._deleted_job, report["job_id"]):
+            raise RecordingUploadError("Recording belongs to a deleted call")
+        key = pending_recording_key(report["job_id"])
         async with self._enqueue_lock:
             await run_in_threadpool(self.pending_dir.mkdir, parents=True, exist_ok=True)
             destination = self.pending_dir / key
@@ -198,16 +212,20 @@ class LiveKitRecordingReceiver:
             )
             try:
                 await run_in_threadpool(
-                    (staging / "livekit_report.json").write_text,
-                    json.dumps(report, ensure_ascii=False, separators=(",", ":")),
-                    encoding="utf-8",
+                    (staging / "livekit_report.json").write_bytes, report_bytes,
                 )
                 if audio is not None:
                     await self._stage_audio(staging / f"audio{extension}", audio)
-                await run_in_threadpool(staging.rename, destination)
+                await run_in_threadpool(self._publish_pending, staging, destination, report["job_id"])
             finally:
                 await run_in_threadpool(shutil.rmtree, staging, ignore_errors=True)
         self._wake.set()
+
+    def _publish_pending(self, staging: Path, destination: Path, job_id: str) -> None:
+        with session_write_lock(destination):
+            if self._deleted_job(job_id):
+                raise RecordingUploadError("Recording belongs to a deleted call")
+            staging.rename(destination)
 
     @staticmethod
     async def _stage_audio(destination: Path, upload: UploadFile) -> None:
@@ -239,7 +257,6 @@ class LiveKitRecordingReceiver:
         while not stop.is_set():
             self._wake.clear()
             try:
-                await run_in_threadpool(self.job_logs.reconcile)
                 for path in await run_in_threadpool(self._pending):
                     if stop.is_set():
                         return
@@ -260,22 +277,24 @@ class LiveKitRecordingReceiver:
         # A missing report means attachment finished before the previous process
         # could remove the spool directory.
         if not report_file.exists():
-            await run_in_threadpool(shutil.rmtree, path)
+            with suppress(FileNotFoundError):
+                await run_in_threadpool(shutil.rmtree, path)
             self._failed_attachments.discard(path.name)
             return
         try:
-            report = json.loads(await run_in_threadpool(report_file.read_text, encoding="utf-8"))
-        except (UnicodeError, ValueError, RecursionError):
-            self._failed_attachments.add(path.name)
-            logger.exception(f"Invalid pending LiveKit report in {path.name}")
+            report = _checked_report(json.loads(await run_in_threadpool(report_file.read_text, encoding="utf-8")))
+        except (ValueError, RecursionError):
+            logger.exception(f"Discarding invalid pending LiveKit report in {path.name}")
+            with suppress(FileNotFoundError):
+                await run_in_threadpool(shutil.rmtree, path)
+            self._failed_attachments.discard(path.name)
             return
-        if not isinstance(report, dict) or not isinstance(report.get("job_id"), str):
-            self._failed_attachments.add(path.name)
-            logger.error(f"Invalid pending LiveKit report in {path.name}")
+        if await run_in_threadpool(self._deleted_job, report["job_id"]):
+            with suppress(FileNotFoundError):
+                await run_in_threadpool(shutil.rmtree, path)
+            self._failed_attachments.discard(path.name)
             return
-        trace_id = await run_in_threadpool(
-            resolve_livekit_trace_id, self.audio_handler.data_dir, report, exact_job=True
-        )
+        trace_id = await run_in_threadpool(self._resolve_trace, report)
         if not trace_id:
             if time.time() - path.stat().st_mtime >= PENDING_MAX_AGE_SECONDS:
                 logger.warning(
@@ -284,22 +303,8 @@ class LiveKitRecordingReceiver:
                 await run_in_threadpool(shutil.rmtree, path)
                 self._failed_attachments.discard(path.name)
             return
-        session_dir = get_session_dir(self.audio_handler.data_dir, trace_id)
-        try:
-            await run_in_threadpool(self._publish_upload, path, session_dir, report)
-        except RecordingInUseError:
-            self._failed_attachments.add(path.name)
-            return  # Windows cannot replace a playing recording.
+        await run_in_threadpool(self._publish, path, trace_id, report)
         self._failed_attachments.discard(path.name)
         logger.info(f"Attached LiveKit recording to trace {trace_id[:8]}...")
-
-    def _publish_upload(self, path: Path, session_dir: Path, report: dict) -> None:
-        with session_write_lock(session_dir):
-            if audio := next(path.glob("audio.*"), None):
-                self.audio_handler.install_final_recording(
-                    audio, session_dir / audio.name, report=report
-                )
-            publish_livekit_report(session_dir / "livekit_report.json", report)
-        if self._on_session_changed is not None:
-            self._on_session_changed(session_dir.name)
-        shutil.rmtree(path)
+        with suppress(FileNotFoundError):
+            await run_in_threadpool(shutil.rmtree, path)

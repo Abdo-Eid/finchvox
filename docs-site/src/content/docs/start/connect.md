@@ -5,7 +5,14 @@ prev: true
 next: true
 ---
 
-With Finchvox running, you can connect a room-based LiveKit agent by setting an environment variable. You don't need to install Finchvox in the agent's Python environment for this route.
+Choose where you want the agent to send traces, reports, and recordings:
+
+```text
+Finchvox only      --> Redirect SDK uploads
+Finchvox and Cloud --> Use the Python integration
+```
+
+This guide uses SDK redirection. With Finchvox running, you can connect a room-based LiveKit agent by setting an environment variable. You don't need to install Finchvox in the agent's Python environment for this route.
 
 ## Set the upload URL
 

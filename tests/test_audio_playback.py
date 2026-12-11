@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from finchvox.session import Session
-from finchvox.ui_routes import register_ui_routes
+from tests.file_session_fixtures import register_file_fixture_routes
 
 SESSION_ID = "chunky"
 AUDIO_URL = f"/api/sessions/{SESSION_ID}/audio"
@@ -33,7 +33,7 @@ def data_dir(tmp_path):
 @pytest.fixture
 def app(data_dir, temp_root):
     app = FastAPI()
-    register_ui_routes(app, data_dir)
+    register_file_fixture_routes(app, data_dir)
     return app
 
 

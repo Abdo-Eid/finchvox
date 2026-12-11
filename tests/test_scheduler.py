@@ -167,7 +167,7 @@ class TestCompressPendingSessions:
 async def test_server_starts_compression_immediately_and_stops_its_scheduler(tmp_path, monkeypatch):
     servers = [UnifiedServer(data_dir=tmp_path / name) for name in ("first", "second")]
     schedulers = [AsyncIOScheduler(), AsyncIOScheduler()]
-    jobs_ran = {server.data_dir: asyncio.Event() for server in servers}
+    jobs_ran = {server.capture.chunk_dir: asyncio.Event() for server in servers}
     loop = asyncio.get_running_loop()
 
     def compress(data_dir):

@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from finchvox.adapters import LiveKitAdapter
 from finchvox.livekit_report import report_usage
 from finchvox.metrics import Metrics
-from finchvox.ui_routes import register_ui_routes
+from tests.file_session_fixtures import register_file_fixture_routes
 
 SESSION_ID = "livekitsession"
 
@@ -150,7 +150,7 @@ def test_metrics_endpoint_serves_usage_from_the_stored_report(tmp_path):
     )
     (session_dir / "livekit_report.json").write_text(json.dumps({"usage": REPORT_USAGE}))
     app = FastAPI()
-    register_ui_routes(app, tmp_path)
+    register_file_fixture_routes(app, tmp_path)
 
     response = TestClient(app).get(f"/api/sessions/{SESSION_ID}/metrics")
 

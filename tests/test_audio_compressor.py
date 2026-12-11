@@ -17,7 +17,7 @@ from finchvox.audio_compressor import (
     find_sessions_to_compress,
 )
 from finchvox.session import Session
-from finchvox.ui_routes import register_ui_routes
+from tests.file_session_fixtures import register_file_fixture_routes
 
 
 @pytest.fixture
@@ -162,7 +162,7 @@ class TestPartialAudioIsNeverPublished:
     @pytest.fixture
     def client(self, temp_data_dir):
         app = FastAPI()
-        register_ui_routes(app, temp_data_dir)
+        register_file_fixture_routes(app, temp_data_dir)
         return TestClient(app)
 
     @staticmethod

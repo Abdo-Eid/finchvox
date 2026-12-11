@@ -21,6 +21,13 @@ Use `docker compose logs -f` to read server logs and `docker compose restart` to
 
 ## Connect your agent
 
+With the default HTTP port, the address depends on where the agent runs:
+
+```text
+Agent on the host         --> localhost:3000
+Agent on the same network --> finchvox:3000
+```
+
 | Where the agent runs | Upload URL for room calls | Python integration gRPC endpoint |
 | --- | --- | --- |
 | On the host running Compose | `http://localhost:3000` | `http://localhost:4317` |
@@ -49,16 +56,17 @@ Run `docker compose up -d` again to apply port or upload-limit changes; add `--b
 
 ### Back up or move sessions
 
-Compose mounts a named volume at `/data`. It survives rebuilds, restarts, and `docker compose down`. Back up the saved calls to a folder on the host before deleting the volume:
+Compose mounts a named volume at `/data`. It survives rebuilds, restarts, and `docker compose down`. Stop Finchvox before copying it so the database and recording files are captured together:
 
 ```sh
+docker compose stop finchvox
 docker compose cp finchvox:/data ./finchvox-backup
+docker compose start finchvox
 ```
 
-Use the UI to [export and import individual sessions](../../reference/data-and-privacy/#move-or-remove-a-session). `docker compose down -v` deletes the volume and **every recorded session**. Temporary files created during imports, downloads, and merged audio playback also use space inside Docker, not directly on the host's filesystem.
+Use the UI to [export and import individual sessions](../../reference/data-and-privacy/#move-or-remove-a-session). Before serving an [older restore](../../reference/data-and-privacy/#restore-an-older-backup), apply later deletion records. `docker compose down -v` deletes the volume and **every recorded session**. Temporary files created during imports, downloads, and merged audio playback also use space inside Docker, not directly on the host's filesystem.
 
 ## Notes for Windows
 
 - **If another app answers on `localhost`:** see [Troubleshooting port 3000](../../guides/troubleshooting/#a-different-app-opens-on-port-3000).
 - **Prefer the named volume to a Windows folder.** A host folder such as `D:\finchvox-data` makes Docker Desktop pass file writes through to Windows. A named volume stays on Docker's Linux disk and avoids this overhead.
-- **Replacing a playing recording:** outside Docker on Windows, a file that's still open can cause a `409`. The Python uploader retries for about 31 seconds. The Linux container can replace the file while playback continues reading the old copy.

@@ -15,8 +15,12 @@ import wave
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+    ExportTraceServiceRequest,
+)
 
-from finchvox.ui_routes import register_ui_routes
+from finchvox.server import UnifiedServer
+from tests.file_session_fixtures import register_file_fixture_routes
 
 SESSION_ID = "0123456789abcdef0123456789abcdef"
 T0 = 1_800_000_000_000_000_000  # nanoseconds
@@ -112,7 +116,7 @@ def client(tmp_path):
     write_wav_chunk(session_dir / "audio" / "chunk_0001.wav")
 
     app = FastAPI()
-    register_ui_routes(app, tmp_path)
+    register_file_fixture_routes(app, tmp_path)
     return TestClient(app)
 
 
@@ -192,3 +196,27 @@ def test_chunked_audio_is_reported_and_merged_for_playback(client):
     audio = client.get(f"/api/sessions/{SESSION_ID}/audio")
     assert audio.status_code == 200
     assert audio.content[:4] == b"RIFF"
+
+
+def test_live_chunk_and_trace_replay_use_default_server(tmp_path):
+    trace_id = SESSION_ID
+    call = f"/api/sessions/{trace_id}"
+    chunk_url = f"/collector/audio/{trace_id}/chunk"
+    metadata = {"chunk_number": 0, "timestamp": "2027-01-01T00:00:00Z", "sample_rate": 16000, "num_channels": 1}
+    audio_path = tmp_path / "call.wav"
+    write_wav_chunk(audio_path)
+    files = {"audio": ("call.wav", audio_path.read_bytes(), "audio/wav")}
+    request = ExportTraceServiceRequest()
+    scope = request.resource_spans.add().scope_spans.add()
+    scope.scope.name = "pipecat"
+    scope.spans.add(trace_id=bytes.fromhex(trace_id), span_id=b"\x01" * 8,
+                    name="conversation", start_time_unix_nano=T0, end_time_unix_nano=T0 + SECOND)
+    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+        assert client.post(chunk_url, files=files, data={"metadata": json.dumps(metadata)}).status_code == 201
+        assert client.post("/observability/traces/otlp/v0", content=request.SerializeToString()).content == b""
+        assert client.get(f"{call}/trace").json()["platform"] == "pipecat"
+        assert client.get(f"{call}/audio/status").json()["chunk_count"] == 1
+        assert client.get(f"{call}/audio").content == audio_path.read_bytes()
+        assert client.delete(call).status_code == 204
+        assert client.get(f"{call}/audio").status_code == 404
+        assert client.post(chunk_url, files=files, data={"metadata": json.dumps(metadata)}).status_code == 404

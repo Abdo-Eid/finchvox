@@ -2,11 +2,8 @@
 
 import io
 import json
-import sqlite3
 import time
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
-from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,7 +11,6 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
 
-from finchvox import analysis_index
 from finchvox.adapters import LiveKitAdapter
 from finchvox.analysis_records import build_analysis_records
 from finchvox.metrics import Metrics
@@ -165,92 +161,42 @@ def upload_trace(client, session_id, *spans):
     return client.post("/api/sessions/upload", files={"file": ("session.zip", archive.getvalue())})
 
 
-def test_malformed_span_is_isolated_and_a_replacement_restores_evidence(tmp_path):
-    saved_trace(tmp_path, "healthy", span("agent_session", "root"))
-    saved_trace(tmp_path, "replaced", span("agent_session", "root"))
+def test_malformed_archive_cannot_replace_committed_evidence(tmp_path):
     with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
         assert ready_catalog(client)
+        assert upload_trace(client, "healthy", span("agent_session", "root")).is_success
+        assert upload_trace(client, "replaced", span("agent_session", "root")).is_success
         assert query_api(client, "sessions")["total_count"] == 2
         assert upload_trace(client, "replaced", span("agent_session", "root"),
-                            span(None, "bad")).status_code == 200
-        ready_catalog(client, lambda status: status["unreadable_sessions"] == 1)
-        assert [row["session_id"] for row in query_api(client, "sessions")["rows"]] == ["healthy"]
+                            span(None, "bad")).status_code == 400
+        assert {row["session_id"] for row in query_api(client, "sessions")["rows"]} == {"healthy", "replaced"}
         assert upload_trace(client, "replaced", span("agent_session", "fixed")).status_code == 200
-        ready_catalog(client, lambda status: status["unreadable_sessions"] == 0)
         assert query_api(client, "sessions")["total_count"] == 2
 
 
-def test_report_notification_respects_case_rules_of_the_archive_filesystem(tmp_path):
+def test_report_targets_exact_trace_even_if_an_alias_differs_only_in_case(tmp_path):
     upper, lower = "AB" * 16, "ab" * 16
     turn = span("agent_turn", "reply", 1, "root", [
         ("lk.pii.response.text", {"string_value": "Synthetic reply"}),
     ])
-    directory = saved_trace(tmp_path, upper, span("agent_session", "root"), turn).parent
-    case_insensitive = directory.with_name(lower).exists()
-    if not case_insensitive:
-        saved_trace(tmp_path, lower, span("agent_session", "root"), turn)
     with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+        assert upload_trace(client, upper, span("agent_session", "root"), turn).is_success
+        assert upload_trace(client, lower, span("agent_session", "root"), turn).is_success
         initial = ready_catalog(client)["index"]["revision"]
         response = client.post(f"/collector/livekit/{lower}/report", json=report_reply(1.5))
         assert response.status_code == 201
         ready_catalog(client, lambda status: status["revision"] != initial)
         current = query_api(client, "sessions")
-        assert current["total_count"] == (1 if case_insensitive else 2)
+        assert current["total_count"] == 2
         [reply] = query_api(client, "replies")["rows"]
-        assert reply["session_id"] == (upper if case_insensitive else lower)
+        assert reply["session_id"] == lower
         assert reply["trace_url"] == f"/sessions/{reply['session_id']}#trace?span=reply"
-        assert query_api(client, "spans")["total_count"] == (2 if case_insensitive else 4)
+        assert query_api(client, "spans")["total_count"] == 4
         assert client.get(reply["trace_url"].split("#")[0]).status_code == 200
         assert client.delete(f"/api/sessions/{lower}").status_code == 204
         ready_catalog(client, lambda status: status["revision"] != current["index"]["revision"])
         assert query_api(client, "replies")["total_count"] == 0
-        assert query_api(client, "sessions")["total_count"] == (0 if case_insensitive else 1)
-
-
-def test_shutdown_joins_index_worker_without_publishing_its_old_snapshot(tmp_path, monkeypatch):
-    saved_trace(tmp_path, "demo", span("agent_session", "original"))
-    server = UnifiedServer(data_dir=tmp_path)
-    started = Event()
-    release = Event()
-    original_build = analysis_index.build_analysis_records
-
-    def delayed_build(session_id, spans, report):
-        if spans[0]["span_id_hex"] == "old-refresh":
-            started.set()
-            assert release.wait(8)
-        return original_build(session_id, spans, report)
-
-    monkeypatch.setattr(analysis_index, "build_analysis_records", delayed_build)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        stop_server = Event()
-
-        def run_server():
-            with TestClient(server.app) as client:
-                ready_catalog(client)
-                archived_spans = [
-                    span("agent_session", "old-refresh"),
-                    *(span("llm_request", f"step-{i}", i, "old-refresh") for i in range(3000)),
-                ]
-                assert upload_trace(client, "demo", *archived_spans).status_code == 200
-                assert stop_server.wait(8)
-
-        running = pool.submit(run_server)
-        try:
-            assert started.wait(8)
-            stop_server.set()
-            assert server.analysis._stop.wait(8)
-            assert not running.done()
-            saved_trace(tmp_path, "demo", span("agent_session", "replacement"))
-        finally:
-            stop_server.set()
-            release.set()
-        running.result(timeout=8)
-
-    with sqlite3.connect(server.analysis.path) as db:
-        assert db.execute("SELECT span_id FROM spans").fetchall() == [("original",)]
-    with TestClient(server.app) as client:
-        ready_catalog(client)
-        assert query_api(client, "spans")["rows"][0]["span_id"] == "replacement"
+        assert query_api(client, "sessions")["total_count"] == 1
 
 
 def test_partial_session_does_not_borrow_labels_and_legacy_reply_can_cite_its_span():
@@ -268,22 +214,22 @@ def test_partial_session_does_not_borrow_labels_and_legacy_reply_can_cite_its_sp
 
 
 def test_discover_search_count_compare_and_open_evidence(tmp_path):
-    saved_trace(
-        tmp_path, "demo-a",
+    first = [
         span("agent_session", "root", service="booking"),
         span("agent_turn", "reply", 10, "root", [("lk.e2e_latency", {"double_value": 3.52})],
              service="booking"),
         span("llm_request", "model", 11, "reply", [("lk.response.ttft", {"double_value": 3.2})]),
         span("function_tool", "failed", 12, "root", [("lk.function_tool.is_error", {"bool_value": True})]),
         span("function_tool", "retry", 13, "root"),
-    )
-    saved_trace(tmp_path, "demo-b", span("agent_session", "root", 2, service="support"),
-                span("agent_turn", "reply", 14, "root", [("lk.e2e_latency", {"double_value": 0.0})],
-                     service="support"))
-    saved_trace(tmp_path, "demo-c", span("agent_session", "root", service="support"))
-    saved_trace(tmp_path, "legacy-pipecat", span("conversation", "root"))
+    ]
 
     with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+        assert upload_trace(client, "demo-a", *first).is_success
+        assert upload_trace(client, "demo-b", span("agent_session", "root", 2, service="support"),
+                            span("agent_turn", "reply", 14, "root", [("lk.e2e_latency", {"double_value": 0.0})],
+                                 service="support")).is_success
+        assert upload_trace(client, "demo-c", span("agent_session", "root", service="support")).is_success
+        assert upload_trace(client, "pipecat", span("conversation", "root")).is_success
         catalog = ready_catalog(client)
         assert catalog["datasets"]["sessions"]["row_unit"] == "saved trace archive"
         assert catalog["datasets"]["replies"]["fields"]["reply_latency_ms"]["unit"] == "ms"
@@ -338,10 +284,9 @@ def test_replay_and_analysis_use_the_same_span_timing_and_emitting_service(tmp_p
     ], service="voice-agent", version="2.1")
     tool = span("function_tool", "tool", 6, "turn", service="booking", version="8.1")
     tool["start_time_unix_nano"] = "0"
-    saved_trace(tmp_path, "mixed", model, span("agent_session", "root", service="voice-agent",
-                                             version="2.1"), turn, tool)
-
     with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+        assert upload_trace(client, "mixed", model, span("agent_session", "root", service="voice-agent",
+                                                       version="2.1"), turn, tool).is_success
         ready_catalog(client)
         session = query_api(client, "sessions")["rows"][0]
         assert (session["service_name"], session["service_version"]) == ("voice-agent", "2.1")
@@ -366,11 +311,10 @@ def test_replay_and_analysis_use_the_same_span_timing_and_emitting_service(tmp_p
         assert "/api/analysis/v1/catalog" not in client.get("/openapi.json").json()["paths"]
 
 
-def test_query_window_is_exact_and_cursor_is_bound_to_query_and_revision(tmp_path, monkeypatch):
-    monkeypatch.setattr(analysis_index, "RECONCILE_SECONDS", 0.25)
-    saved_trace(tmp_path, "older", span("agent_session", "one", 1))
-    saved_trace(tmp_path, "newer", span("agent_session", "two", 2))
+def test_query_window_is_exact_and_cursor_is_bound_to_query_and_revision(tmp_path):
     with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+        assert upload_trace(client, "older", span("agent_session", "one", 1)).is_success
+        assert upload_trace(client, "newer", span("agent_session", "two", 2)).is_success
         ready_catalog(client)
         first = query_api(client, "sessions", limit=1)
         second = query_api(client, "sessions", limit=1, cursor=first["next_cursor"])
@@ -391,7 +335,7 @@ def test_query_window_is_exact_and_cursor_is_bound_to_query_and_revision(tmp_pat
                 "dataset": "sessions", **WINDOW, "filters": [{"field": field, "op": "eq", "value": value}],
             })
             assert response.status_code == 400
-        saved_trace(tmp_path, "outside-notification", span("agent_session", "three", 3))
+        assert upload_trace(client, "new-archive", span("agent_session", "three", 3)).status_code == 200
         ready_catalog(client, lambda status: status["revision"] != first["index"]["revision"])
         stale = client.post(f"{PREFIX}/query", json={
             "dataset": "sessions", **WINDOW, "limit": 1, "cursor": first["next_cursor"],
@@ -440,27 +384,19 @@ def test_index_tracks_ingest_late_report_zip_replacement_and_deletion(tmp_path):
         assert client.get(f"{PREFIX}/sessions/{session_id}/spans").status_code == 404
 
 
-def test_startup_rebuild_and_coverage_keep_saved_evidence(tmp_path):
-    original = saved_trace(tmp_path, "older", span("agent_session", "root"))
-    (original.parent / "livekit_report.json").write_text("not JSON", encoding="utf-8")
-    corrupt = saved_trace(tmp_path, "damaged")
-    corrupt.write_text("not JSON\n", encoding="utf-8")
+def test_startup_does_not_scan_old_archives_and_timestamps_remain_optional(tmp_path):
+    original = saved_trace(tmp_path, "loose-file", span("agent_session", "root"))
+    contents = original.read_bytes()
     untimed = span("agent_session", "root")
     del untimed["start_time_unix_nano"]
-    saved_trace(tmp_path, "untimed", untimed)
-    index_file = tmp_path / analysis_index.INDEX_FILENAME
-    index_file.write_text("not SQLite", encoding="utf-8")
 
     with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+        assert client.get("/api/sessions").json()["total_count"] == 0
+        assert upload_trace(client, "untimed", untimed).is_success
         status = ready_catalog(client)["index"]
-        assert status["unreadable_sessions"] == status["sessions_without_start_time"] == 1
-        assert status["unreadable_reports"] == 1
+        assert status["sessions_without_start_time"] == 1
         assert status["spans_without_start_time"] == 1
-        assert query_api(client, "sessions")["total_count"] == 1
-        assert client.get("/api/sessions/older/trace").status_code == 200
-    assert original.exists()
+        assert query_api(client, "sessions")["total_count"] == 0
     with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
-        assert ready_catalog(client)["index"]["ready"]
-        assert query_api(client, "sessions")["total_count"] == 1
-        with sqlite3.connect(index_file) as db:
-            assert db.execute("PRAGMA user_version").fetchone() == (analysis_index.INDEX_VERSION,)
+        assert client.get("/api/sessions/untimed/trace").status_code == 200
+        assert original.read_bytes() == contents

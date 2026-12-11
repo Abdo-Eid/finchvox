@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from finchvox.session_repository import DEFAULT_PAGE_SIZE, SessionRepository
+from finchvox.session_repository import DEFAULT_PAGE_SIZE
+from tests.file_session_fixtures import FileSessionFixtures
 
 
 @pytest.fixture
@@ -41,7 +42,7 @@ def create_sessions(sessions_dir: Path, count: int):
 
 class TestSessionRepository:
     def test_empty_directory_returns_empty_result(self, temp_sessions_dir):
-        result = SessionRepository(temp_sessions_dir).list_paginated()
+        result = FileSessionFixtures(temp_sessions_dir).list_paginated()
 
         assert result.sessions == []
         assert result.total_count == 0
@@ -50,7 +51,7 @@ class TestSessionRepository:
         assert result.has_next_page is False
 
     def test_nonexistent_directory_returns_empty_result(self, temp_sessions_dir):
-        result = SessionRepository(temp_sessions_dir / "nonexistent").list_paginated()
+        result = FileSessionFixtures(temp_sessions_dir / "nonexistent").list_paginated()
 
         assert result.sessions == []
         assert result.total_count == 0
@@ -60,7 +61,7 @@ class TestSessionRepository:
         create_session(temp_sessions_dir, "session2", 3000000000000000000)
         create_session(temp_sessions_dir, "session3", 2000000000000000000)
 
-        result = SessionRepository(temp_sessions_dir).list_paginated()
+        result = FileSessionFixtures(temp_sessions_dir).list_paginated()
 
         assert len(result.sessions) == 3
         assert result.sessions[0]["session_id"] == "session2"
@@ -69,7 +70,7 @@ class TestSessionRepository:
 
     def test_first_page_metadata(self, temp_sessions_dir):
         create_sessions(temp_sessions_dir, 75)
-        result = SessionRepository(temp_sessions_dir, page_size=50).list_paginated(
+        result = FileSessionFixtures(temp_sessions_dir, page_size=50).list_paginated(
             page=1
         )
 
@@ -80,7 +81,7 @@ class TestSessionRepository:
 
     def test_second_page_metadata(self, temp_sessions_dir):
         create_sessions(temp_sessions_dir, 75)
-        result = SessionRepository(temp_sessions_dir, page_size=50).list_paginated(
+        result = FileSessionFixtures(temp_sessions_dir, page_size=50).list_paginated(
             page=2
         )
 
@@ -91,14 +92,14 @@ class TestSessionRepository:
 
     @pytest.mark.parametrize("invalid_page", [0, -1, -5])
     def test_invalid_page_clamped_to_one(self, single_session_dir, invalid_page):
-        result = SessionRepository(single_session_dir).list_paginated(page=invalid_page)
+        result = FileSessionFixtures(single_session_dir).list_paginated(page=invalid_page)
 
         assert result.page == 1
 
     def test_invalid_page_too_high_clamped_to_max(self, temp_sessions_dir):
         create_sessions(temp_sessions_dir, 10)
 
-        result = SessionRepository(temp_sessions_dir, page_size=5).list_paginated(
+        result = FileSessionFixtures(temp_sessions_dir, page_size=5).list_paginated(
             page=100
         )
 
@@ -108,13 +109,13 @@ class TestSessionRepository:
     def test_total_pages_calculation(self, temp_sessions_dir):
         create_sessions(temp_sessions_dir, 101)
 
-        result = SessionRepository(temp_sessions_dir, page_size=50).list_paginated()
+        result = FileSessionFixtures(temp_sessions_dir, page_size=50).list_paginated()
 
         assert result.total_pages == 3
         assert result.total_count == 101
 
     def test_single_session_returns_one_page(self, single_session_dir):
-        result = SessionRepository(single_session_dir).list_paginated()
+        result = FileSessionFixtures(single_session_dir).list_paginated()
 
         assert result.total_pages == 1
         assert result.total_count == 1
@@ -122,7 +123,7 @@ class TestSessionRepository:
         assert result.has_next_page is False
 
     def test_to_dict_returns_all_fields(self, single_session_dir):
-        d = SessionRepository(single_session_dir).list_paginated().to_dict()
+        d = FileSessionFixtures(single_session_dir).list_paginated().to_dict()
 
         assert "sessions" in d
         assert "total_count" in d
@@ -153,7 +154,7 @@ class TestSessionRepository:
                 "".join(json.dumps(span) + "\n" for span in spans)
             )
 
-        result = SessionRepository(temp_sessions_dir, page_size=2).list_paginated(page=3)
+        result = FileSessionFixtures(temp_sessions_dir, page_size=2).list_paginated(page=3)
 
         assert len(result.sessions) == 1
         assert result.totals == {"sessions": 5, "livekit": 2, "errors": 1}

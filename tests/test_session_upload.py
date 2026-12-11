@@ -13,13 +13,14 @@ from threading import Event
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+    ExportTraceServiceRequest,
+)
 
-from finchvox.collector import writer as writer_module
 from finchvox.collector.config import MAX_UNZIPPED_RATIO, UNZIPPED_TEXT_DIVISOR
-from finchvox.collector.writer import SpanWriter
+from finchvox.server import UnifiedServer
 from finchvox.session import Session
-from finchvox.ui_routes import register_ui_routes
+from tests.file_session_fixtures import register_file_fixture_routes
 
 
 @pytest.fixture
@@ -31,7 +32,7 @@ def temp_data_dir():
 @pytest.fixture
 def app_with_temp_dir(temp_data_dir):
     app = FastAPI()
-    register_ui_routes(app, temp_data_dir)
+    register_file_fixture_routes(app, temp_data_dir)
     return app
 
 
@@ -469,50 +470,38 @@ def _post_zip(client, zip_bytes: bytes):
 
 def test_trace_ingest_waits_for_import_publication(tmp_path, monkeypatch):
     trace_id = "ab" * 16
-    sessions_dir = tmp_path / "sessions"
-    session_dir = sessions_dir / trace_id
-    trace_file = session_dir / f"trace_{trace_id}.jsonl"
-    create_session_files(tmp_path, trace_id, SessionContent(spans=[{"name": "original"}]))
-    archive = io.BytesIO(_zip_entries(_session_entries(trace_id)))
-    moved_aside = Event()
+    archive = _zip_entries(_session_entries(trace_id))
+    staged = Event()
     finish_import = Event()
-    write_started = Event()
-    real_replace = Path.replace
-    real_write_lock = writer_module.session_write_lock
+    server = UnifiedServer(data_dir=tmp_path)
+    remove_old = server.capture._remove_trace_evidence
 
-    def pause_before_publication(self, target):
-        if target == session_dir:
-            moved_aside.set()
+    def pause_before_publication(target):
+        remove_old(target)
+        if target == trace_id:
+            staged.set()
             assert finish_import.wait(5)
-        return real_replace(self, target)
-
-    monkeypatch.setattr(Path, "replace", pause_before_publication)
-
-    def trace_write_lock(path):
-        lock = real_write_lock(path)
-        if lock.acquire(blocking=False):
-            lock.release()
-            pytest.fail("trace writer reached publication while the import was in progress")
-        write_started.set()
-        return lock
-
-    monkeypatch.setattr(writer_module, "session_write_lock", trace_write_lock)
-    span = Span(trace_id=bytes.fromhex(trace_id), span_id=b"\x01" * 8, name="incoming")
-    writer = SpanWriter(tmp_path)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        imported = pool.submit(Session.from_zip, archive, sessions_dir)
+    monkeypatch.setattr(server.capture, "_remove_trace_evidence", pause_before_publication)
+    request = ExportTraceServiceRequest()
+    request.resource_spans.add().scope_spans.add().spans.add(
+        trace_id=bytes.fromhex(trace_id), span_id=b"\x01" * 8, name="incoming",
+    )
+    with TestClient(server.app) as client, ThreadPoolExecutor(max_workers=2) as pool:
+        original = _session_entries(trace_id)
+        original[f"{trace_id}/trace_{trace_id}.jsonl"] = b'{"name": "original"}'
+        assert _post_zip(client, _zip_entries(original)).is_success
+        imported = pool.submit(_post_zip, client, archive)
+        trace_path = f"/api/sessions/{trace_id}/trace"
         try:
-            assert moved_aside.wait(5)
-            incoming = pool.submit(writer.write_span, span, ResourceSpans(), ScopeSpans())
-            assert write_started.wait(5)
-            assert not session_dir.exists()
+            assert staged.wait(5)
+            incoming = pool.submit(server.capture.export_traces, request)
+            assert [span["name"] for span in client.get(trace_path).json()["spans"]] == ["original"]
+            assert not incoming.done()
         finally:
             finish_import.set()
-        assert imported.result(timeout=5)[1] is None
-        assert incoming.result(timeout=5)
-    assert [json.loads(line)["name"] for line in trace_file.read_text().splitlines()] == [
-        "uploaded", "incoming"
-    ]
+        assert imported.result(timeout=5).status_code == 200
+        assert not incoming.result(timeout=5).HasField("partial_success")
+        assert {span["name"] for span in client.get(trace_path).json()["spans"]} == {"uploaded", "incoming"}
 
 
 class TestFailedUploadKeepsExistingSession:
@@ -550,55 +539,13 @@ class TestFailedUploadKeepsExistingSession:
         sessions_dir = temp_data_dir / "sessions"
         assert [path.name for path in sessions_dir.iterdir()] == ["existing"]
 
-    def test_failed_swap_restores_old_session(
-        self, temp_data_dir, existing_trace, monkeypatch
-    ):
-        real_replace = Path.replace
-
-        def failing_replace(self, target):
-            moving_new_copy_in = (
-                self.name == "existing" and self.parent.name != "sessions"
-            )
-            if moving_new_copy_in:
-                raise OSError("target is busy")
-            return real_replace(self, target)
-
-        monkeypatch.setattr(Path, "replace", failing_replace)
-        zip_file = io.BytesIO(_zip_entries(_session_entries("existing")))
-
-        with pytest.raises(OSError, match="target is busy"):
-            Session.from_zip(zip_file, temp_data_dir / "sessions")
-
-        assert "original" in existing_trace.read_text()
-        sessions_dir = temp_data_dir / "sessions"
-        assert [path.name for path in sessions_dir.iterdir()] == ["existing"]
-
-    def test_failed_rollback_preserves_backup(self, temp_data_dir, existing_trace, monkeypatch):
-        sessions_dir = existing_trace.parent.parent
-        real_replace = Path.replace
-
-        def failing_replace(self, target):
-            if target == existing_trace.parent:
-                raise OSError("target is busy")
-            return real_replace(self, target)
-
-        monkeypatch.setattr(Path, "replace", failing_replace)
-        zip_file = io.BytesIO(_zip_entries(_session_entries("existing")))
-
-        with pytest.raises(OSError, match="target is busy"):
-            Session.from_zip(zip_file, sessions_dir)
-
-        [backup] = sessions_dir.glob(".backup-*/.previous/trace_existing.jsonl")
-        assert "original" in backup.read_text()
-
-
 class TestUploadSizeLimits:
     MAX_UPLOAD_BYTES = 1024 * 1024
 
     @pytest.fixture
     def limited_client(self, temp_data_dir):
         app = FastAPI()
-        register_ui_routes(app, temp_data_dir, max_upload_bytes=self.MAX_UPLOAD_BYTES)
+        register_file_fixture_routes(app, temp_data_dir, max_upload_bytes=self.MAX_UPLOAD_BYTES)
         return TestClient(app)
 
     @pytest.fixture

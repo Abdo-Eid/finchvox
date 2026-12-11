@@ -3,7 +3,7 @@ title: LiveKit capture and uploads
 description: Look up the collector endpoints, how reports and recordings attach to calls, and what Finchvox displays.
 ---
 
-Finchvox supports LiveKit Agents for Python 1.8.9 and newer. Choose [redirected SDK uploads](../../start/connect/) for an existing room agent or the [Python integration](../../guides/python-integration/) to send Finchvox a separate copy. Don't use both: the same trace steps can arrive twice.
+Finchvox supports LiveKit Agents for Python 1.8.9 and newer. The repository lockfile uses LiveKit Agents 1.9.1, which requires LiveKit API and Protocol 2.x. Choose [redirected SDK uploads](../../start/connect/) for an existing room agent or the [Python integration](../../guides/python-integration/) to send Finchvox a separate copy. Don't use both: the same trace steps can arrive twice.
 
 ## Redirected SDK uploads
 
@@ -20,7 +20,19 @@ Finchvox does not check or store the authorization token LiveKit sends. The toke
 
 ### How recordings match calls
 
-LiveKit can send the recording before the last trace batch. Finchvox returns `202 Accepted` once it saves the upload, not once it attaches it. It looks for a call trace with the same LiveKit job ID, ignoring traces that contain only shutdown spans. If multiple call traces match, it keeps the upload pending rather than guessing.
+LiveKit can send the recording before the last trace batch. If the recording arrives before its matching trace, it waits:
+
+```text
+Recording saved (202 Accepted)
+             |
+             v
+Waiting for one matching trace
+             |
+             v
+Recording attached and playable
+```
+
+Finchvox matches the LiveKit job ID using spans it accepted, ignoring traces that contain only shutdown spans. If multiple call traces match, it keeps the upload pending rather than guessing. A malformed recording report gets `400`; later valid uploads can still attach.
 
 Pending uploads survive restarts. The queue holds up to eight uploads; a new upload gets `507` when there is no free slot. If there is still no unique match after 24 hours, Finchvox removes the pending upload and logs a warning. Keep traces enabled even if you only want the transcript and playback.
 
@@ -44,15 +56,15 @@ For report and recording uploads, the Python integration waits up to three secon
 
 | Artifact | HTTP POST path |
 |---|---|
-| Report matched by a unique LiveKit job ID, or by room only if the report has no job ID | `/collector/livekit/report` |
+| Report matched by a unique LiveKit job ID | `/collector/livekit/report` |
 | Report for a known trace | `/collector/livekit/{trace_id}/report` |
 | Final recording for a known trace | `/collector/livekit/{trace_id}/audio` |
 
-The HTTP address defaults to port `3000` on the same host as the gRPC address. A custom `http_endpoint=` also controls where the Environment tab's data is sent. `finalize_session()` returns the resolved trace ID or `None` on failure; `upload_session_artifacts()` can send a custom report or attach audio to a known trace. Reports that arrive together can share one background scan for their job IDs. If a report cannot be matched, [flush and retry with a trace ID](../../guides/troubleshooting/#the-python-report-upload-returns-404).
+The HTTP address defaults to port `3000` on the same host as the gRPC address. A custom `http_endpoint=` also controls where the Environment tab's data is sent. `finalize_session()` returns the resolved trace ID or `None` on failure; `upload_session_artifacts()` can send a custom report or attach audio to a known trace. Finchvox looks up the job in its saved call catalog. If a report cannot be matched, [flush and retry with a trace ID](../../guides/troubleshooting/#the-python-report-upload-returns-404).
 
-Audio is separate from a trace. The callback attaches the local file named by `audio_recording_path` when it exists. To attach your own recording, pass `audio_path=` to `finalize_session()`. For a different file, the SDK's recording start does not apply, so replay falls back to the start of the trace. If you replace a recording using separate uploads, send the new report before uploading the new audio. A replacement report alone does not change the playback timing of the existing recording. Supported formats: WAV, MP3, OGG, FLAC, Opus, WebM, and M4A.
+Audio is separate from a trace. A successful upload to the trace-ID audio endpoint confirms that the file was saved. Replay can serve it once the trace is visible. The callback uploads the file named by `audio_recording_path` when it exists. To attach your own recording, pass `audio_path=` to `finalize_session()`. For a different file, the SDK's recording start does not apply, so replay falls back to the start of the trace. If you replace a recording using separate uploads, send the new report before uploading the new audio. A replacement report alone does not change the playback timing of the existing recording. Supported formats: WAV, MP3, OGG, FLAC, Opus, WebM, and M4A.
 
-For application messages to appear in a replay with the Python exporter, emit them through Python's `logging` module rather than `print()`. Logs emitted while a LiveKit span is active carry its identifiers; without a usable identifier, a log may not be assignable to a session. Check stored and rejected counts in the collector log if data is missing.
+For application messages to appear in a replay with the Python exporter, emit them through Python's `logging` module rather than `print()`. Logs emitted while a LiveKit span is active carry its identifiers; without a usable identifier, a log may not be assignable to a session. If you're inspecting an OpenTelemetry export response, check its partial-success fields for rejected records, even when the request succeeded.
 
 ## What Finchvox shows
 

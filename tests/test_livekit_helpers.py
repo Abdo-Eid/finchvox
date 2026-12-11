@@ -55,29 +55,19 @@ TRACE_ID = "0123456789abcdef0123456789abcdef"
 RECORDING = b"recording bytes " * 1000
 
 
-def _run_upload_against(statuses, tmp_path, monkeypatch):
-    """Serves the given audio statuses in order, then uploads a recording.
-
-    Returns (error or None, bodies the server received, waits requested).
-    """
+def _run_upload_against(status, tmp_path):
+    """Serve one response status and observe the recording request."""
     from aiohttp import web
 
     import finchvox.livekit as livekit_module
 
     received = []
-    waits = []
-
-    async def wait(seconds):
-        waits.append(seconds)
-
-    monkeypatch.setattr(livekit_module, "_wait_before_retry", wait)
     recording = tmp_path / "session.ogg"
     recording.write_bytes(RECORDING)
 
     async def audio(request):
         form = await request.post()
         received.append(form["audio"].file.read())
-        status = statuses[min(len(received), len(statuses)) - 1]
         return web.json_response({"status": status}, status=status)
 
     async def run():
@@ -98,34 +88,22 @@ def _run_upload_against(statuses, tmp_path, monkeypatch):
         finally:
             await runner.cleanup()
 
-    return asyncio.run(run()), received, waits
+    return asyncio.run(run()), received
 
 
-def test_recording_in_use_is_retried_until_it_succeeds(tmp_path, monkeypatch):
-    error, received, waits = _run_upload_against([409, 409, 201], tmp_path, monkeypatch)
+def test_recording_is_uploaded_in_full(tmp_path):
+    error, received = _run_upload_against(201, tmp_path)
 
     assert error is None
-    assert waits == [1.0, 2.0]
-    # The file is sent in full on every attempt, not half-consumed by the first.
-    assert received == [RECORDING, RECORDING, RECORDING]
-
-
-def test_recording_still_in_use_after_every_retry_raises_409(tmp_path, monkeypatch):
-    error, received, waits = _run_upload_against([409], tmp_path, monkeypatch)
-
-    assert isinstance(error, aiohttp.ClientResponseError)
-    assert error.status == 409
-    assert waits == [1.0, 2.0, 4.0, 8.0, 16.0]
-    assert len(received) == 6
+    assert received == [RECORDING]
 
 
 @pytest.mark.parametrize("status", [400, 413, 415, 500])
-def test_other_errors_are_not_retried(tmp_path, monkeypatch, status):
-    error, received, waits = _run_upload_against([status], tmp_path, monkeypatch)
+def test_recording_upload_reports_http_errors(tmp_path, status):
+    error, received = _run_upload_against(status, tmp_path)
 
     assert isinstance(error, aiohttp.ClientResponseError)
     assert error.status == status
-    assert waits == []
     assert len(received) == 1
 
 
@@ -161,15 +139,6 @@ def test_report_upload_times_out_when_collector_never_replies(monkeypatch):
             await asyncio.wait_for(closed.wait(), timeout=3)
 
     asyncio.run(run())
-
-
-def test_retry_budget_fits_inside_livekits_on_session_end_limit():
-    """upload_session_artifacts is meant to run in on_session_end."""
-    from livekit.agents.worker import WorkerOptions
-
-    from finchvox.livekit import IN_USE_RETRY_DELAYS
-
-    assert sum(IN_USE_RETRY_DELAYS) < WorkerOptions.session_end_timeout / 4
 
 
 def test_upload_session_artifacts_requires_report_without_trace_id():

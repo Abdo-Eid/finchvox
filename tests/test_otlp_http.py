@@ -2,9 +2,8 @@
 LIVEKIT_OBSERVABILITY_URL points at Finchvox."""
 
 import gzip
-import json
-from pathlib import Path
 
+import duckdb
 import pytest
 from fastapi.testclient import TestClient
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
@@ -30,7 +29,6 @@ from opentelemetry.proto.metrics.v1.metrics_pb2 import (
 )
 from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span
 
-from finchvox.collector.config import get_session_dir
 from finchvox.server import UnifiedServer
 
 TRACE_ID = bytes.fromhex("0123456789abcdef0123456789abcdef")
@@ -40,7 +38,13 @@ PROTOBUF = {"Content-Type": "application/x-protobuf"}
 
 @pytest.fixture
 def server(tmp_path):
-    return TestClient(UnifiedServer(data_dir=tmp_path).app), tmp_path
+    unified = UnifiedServer(data_dir=tmp_path)
+    with TestClient(unified.app) as client:
+        yield client, unified
+
+
+def replay(client):
+    return client.get(f"/api/sessions/{TRACE_ID.hex()}/raw")
 
 
 def span_request(name="agent_session") -> bytes:
@@ -81,42 +85,42 @@ def post(client, path, body, *, gzipped=True, headers=None):
 
 class TestTraces:
     def test_gzipped_spans_are_stored_like_grpc_spans(self, server):
-        client, data_dir = server
+        client, _ = server
 
         response = post(client, "/observability/traces/otlp/v0", span_request())
 
         assert response.status_code == 200
         assert response.headers["content-type"] == "application/x-protobuf"
         ExportTraceServiceResponse.FromString(response.content)
-        trace_file = get_session_dir(data_dir, TRACE_ID.hex()) / f"trace_{TRACE_ID.hex()}.jsonl"
-        stored = json.loads(trace_file.read_text().splitlines()[0])
+        [stored] = replay(client).json()["traces"]
         assert stored["name"] == "agent_session"
         assert stored["span_id_hex"] == "1111111111111111"
 
     def test_uncompressed_spans_are_accepted(self, server):
-        client, data_dir = server
+        client, _ = server
 
         response = post(client, "/observability/traces/otlp/v0", span_request(), gzipped=False)
 
         assert response.status_code == 200
-        assert (get_session_dir(data_dir, TRACE_ID.hex()) / f"trace_{TRACE_ID.hex()}.jsonl").exists()
+        assert replay(client).status_code == 200
 
 
 class TestLogs:
     def test_logs_are_stored_with_their_trace(self, server):
-        client, data_dir = server
+        client, _ = server
 
         response = post(client, "/observability/logs/otlp/v0", log_request())
+        post(client, "/observability/traces/otlp/v0", span_request())
 
         assert response.status_code == 200
         ExportLogsServiceResponse.FromString(response.content)
-        log_file = get_session_dir(data_dir, TRACE_ID.hex()) / f"logs_{TRACE_ID.hex()}.jsonl"
-        assert json.loads(log_file.read_text())["body"]["string_value"] == "agent said hi"
+        [record] = replay(client).json()["logs"]
+        assert record["body"]["string_value"] == "agent said hi"
 
 
 class TestMetrics:
     def test_metrics_are_acknowledged_but_not_stored(self, server):
-        client, data_dir = server
+        client, _ = server
         metric = Metric(name="test.gauge", gauge=Gauge(data_points=[NumberDataPoint(as_int=1)]))
         body = ExportMetricsServiceRequest(
             resource_metrics=[ResourceMetrics(scope_metrics=[ScopeMetrics(metrics=[metric])])]
@@ -128,7 +132,7 @@ class TestMetrics:
         result = ExportMetricsServiceResponse.FromString(response.content)
         assert result.partial_success.rejected_data_points == 1
         assert "not stored" in result.partial_success.error_message
-        assert not (data_dir / "sessions").exists() or not any((data_dir / "sessions").iterdir())
+        assert client.get("/api/sessions").json()["total_count"] == 0
 
 
 class TestBadInput:
@@ -172,40 +176,33 @@ class TestBadInput:
         assert response.status_code == 413
 
 
-def test_the_upload_token_is_never_stored(server):
-    client, data_dir = server
-
-    post(client, "/observability/traces/otlp/v0", span_request(), headers={"Authorization": TOKEN})
-    post(client, "/observability/logs/otlp/v0", log_request(), headers={"Authorization": TOKEN})
-
-    stored = "".join(p.read_text() for p in data_dir.rglob("*") if p.is_file())
-    assert stored
-    assert "do-not-store-me" not in stored
+def test_the_upload_token_is_never_stored(tmp_path):
+    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+        post(client, "/observability/traces/otlp/v0", span_request(), headers={"Authorization": TOKEN})
+        post(client, "/observability/logs/otlp/v0", log_request(), headers={"Authorization": TOKEN})
+        assert replay(client).status_code == 200
+        assert "do-not-store-me" not in replay(client).text
+    for path in tmp_path.glob("evidence.duckdb*"):
+        assert b"do-not-store-me" not in path.read_bytes()
 
 
 @pytest.mark.parametrize(
-    ("signal", "body", "response_type", "rejected_field"),
+    ("signal", "body"),
     [
-        ("traces", span_request(), ExportTraceServiceResponse, "rejected_spans"),
-        ("logs", log_request(), ExportLogsServiceResponse, "rejected_log_records"),
+        ("traces", span_request()),
+        ("logs", log_request()),
     ],
 )
-def test_disk_write_failure_is_reported(server, monkeypatch, signal, body, response_type, rejected_field):
-    client, _ = server
-    original_open = Path.open
+def test_database_write_failure_is_retryable(server, monkeypatch, signal, body):
+    client, unified = server
 
-    def fail_append(path, mode="r", *args, **kwargs):
-        if path.suffix == ".jsonl" and mode == "a":
-            raise OSError("synthetic disk failure")
-        return original_open(path, mode, *args, **kwargs)
+    def fail_write(*args):
+        raise duckdb.IOException("synthetic disk failure")
 
-    monkeypatch.setattr(Path, "open", fail_append)
-    response = post(client, f"/observability/{signal}/otlp/v0", body)
-
-    assert response.status_code == 200
-    result = response_type.FromString(response.content)
-    assert getattr(result.partial_success, rejected_field) == 1
-    assert result.partial_success.error_message
+    with monkeypatch.context() as patch:
+        patch.setattr(unified.capture, f"_write_{signal}", fail_write)
+        assert post(client, f"/observability/{signal}/otlp/v0", body).status_code == 503
+    assert post(client, f"/observability/{signal}/otlp/v0", body).content == b""
 
 
 def test_logs_without_a_trace_are_not_reported_as_stored(server):

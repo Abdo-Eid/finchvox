@@ -1,0 +1,230 @@
+"""Read committed session evidence and recordings."""
+
+import json
+import tempfile
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from finchvox.audio_utils import find_chunks, find_finalized_audio
+from finchvox.call_catalog import TraceKey
+from finchvox.collector.config import get_sessions_base_dir
+from finchvox.duckdb_capture import DEPLOYMENT, DuckDBCapture
+from finchvox.duckdb_documents import DuckDBDocumentStore
+from finchvox.duckdb_spans import DuckDBSpanStore
+from finchvox.session import Session
+from finchvox.session_repository import PaginatedSessions, paginate_sessions
+
+
+class DuckDBSession(Session):
+    def __init__(self, session_id, spans, logs, report, environment, exceptions, recording, start,
+                 chunk_session, *, load_metadata):
+        self._spans = spans
+        self._logs = logs
+        self._report = report
+        self._environment = environment
+        self._exceptions = exceptions
+        self._recording = recording
+        self._chunk_session = chunk_session
+        self.recording_start = start
+        super().__init__(Path(session_id), load_metadata=load_metadata)
+
+    def _read_spans(self) -> list[dict]:
+        return self.get_spans()
+
+    def get_spans(self) -> list[dict]:
+        return self._spans
+
+    def _load_log_count(self):
+        self._log_count = len(self._logs)
+
+    def get_logs(self) -> list[dict]:
+        return self._logs
+
+    def get_exceptions(self) -> list[dict]:
+        return self._exceptions.payload if self._exceptions is not None else []
+
+    @property
+    def has_report(self) -> bool:
+        return self._report is not None
+
+    def read_raw_report(self) -> object:
+        return self._report.payload
+
+    def livekit_report(self) -> dict | None:
+        report = self.read_raw_report() if self.has_report else None
+        return report if isinstance(report, dict) else None
+
+    @property
+    def has_environment(self) -> bool:
+        return self._environment is not None
+
+    def read_environment(self) -> object:
+        if not self.has_environment:
+            raise FileNotFoundError(self.session_id)
+        return self._environment.payload
+
+    def get_audio_size_bytes(self) -> int | None:
+        if self._recording is not None:
+            return self._recording.stat().st_size
+        if self._chunk_session is None:
+            return None
+        chunks = find_chunks(self._chunk_session.parent, self._chunk_session.name)
+        return sum(path.stat().st_size for _, path in chunks) if chunks else None
+
+    def to_zip(self):
+        output = tempfile.TemporaryFile()  # noqa: SIM115 - closed by the response
+        prefix = self.session_id
+        try:
+            with ZipFile(output, "w", ZIP_DEFLATED) as archive:
+                for name, records in (("trace", self._spans), ("logs", self._logs), ("exceptions", self.get_exceptions())):
+                    archive.writestr(f"{prefix}/{name}_{prefix}.jsonl",
+                                     "".join(json.dumps(record) + "\n" for record in records))
+                if self.has_report:
+                    archive.writestr(f"{prefix}/livekit_report.json", json.dumps(self.read_raw_report()))
+                if self.has_environment:
+                    archive.writestr(f"{prefix}/environment_{prefix}.json", json.dumps(self.read_environment()))
+                if self._recording is not None:
+                    archive.write(self._recording, f"{prefix}/audio{self._recording.suffix}")
+                    archive.writestr(f"{prefix}/recording_start.json", json.dumps(self.recording_start))
+                elif self._chunk_session is not None and (audio := self._chunk_session / "audio").is_dir():
+                    for path in audio.glob("chunk_*"):
+                        if path.is_file():
+                            archive.write(path, f"{prefix}/audio/{path.name}")
+            output.seek(0)
+        except BaseException:
+            output.close()
+            raise
+        return output
+
+
+class DuckDBReplay:
+    def __init__(self, capture: DuckDBCapture):
+        self.capture = capture
+        self.sessions_base_dir = capture.artifact_dir
+        self.chunk_sessions = get_sessions_base_dir(capture.chunk_dir)
+
+    @staticmethod
+    def _published_trace(db, session_id: str) -> tuple[str, str | None, int | None] | None:
+        return db.execute("""
+            SELECT c.trace_id, r.artifact, r.playback_start
+            FROM call_traces AS c LEFT JOIN recording_refs AS r ON c.trace_id = r.trace_id
+            WHERE c.deployment_key = ? AND c.session_id = ?
+        """, [DEPLOYMENT, session_id]).fetchone()
+
+    def _open(self, db, session_id: str, *, load_metadata: bool) -> DuckDBSession | None:
+        row = self._published_trace(db, session_id)
+        if row is None:
+            return None
+        trace_id, artifact, start = row
+        chunk_session = self.chunk_sessions / trace_id
+        trace = TraceKey(DEPLOYMENT, trace_id)
+        spans = [span.payload for span in DuckDBSpanStore.read_from(db, trace)]
+        logs = [json.loads(payload) for (payload,) in db.execute("""
+            SELECT payload FROM raw_logs WHERE trace_id = ?
+            ORDER BY coalesce(try_cast(payload->>'time_unix_nano' AS BIGINT),
+                              try_cast(payload->>'observed_time_unix_nano' AS BIGINT)) NULLS LAST, identity
+        """, [trace_id]).fetchall()]
+        return DuckDBSession(
+            session_id, spans, logs,
+            DuckDBDocumentStore.current_from(db, trace, "report"),
+            DuckDBDocumentStore.current_from(db, trace, "environment"),
+            DuckDBDocumentStore.current_from(db, trace, "exceptions"),
+            self.sessions_base_dir / trace_id / artifact if artifact else find_finalized_audio(chunk_session),
+            start, chunk_session, load_metadata=load_metadata,
+        )
+
+    def open(self, session_id: str, *, load_metadata: bool = True) -> DuckDBSession | None:
+        with self.capture.read() as db:
+            return self._open(db, session_id, load_metadata=load_metadata)
+
+    def trace_recording_start(self, session: Session) -> int | None:
+        assert isinstance(session, DuckDBSession)
+        return session.recording_start
+
+    def read_spans(self, session_id: str) -> list[dict]:
+        session = self.open(session_id, load_metadata=False)
+        return session.get_spans() if session is not None else []
+
+    def read_environment(self, session_id: str) -> object:
+        session = self.open(session_id, load_metadata=False)
+        if session is None:
+            raise FileNotFoundError(session_id)
+        return session.read_environment()
+
+    def finalized_recording(self, session_id: str) -> Path | None:
+        with self.capture.read() as db:
+            row = self._published_trace(db, session_id)
+        if row is None:
+            return None
+        trace_id, artifact, _ = row
+        if artifact is None:
+            return find_finalized_audio(self.chunk_sessions / trace_id)
+        recording = self.sessions_base_dir / trace_id / artifact
+        if not recording.is_file():
+            raise FileNotFoundError("The saved recording is missing from the artifact directory")
+        return recording
+
+    def audio_chunks(self, session_id: str) -> list[tuple[int, Path]] | None:
+        with self.capture.read() as db:
+            row = self._published_trace(db, session_id)
+        if row is None:
+            return None
+        trace_id, _, _ = row
+        if not (self.chunk_sessions / trace_id / "audio").is_dir():
+            return None
+        return find_chunks(self.chunk_sessions, trace_id)
+
+    def import_zip(self, upload, max_upload_bytes):
+        with tempfile.TemporaryDirectory(dir=self.capture.artifact_dir.parent, prefix=".archive-") as staging:
+            session, error = Session.extract_zip(upload, Path(staging), max_upload_bytes)
+            if error:
+                return None, error
+            try:
+                self.capture.import_archive(session)
+            except ValueError as error:
+                return None, str(error)
+        imported = self.open(session.session_id, load_metadata=False)
+        return (imported, None) if imported is not None else (None, "The call was deleted during import")
+
+    def _load_all_sessions(self) -> list[dict]:
+        sessions = []
+        has_chunks = self.chunk_sessions.exists()
+        with self.capture.read() as db:
+            db.execute("""
+                WITH log_counts AS (
+                    SELECT trace_id, count(*) AS log_count FROM raw_logs GROUP BY trace_id
+                )
+                SELECT c.trace_id, r.artifact, c.replay_summary, coalesce(l.log_count, 0)
+                FROM call_traces AS c
+                LEFT JOIN log_counts AS l USING (trace_id)
+                LEFT JOIN recording_refs AS r USING (trace_id)
+                WHERE c.deployment_key = ? AND c.replay_summary IS NOT NULL
+            """, [DEPLOYMENT])
+            while rows := db.fetchmany(64):
+                for trace_id, artifact, summary, log_count in rows:
+                    chunk_session = self.chunk_sessions / trace_id if has_chunks else None
+                    recording = self.sessions_base_dir / trace_id / artifact if artifact else None
+                    if recording is None and chunk_session is not None:
+                        recording = find_finalized_audio(chunk_session)
+                    try:
+                        if recording is not None:
+                            audio_bytes = recording.stat().st_size
+                        elif chunk_session is not None:
+                            chunks = find_chunks(self.chunk_sessions, trace_id)
+                            audio_bytes = sum(path.stat().st_size for _, path in chunks) if chunks else None
+                        else:
+                            audio_bytes = None
+                    except FileNotFoundError:
+                        audio_bytes = None  # A recording can disappear during deletion.
+                    sessions.append({
+                        **json.loads(summary),
+                        "log_count": log_count,
+                        "audio_size_mb": Session.audio_size_mb(audio_bytes),
+                    })
+        return sorted(sessions, key=lambda session: (-(session["start_time"] or 0), session["session_id"]))
+
+    def delete(self, session_id: str) -> None:
+        self.capture.delete(session_id)
+
+    def list_paginated(self, page: int = 1) -> PaginatedSessions:
+        return paginate_sessions(self._load_all_sessions(), str(self.capture.artifact_dir.parent), page)

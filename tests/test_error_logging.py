@@ -1,4 +1,4 @@
-"""Error paths must log a traceback, and logging must never raise on the error text."""
+"""Error paths must retain a traceback without exposing details to the agent."""
 
 import asyncio
 from pathlib import Path
@@ -13,18 +13,15 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
-from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord, ResourceLogs, ScopeLogs
-from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span
+from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord
+from opentelemetry.proto.trace.v1.trace_pb2 import Span
 
 from finchvox import environment as environment_module
-from finchvox.collector import writer as writer_module
+from finchvox.collector import otlp_records
 from finchvox.collector.audio_handler import AudioHandler
-from finchvox.collector.service import LogCollectorServicer, TraceCollectorServicer
-from finchvox.collector.writer import LogWriter, SpanWriter
+from finchvox.duckdb_capture import DuckDBCapture
 from finchvox.environment import EnvironmentSpanProcessor
 
-# Braces matter: Loguru formats a message when given keyword arguments, so this
-# text used to raise KeyError from inside the error handler itself.
 ERROR_TEXT = "cannot open {path}"
 
 
@@ -36,127 +33,79 @@ def error_records():
     logger.remove(sink_id)
 
 
+@pytest.fixture
+def capture(tmp_path):
+    store = DuckDBCapture(tmp_path)
+    try:
+        yield store
+    finally:
+        store.close()
+
+
 def _assert_traceback_logged(records):
-    assert records, "expected an error to be logged"
+    assert records
     assert records[-1]["exception"] is not None
-    assert ERROR_TEXT in records[-1]["message"]
+    assert ERROR_TEXT in str(records[-1]["exception"].value)
 
 
-def test_unconvertible_log_does_not_drop_the_rest_of_its_batch(
-    tmp_path, monkeypatch, error_records
-):
-    def failing_conversion(*args, **kwargs):
-        raise SerializeToJsonError(ERROR_TEXT)
+def test_unconvertible_log_does_not_drop_the_rest_of_its_batch(capture, monkeypatch, error_records):
+    original = otlp_records.MessageToDict
 
-    monkeypatch.setattr(writer_module, "MessageToDict", failing_conversion)
-    log_record = LogRecord()
-    log_record.trace_id = b"\xab" * 16
+    def convert(record, **kwargs):
+        if isinstance(record, LogRecord) and record.time_unix_nano == 1:
+            raise SerializeToJsonError(ERROR_TEXT)
+        return original(record, **kwargs)
 
-    LogWriter(tmp_path).write_log(log_record, ResourceLogs(), ScopeLogs())
+    monkeypatch.setattr(otlp_records, "MessageToDict", convert)
+    request = ExportLogsServiceRequest()
+    records = request.resource_logs.add().scope_logs.add().log_records
+    for timestamp in (1, 2):
+        records.add(trace_id=b"\xab" * 16, time_unix_nano=timestamp)
+    assert capture.export_logs(request).partial_success.rejected_log_records == 1
+    with capture.read() as db:
+        assert db.execute("SELECT count(*) FROM raw_logs").fetchone() == (1,)
+    _assert_traceback_logged(error_records)
 
+
+def test_unconvertible_span_logs_traceback(capture, monkeypatch, error_records):
+    original = otlp_records.MessageToDict
+
+    def convert(record, **kwargs):
+        if isinstance(record, Span) and record.name == "bad":
+            raise SerializeToJsonError(ERROR_TEXT)
+        return original(record, **kwargs)
+
+    monkeypatch.setattr(otlp_records, "MessageToDict", convert)
+    request = ExportTraceServiceRequest()
+    spans = request.resource_spans.add().scope_spans.add().spans
+    spans.add(trace_id=b"\xab" * 16, span_id=b"\x01" * 8, name="bad")
+    spans.add(trace_id=b"\xab" * 16, span_id=b"\x02" * 8, name="agent_session")
+    response = capture.export_traces(request)
+    assert response.partial_success.rejected_spans == 1
+    assert ERROR_TEXT not in response.partial_success.error_message
+    with capture.read() as db:
+        assert db.execute("SELECT count(*) FROM raw_spans").fetchone() == (1,)
     _assert_traceback_logged(error_records)
 
 
 def test_environment_upload_error_never_reaches_the_users_agent(monkeypatch):
-    """on_end runs inside span.end(), so an error here would hit the user's code."""
-
     async def unexpected_failure(self, trace_id, env):
         raise KeyError("something nobody predicted")
 
-    monkeypatch.setattr(
-        EnvironmentSpanProcessor, "_send_environment", unexpected_failure
-    )
-    monkeypatch.setattr(
-        environment_module, "get_captured_environment", lambda: {"os": "test"}
-    )
+    monkeypatch.setattr(EnvironmentSpanProcessor, "_send_environment", unexpected_failure)
+    monkeypatch.setattr(environment_module, "get_captured_environment", lambda: {"os": "test"})
     span = Mock()
     span.get_span_context.return_value.trace_id = 0x1234
-
     EnvironmentSpanProcessor("http://localhost:3000").on_end(span)
 
 
-def _span() -> Span:
-    span = Span()
-    span.trace_id = b"\xab" * 16
-    span.span_id = b"\x01" * 8
-    return span
-
-
-def test_span_writer_logs_traceback(tmp_path, monkeypatch, error_records):
-    def failing_open(self, *args, **kwargs):
-        raise OSError(ERROR_TEXT)
-
-    monkeypatch.setattr(Path, "open", failing_open)
-
-    SpanWriter(tmp_path).write_span(_span(), ResourceSpans(), ScopeSpans())
-
-    _assert_traceback_logged(error_records)
-
-
-def test_trace_service_logs_traceback(error_records):
-    span_writer = Mock()
-    span_writer.write_span.side_effect = RuntimeError(ERROR_TEXT)
-    request = ExportTraceServiceRequest()
-    request.resource_spans.add().scope_spans.add().spans.add()
-
-    response = TraceCollectorServicer(span_writer).Export(request, Mock())
-
-    assert response.partial_success.rejected_spans == 1
-    assert ERROR_TEXT not in response.partial_success.error_message
-    _assert_traceback_logged(error_records)
-
-
-def test_log_service_logs_traceback(error_records):
-    log_writer = Mock()
-    log_writer.write_log.side_effect = RuntimeError(ERROR_TEXT)
-    request = ExportLogsServiceRequest()
-    request.resource_logs.add().scope_logs.add().log_records.add()
-
-    response = LogCollectorServicer(log_writer).Export(request, Mock())
-
-    assert response.partial_success.rejected_log_records == 1
-    _assert_traceback_logged(error_records)
-
-
-def test_log_writer_logs_traceback(tmp_path, monkeypatch, error_records):
-    def failing_open(self, *args, **kwargs):
-        raise OSError(ERROR_TEXT)
-
-    monkeypatch.setattr(Path, "open", failing_open)
-    log_record = LogRecord()
-    log_record.trace_id = b"\xab" * 16
-
-    LogWriter(tmp_path).write_log(log_record, ResourceLogs(), ScopeLogs())
-
-    _assert_traceback_logged(error_records)
-
-
-def test_audio_handler_logs_traceback_on_disk_error(tmp_path, monkeypatch, error_records):
+@pytest.mark.parametrize("error_type", [OSError, ValueError])
+def test_audio_handler_logs_traceback_on_write_error(tmp_path, monkeypatch, error_records, error_type):
     def failing_mkdir(self, *args, **kwargs):
-        raise OSError(ERROR_TEXT)
+        raise error_type(ERROR_TEXT)
 
     monkeypatch.setattr(Path, "mkdir", failing_mkdir)
-
-    result = asyncio.run(
-        AudioHandler(tmp_path).save_audio_chunk("a" * 32, 0, b"audio", {})
-    )
-
-    assert result is None
-    _assert_traceback_logged(error_records)
-
-
-def test_audio_handler_logs_traceback_on_unexpected_error(
-    tmp_path, monkeypatch, error_records
-):
-    def failing_mkdir(self, *args, **kwargs):
-        raise ValueError(ERROR_TEXT)
-
-    monkeypatch.setattr(Path, "mkdir", failing_mkdir)
-
-    result = asyncio.run(
-        AudioHandler(tmp_path).save_audio_chunk("a" * 32, 0, b"audio", {})
-    )
-
+    result = asyncio.run(AudioHandler(tmp_path).save_audio_chunk("a" * 32, 0, b"audio", {}))
     assert result is None
     _assert_traceback_logged(error_records)
 
@@ -165,7 +114,6 @@ def test_audio_handler_returns_none_for_unserializable_metadata(tmp_path, error_
     result = asyncio.run(
         AudioHandler(tmp_path).save_audio_chunk("a" * 32, 0, b"audio", {"bad": object()})
     )
-
     assert result is None
     assert error_records
     assert error_records[-1]["exception"] is not None

@@ -18,43 +18,24 @@ from opentelemetry import trace as otel_trace
 
 logger = logging.getLogger(__name__)
 
-# Finchvox answers 409 when the session's current recording is open, for example
-# because someone is playing it, so it cannot be replaced yet. Playback usually
-# ends soon, so wait and try again, about 31 s in total. upload_session_artifacts
-# is meant to run in on_session_end, which LiveKit allows 5 minutes by default.
-IN_USE_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 16.0)
 # Bound an unresponsive collector without imposing a short total deadline on
-# transmitting a large recording or changing the explicit 409 retry schedule.
+# transmitting a large recording.
 _UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=300, connect=3, sock_read=5)
-
-
-async def _wait_before_retry(seconds: float) -> None:
-    await asyncio.sleep(seconds)
 
 
 async def _upload_recording(
     session: aiohttp.ClientSession, url: str, path: Path
 ) -> None:
-    for delay in (*IN_USE_RETRY_DELAYS, None):
-        # A fresh form and file handle per attempt, since a sent form is consumed.
-        with path.open("rb") as file_handle:
-            form = aiohttp.FormData()
-            form.add_field(
-                "audio",
-                file_handle,
-                filename=path.name,
-                content_type="application/octet-stream",
-            )
-            async with session.post(url, data=form) as response:
-                if response.status != 409 or delay is None:
-                    response.raise_for_status()
-                    return
-        logger.warning(
-            "Finchvox recording is in use, for example being played; "
-            "retrying the upload in %.0f s",
-            delay,
+    with path.open("rb") as file_handle:
+        form = aiohttp.FormData()
+        form.add_field(
+            "audio",
+            file_handle,
+            filename=path.name,
+            content_type="application/octet-stream",
         )
-        await _wait_before_retry(delay)
+        async with session.post(url, data=form) as response:
+            response.raise_for_status()
 
 
 def current_trace_id() -> str | None:
@@ -92,7 +73,7 @@ async def upload_session_artifacts(
 
     ``trace_id`` is optional when ``report`` is provided. In that common path,
     Finchvox resolves the report to a unique local trace with the same LiveKit
-    job ID, or uses room details for reports without a job ID. This makes an
+    job ID. This makes an
     ``on_session_end`` callback enough for a complete local replay without
     carrying OTel context manually.
 
@@ -102,10 +83,6 @@ async def upload_session_artifacts(
         audio_path: Optional finalized local recording. If omitted and ``report``
             contains ``audio_recording_path``, that path is used automatically.
         endpoint: Finchvox HTTP server origin.
-
-    If the session's current recording is being played, Finchvox cannot replace it
-    yet and answers 409. The upload is then retried for about 31 seconds before the
-    409 is raised. Other errors are raised immediately.
 
     Returns:
         The resolved 32-character Finchvox/OpenTelemetry trace ID.

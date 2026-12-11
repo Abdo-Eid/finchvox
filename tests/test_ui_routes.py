@@ -6,7 +6,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from finchvox.ui_routes import register_ui_routes
+from tests.file_session_fixtures import register_file_fixture_routes
 
 
 @pytest.fixture
@@ -20,7 +20,7 @@ def temp_data_dir():
 def app_with_temp_dir(temp_data_dir):
     """Create a FastAPI app with routes registered to temp directory."""
     app = FastAPI()
-    register_ui_routes(app, temp_data_dir)
+    register_file_fixture_routes(app, temp_data_dir)
     return app
 
 
