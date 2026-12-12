@@ -8,6 +8,7 @@ from loguru import logger
 
 from finchvox.audio_utils import find_chunks, find_finalized_audio
 from finchvox.collector.audio_handler import recording_start
+from finchvox.recording_store import recording_from_path
 from finchvox.session import MALFORMED_SESSION_ERRORS, SAFE_SESSION_ID, Session
 from finchvox.session_repository import DEFAULT_PAGE_SIZE, paginate_sessions
 from finchvox.ui_routes import register_ui_routes
@@ -43,7 +44,8 @@ class FileSessionFixtures:
         return Session(self.sessions_base_dir / session_id, load_metadata=False).read_environment()
 
     def finalized_recording(self, session_id):
-        return find_finalized_audio(self.sessions_base_dir / session_id)
+        finalized = find_finalized_audio(self.sessions_base_dir / session_id)
+        return recording_from_path(finalized) if finalized is not None else None
 
     def trace_recording_start(self, session):
         return recording_start(session.session_dir)
@@ -63,6 +65,7 @@ class FileSessionFixtures:
             raise FileNotFoundError(session_id)
         with tempfile.TemporaryDirectory(dir=self.sessions_base_dir) as staging:
             session_dir.replace(Path(staging) / session_id)
+        return True
 
     def _load_all_sessions(self):
         sessions = []

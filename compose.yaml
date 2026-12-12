@@ -12,15 +12,8 @@ services:
         # Set to "true" to compress Pipecat audio chunks into audio.opus.
         INSTALL_FFMPEG: ${FINCHVOX_INSTALL_FFMPEG:-false}
     image: finchvox:local
-    command:
-      - finchvox
-      - start
-      - --host
-      - 0.0.0.0
-      - --data-dir
-      - /data
-      - --max-upload-mb
-      - ${FINCHVOX_MAX_UPLOAD_MB:-1024}
+    environment:
+      - FINCHVOX_COLLECTOR__MAX_UPLOAD_MB
     ports:
       # 127.0.0.1 keeps these on this machine only: Finchvox has no login.
       - "127.0.0.1:${FINCHVOX_HTTP_PORT:-3000}:3000"   # UI and HTTP uploads

@@ -39,7 +39,7 @@ def test_max_upload_flag_reaches_server(module, argv, monkeypatch):
 
     module.main()
 
-    assert unified_server.call_args.kwargs["max_upload_bytes"] == 5 * 1024 * 1024
+    assert unified_server.call_args.kwargs["config"].collector.max_upload_bytes == 5 * 1024 * 1024
 
 
 @pytest.mark.parametrize(("module", "argv"), ENTRY_POINTS)
@@ -50,7 +50,7 @@ def test_max_upload_defaults_to_one_gigabyte(module, argv, monkeypatch):
 
     module.main()
 
-    assert unified_server.call_args.kwargs["max_upload_bytes"] == 1024 * 1024 * 1024
+    assert unified_server.call_args.kwargs["config"].collector.max_upload_bytes == 1024 * 1024 * 1024
 
 
 def test_module_exposes_the_same_read_command_as_the_installed_cli(monkeypatch, capsys):

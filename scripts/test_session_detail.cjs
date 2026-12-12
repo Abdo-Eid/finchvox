@@ -49,6 +49,13 @@ test('confirm deletes just this session and returns to the session list', async 
     assert.deepEqual(calls, [['DELETE', '/api/sessions/disposable'], ['navigate', '/']]);
 });
 
+test('a pending recording cleanup returns to the session list with a notice', async () => {
+    const { app, calls } = setup({ response: { ok: true, status: 202 } });
+    app.openDeleteDialog();
+    await app.deleteSession();
+    assert.deepEqual(calls, [['DELETE', '/api/sessions/disposable'], ['navigate', '/?recording-cleanup=pending']]);
+});
+
 test('a delete failure keeps the dialog open and reports the reason', async () => {
     const { app, calls, dialog } = setup({
         response: { ok: false, status: 409, json: async () => ({ detail: 'Session is in use.' }) },

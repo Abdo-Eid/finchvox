@@ -476,8 +476,8 @@ def test_trace_ingest_waits_for_import_publication(tmp_path, monkeypatch):
     server = UnifiedServer(data_dir=tmp_path)
     remove_old = server.capture._remove_trace_evidence
 
-    def pause_before_publication(target):
-        remove_old(target)
+    def pause_before_publication(target, *, keep_recording_receipts=False):
+        remove_old(target, keep_recording_receipts=keep_recording_receipts)
         if target == trace_id:
             staged.set()
             assert finish_import.wait(5)

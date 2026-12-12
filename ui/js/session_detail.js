@@ -122,7 +122,7 @@ function sessionDetailApp() {
                     const { detail } = await response.json().catch(() => ({}));
                     throw new Error(detail || `Could not delete this session (HTTP ${response.status}).`);
                 }
-                window.location.replace('/');
+                window.location.replace(response.status === 202 ? '/?recording-cleanup=pending' : '/');
             } catch (error) {
                 this.deleteError = error.message || 'Could not delete this session.';
             } finally {

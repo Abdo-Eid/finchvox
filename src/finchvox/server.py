@@ -6,11 +6,13 @@ This module provides a single server that handles both data collection
 """
 
 import asyncio
+import os
 import signal
 from concurrent import futures
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
+from threading import Timer
 
 import grpc
 import uvicorn
@@ -33,20 +35,22 @@ from finchvox.collector.collector_routes import (
     register_audio_chunk_routes,
     register_livekit_artifact_routes,
 )
-from finchvox.collector.config import (
-    DEFAULT_MAX_UPLOAD_BYTES,
-    GRPC_PORT,
-    MAX_WORKERS,
-    get_default_data_dir,
-)
 from finchvox.collector.livekit_recording import LiveKitRecordingReceiver
 from finchvox.collector.observability_routes import register_observability_routes
 from finchvox.collector.otlp_http import OtlpHttpReceiver
 from finchvox.collector.service import LogCollectorServicer, TraceCollectorServicer
+from finchvox.config import FinchvoxConfig
 from finchvox.duckdb_capture import DuckDBCapture
 from finchvox.duckdb_replay import DuckDBReplay
+from finchvox.recording_store import RecordingStore
 from finchvox.server_info import ServerInfo
 from finchvox.ui_routes import register_ui_routes
+
+
+class _ManagedHTTPServer(uvicorn.Server):
+    def capture_signals(self):
+        # UnifiedServer.run owns signals for both listeners and the shutdown deadline.
+        return nullcontext()
 
 
 class UnifiedServer:
@@ -61,14 +65,21 @@ class UnifiedServer:
 
     def __init__(
         self,
-        port: int = 3000,
-        grpc_port: int = GRPC_PORT,
-        host: str = "127.0.0.1",
+        port: int | None = None,
+        grpc_port: int | None = None,
+        host: str | None = None,
         data_dir: Path | None = None,
-        max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
+        max_upload_bytes: int | None = None,
+        store: RecordingStore | None = None,
+        *,
+        config: FinchvoxConfig | None = None,
     ):
         """
-        Initialize the unified server.
+        Initialize the unified server. The CLI passes only the validated config.
+
+        Embedded callers can also pass the low-level overrides below (including
+        a port of zero or a byte limit below one MiB). They take precedence for
+        the running server; ``self.config`` remains the supplied startup settings.
 
         Args:
             port: HTTP server port (default: 3000)
@@ -76,19 +87,25 @@ class UnifiedServer:
             host: Host to bind to (default: "127.0.0.1")
             data_dir: Base data directory (default: ~/.finchvox)
             max_upload_bytes: Largest session zip the UI upload accepts
+            store: Recording bytes target; defaults to the data directory
         """
-        self.port = port
-        self.grpc_port = grpc_port
-        self.host = host
-        self.data_dir = data_dir if data_dir else get_default_data_dir()
-        self.max_upload_bytes = max_upload_bytes
+        self.config = config if config is not None else FinchvoxConfig()
+        settings = self.config.server
+        # Direct construction also supports embedded servers and test listeners
+        # on port 0, and byte-sized request limits smaller than one MiB.
+        self.port = settings.http_port if port is None else port
+        self.grpc_port = settings.grpc_port if grpc_port is None else grpc_port
+        self.host = settings.host if host is None else host
+        self.data_dir = settings.data_dir if data_dir is None else data_dir
+        self.max_upload_bytes = self.config.collector.max_upload_bytes if max_upload_bytes is None else max_upload_bytes
 
-        self.capture = DuckDBCapture(self.data_dir)
+        self.capture = DuckDBCapture(self.data_dir, store, recording_settings=self.config.recording_store)
         self.sessions = DuckDBReplay(self.capture)
         self.audio_handler = AudioHandler(self.capture.chunk_dir, is_deleted=self.capture.trace_deleted)
         self.recordings = LiveKitRecordingReceiver(
             self.data_dir, resolve_trace=self.capture.resolve_recording,
             publish_upload=self.capture.publish_recording, deleted_job=self.capture.deleted_job,
+            maintenance=self.config.maintenance,
         )
         self._storage_ready = False
 
@@ -97,6 +114,7 @@ class UnifiedServer:
         self.http_server = None
         self.shutdown_event = asyncio.Event()
         self._is_shutting_down = False
+        self._owns_signals = False
 
         # Create unified FastAPI app
         self.app = self._create_app()
@@ -116,11 +134,29 @@ class UnifiedServer:
         try:
             await self._prepare_storage()
             async with self.recordings.lifespan(app):
-                yield
+                stop_cleanup = asyncio.Event()
+                cleanup = asyncio.create_task(self._retry_recording_cleanup(stop_cleanup))
+                try:
+                    yield
+                finally:
+                    stop_cleanup.set()
+                    await cleanup
         finally:
             if self.grpc_server is not None:
-                await run_in_threadpool(self.grpc_server.stop(5).wait)
+                await run_in_threadpool(self.grpc_server.stop(self.config.server.shutdown_grace_seconds).wait)
             self.capture.close()
+
+    async def _retry_recording_cleanup(self, stop: asyncio.Event):
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=self.config.maintenance.recording_reconcile_interval_seconds)
+                return
+            except TimeoutError:
+                pass
+            try:
+                await run_in_threadpool(self.capture.reconcile_recordings)
+            except OSError:
+                logger.exception("Could not retry recording cleanup")
 
     def _create_app(self) -> FastAPI:
         """
@@ -174,9 +210,11 @@ class UnifiedServer:
     async def start_grpc(self):
         """Start the gRPC server for OTLP trace collection."""
         await self._prepare_storage()
+        if self._is_shutting_down:
+            return
         # Create gRPC server with thread pool
         self.grpc_server = grpc.server(
-            futures.ThreadPoolExecutor(max_workers=MAX_WORKERS)
+            futures.ThreadPoolExecutor(max_workers=self.config.collector.max_workers)
         )
 
         # Register trace service
@@ -212,8 +250,10 @@ class UnifiedServer:
             port=self.port,
             log_level="info",
             access_log=True,
+            timeout_graceful_shutdown=self.config.server.shutdown_grace_seconds,
         )
-        self.http_server = uvicorn.Server(config)
+        server_type = _ManagedHTTPServer if self._owns_signals else uvicorn.Server
+        self.http_server = server_type(config)
 
         # Run server until shutdown event
         await self.http_server.serve()
@@ -221,13 +261,16 @@ class UnifiedServer:
     async def start(self):
         """Start both gRPC and HTTP servers concurrently."""
         await self.start_grpc()
+        if self._is_shutting_down:
+            self.capture.close()
+            return
 
         scheduler = AsyncIOScheduler()
         scheduler.add_job(
             compress_pending_sessions,
             args=(self.capture.chunk_dir,),
             trigger="interval",
-            minutes=1,
+            seconds=self.config.maintenance.compression_interval_seconds,
             next_run_time=datetime.now(scheduler.timezone),
         )
         scheduler.start()
@@ -236,7 +279,7 @@ class UnifiedServer:
         finally:
             scheduler.shutdown(wait=False)
 
-    async def stop(self, grace_period: int = 5):
+    async def stop(self, grace_period: int | None = None):
         """
         Gracefully stop both servers.
 
@@ -248,6 +291,8 @@ class UnifiedServer:
             return
 
         self._is_shutting_down = True
+        if grace_period is None:
+            grace_period = self.config.server.shutdown_grace_seconds
         logger.info(f"Shutting down servers (grace period: {grace_period}s)")
 
         # Stop HTTP server
@@ -261,58 +306,51 @@ class UnifiedServer:
             logger.info("Stopping gRPC server...")
             self.grpc_server.stop(grace_period)
 
-        logger.info("All servers stopped")
+        logger.info("Shutdown requested for both listeners")
 
     def run(self):
         """
         Blocking entry point for running the unified server.
 
-        Sets up signal handlers and runs the event loop until shutdown.
-        Uses ``loop.add_signal_handler`` on Unix and falls back to
-        ``signal.signal`` on Windows where the former is unavailable.
+        Owns command-line signals and the process shutdown deadline. Embedded
+        callers using the ASGI lifespan or ``start`` own their process lifetime.
         """
+
+        deadline = None
 
         async def run_with_signals():
             loop = asyncio.get_running_loop()
-
             def handle_shutdown(signum):
-                if not self._is_shutting_down:
-                    logger.info(f"Received signal {signum}")
-                    # Remove signal handlers to prevent duplicate calls
-                    for sig in (signal.SIGINT, signal.SIGTERM):
-                        try:
-                            loop.remove_signal_handler(sig)
-                        except (NotImplementedError, RuntimeError):
-                            pass
-                    # Create shutdown task
-                    asyncio.create_task(self.stop())
+                nonlocal deadline
+                if deadline is not None:
+                    return
+                grace = self.config.server.shutdown_grace_seconds
+                # Cancelling an await cannot stop synchronous storage I/O. Let
+                # normal shutdown join its workers or end this CLI process.
+                # Unfinished work remains in DuckDB or the pending upload queue.
+                deadline = Timer(grace, os._exit, args=(1,))
+                deadline.daemon = True
+                deadline.start()
+                logger.info(f"Received signal {signum}; process exits if shutdown exceeds {grace}s")
+                asyncio.create_task(self.stop())
 
-            # Register signal handlers (Unix fast path).
+            def schedule_shutdown(signum, _frame):
+                loop.call_soon_threadsafe(handle_shutdown, signum)
+
+            previous = {}
+            self._owns_signals = True
             try:
                 for sig in (signal.SIGINT, signal.SIGTERM):
-                    loop.add_signal_handler(sig, lambda s=sig: handle_shutdown(s))
-            except NotImplementedError:
-                # Windows: ProactorEventLoop has no add_signal_handler.
-                # Fall back to stdlib handlers scheduled thread-safely.
-                logger.debug(
-                    "loop.add_signal_handler unavailable; using signal.signal fallback"
-                )
-
-                def _stdlib_handler(signum, frame):
-                    try:
-                        loop.call_soon_threadsafe(handle_shutdown, signum)
-                    except RuntimeError:
-                        pass
-
-                for sig in (signal.SIGINT, signal.SIGTERM):
-                    try:
-                        signal.signal(sig, _stdlib_handler)
-                    except (ValueError, OSError, RuntimeError) as exc:
-                        logger.debug(f"Could not install handler for {sig}: {exc}")
-
-            try:
+                    previous[sig] = signal.signal(sig, schedule_shutdown)
                 await self.start()
-            except (KeyboardInterrupt, asyncio.CancelledError):
-                await self.stop()
+            finally:
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
+                self._owns_signals = False
 
-        asyncio.run(run_with_signals())
+        try:
+            asyncio.run(run_with_signals())
+        finally:
+            # Keep the watchdog armed while asyncio shuts down its tasks.
+            if deadline is not None:
+                deadline.cancel()

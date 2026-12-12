@@ -11,28 +11,36 @@ from finchvox.analysis_client import (
     AnalysisClient,
     AnalysisClientError,
 )
-from finchvox.collector.config import BYTES_PER_MB, DEFAULT_MAX_UPLOAD_MB, GRPC_PORT
+from finchvox.config import ConfigurationError, resolve_config
+from finchvox.recording_store import RecordingStoreMismatch
 from finchvox.server import UnifiedServer
 from finchvox.server_info import package_version
 
+START_OVERRIDES = (
+    ("--host", "server", "host", str, "HTTP and gRPC bind address"),
+    ("--port", "server", "http_port", int, "HTTP listener port"),
+    ("--grpc-port", "server", "grpc_port", int, "gRPC listener port"),
+    ("--data-dir", "server", "data_dir", str, "Finchvox data directory"),
+    ("--max-upload-mb", "collector", "max_upload_mb", int, "Maximum UI ZIP request size in MiB"),
+)
 
-def _positive_int(value: str) -> int:
-    number = int(value)
-    if number <= 0:
-        raise argparse.ArgumentTypeError(f"must be greater than 0, got {value}")
-    return number
+
+def _add_config_arguments(parser):
+    parser.add_argument("--config", type=Path, help="Path to an optional Finchvox YAML file")
+    for flag, _, field, value_type, help_text in START_OVERRIDES:
+        parser.add_argument(flag, dest=field, type=value_type, help=help_text)
 
 
-def add_max_upload_argument(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--max-upload-mb",
-        type=_positive_int,
-        default=DEFAULT_MAX_UPLOAD_MB,
-        help=(
-            "Largest session zip the UI upload accepts, in MB; unzipped size limits "
-            f"scale with it (default: {DEFAULT_MAX_UPLOAD_MB})"
-        ),
-    )
+def _resolve(args):
+    overrides = {
+        (section, field): value
+        for _, section, field, _, _ in START_OVERRIDES
+        if (value := getattr(args, field)) is not None
+    }
+    try:
+        return resolve_config(args.config, overrides=overrides)
+    except ConfigurationError as error:
+        sys.exit(f"Invalid Finchvox configuration: {error}")
 
 
 def get_version() -> str:
@@ -48,29 +56,39 @@ def cmd_version(args):
 
 def cmd_start(args):
     """Handle the 'start' subcommand."""
-    if args.data_dir:
-        data_dir = Path(args.data_dir).expanduser().resolve()
-    else:
-        data_dir = Path.home() / ".finchvox"
+    config, _ = _resolve(args)
+    try:
+        server = UnifiedServer(config=config)
+    except (RecordingStoreMismatch, ValueError) as error:
+        sys.exit(str(error))
+    settings = config.server
+    http_host = f"[{settings.host}]" if ":" in settings.host and not settings.host.startswith("[") else settings.host
+    http = f"http://{http_host}:{settings.http_port}"
 
     print("=" * 50)
     print(f"Finchvox v{get_version()}")
-    print(f"HTTP Server:  http://{args.host}:{args.port}")
-    print(f"  - UI:       http://{args.host}:{args.port}")
-    print(f"  - Collector: http://{args.host}:{args.port}/collector")
-    print(f"gRPC Server:  {args.host}:{args.grpc_port}")
-    print(f"Data Directory: {data_dir}")
-    print(f"Max Upload: {args.max_upload_mb} MB")
+    print(f"HTTP Server:  {http}")
+    print(f"  - UI:       {http}")
+    print(f"  - Collector: {http}/collector")
+    print(f"gRPC Server:  {http_host}:{settings.grpc_port}")
+    print(f"Data Directory: {settings.data_dir}")
+    print(f"Recordings:   {config.recording_store.backend}")
+    print(f"Max Upload: {config.collector.max_upload_mb} MiB")
     print("=" * 50)
-
-    server = UnifiedServer(
-        port=args.port,
-        grpc_port=args.grpc_port,
-        host=args.host,
-        data_dir=data_dir,
-        max_upload_bytes=args.max_upload_mb * BYTES_PER_MB,
-    )
     server.run()
+
+
+def cmd_config(args):
+    config, sources = _resolve(args)
+    if args.config_command == "validate":
+        print("Configuration is valid.")
+        return
+    settings = config.model_dump(mode="json")
+    s3 = settings["recording_store"]["s3"]
+    for key in ("endpoint", "bucket", "prefix"):
+        if s3[key] is not None:
+            s3[key] = "<redacted>"
+    print(json.dumps({"config": settings, "sources": sources}, indent=2))
 
 
 def _read_query(path: str) -> dict:
@@ -134,26 +152,18 @@ Examples:
   finchvox start --max-upload-mb 4096      # Allow session uploads up to 4 GB
         """,
     )
-    start_parser.add_argument(
-        "--port", type=int, default=3000, help="HTTP server port (default: 3000)"
-    )
-    start_parser.add_argument(
-        "--grpc-port",
-        type=int,
-        default=GRPC_PORT,
-        help=f"gRPC server port (default: {GRPC_PORT})",
-    )
-    start_parser.add_argument(
-        "--host", type=str, default="127.0.0.1", help="Host to bind to (default: 127.0.0.1)"
-    )
-    start_parser.add_argument(
-        "--data-dir",
-        type=str,
-        default=None,
-        help="Data directory for traces/logs/audio/exceptions (default: ~/.finchvox)",
-    )
-    add_max_upload_argument(start_parser)
+    _add_config_arguments(start_parser)
     start_parser.set_defaults(func=cmd_start)
+
+    config_parser = subparsers.add_parser("config", help="Inspect or validate startup configuration offline")
+    config_commands = config_parser.add_subparsers(dest="config_command", required=True)
+    for name, description in (
+        ("show", "Show resolved settings and their sources, with S3 targets redacted"),
+        ("validate", "Validate settings without opening the data directory or recording store"),
+    ):
+        command = config_commands.add_parser(name, help=description)
+        _add_config_arguments(command)
+        command.set_defaults(func=cmd_config)
 
     # 'version' subcommand
     version_parser = subparsers.add_parser(

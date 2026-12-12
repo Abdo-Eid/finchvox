@@ -29,28 +29,53 @@ Download a saved session from its session page. To load that zip elsewhere, use 
 
 Use **Delete session** on the session page. Replay and analysis hide the call together, and later uploads for the deleted trace cannot recreate it. Deletion does not remove copies in LiveKit Cloud, backups, `console-recordings/`, or exported ZIPs.
 
+If the Sessions page says **Recording cleanup is pending**, Finchvox has hidden the session and will keep retrying cleanup while it runs. `DELETE /api/sessions/{session_id}` returns `202` while cleanup is pending and `204` once complete; you can repeat it for the same session. If an S3 upload lost its response, the provider might still finish writing the audio later. Finchvox keeps that cleanup pending even if the object is currently absent. Check with the storage provider before treating those bytes as permanently removed.
+
+### Resolve a pending S3 deletion
+
+If the provider is reachable but cleanup stays pending after a lost upload response, ask the provider administrator to confirm that no earlier PUT or multipart completion for the call can still finish. An empty listing, a successful delete, or a Finchvox restart does not establish this. Leave cleanup pending if the provider cannot confirm it.
+
+After confirmation, stop Finchvox. Use the same configuration and credentials as the server, including any environment overrides. Run the following offline for the deleted session ID:
+
+```python
+from pathlib import Path
+from finchvox.config import resolve_config
+from finchvox.duckdb_capture import DuckDBCapture
+
+config, _ = resolve_config(Path("finchvox.yaml"))
+capture = DuckDBCapture(config.server.data_dir, recording_settings=config.recording_store)
+try:
+    complete = capture.confirm_deleted_recording_writes_settled("old-booking")
+    print("Cleanup complete" if complete else "Cleanup still pending")
+finally:
+    capture.close()
+```
+
+Finchvox rejects a session ID that has no deletion record. The operation retries storage deletion before reporting completion and does not restore replay. Restart Finchvox and repeat the `DELETE` request to verify it returns `204`.
+
 ## Start with a clean data directory
 
-If you ran an earlier development build, pass a new directory, for example `finchvox start --data-dir ./.finchvox-duckdb`. Use **Import session** to bring in a ZIP you want to keep. Starting Finchvox does not scan old session folders or upgrade trial databases.
+If you ran an earlier development build, pass a new directory, for example `finchvox start --data-dir ./.finchvox-duckdb`. This also applies to earlier DuckDB builds that did not record every recording write: Finchvox refuses to open those databases rather than leave old audio outside cleanup. Export the sessions you want to keep as ZIPs in the previous build, then use **Import session** in the new build. Finchvox does not automatically migrate older trial databases or scan old session folders.
 
 ## Back up the data directory
 
-The database and the audio it references live under the same data directory:
+The database and the audio it references are backed up together:
 
 ```text
 Finchvox data directory/
-|-- evidence.duckdb   Call data and analysis
-|-- recordings/       Finished audio
-`-- ...               Pending and staging files
+|-- evidence.duckdb        Call data and analysis
+|-- recording-store.json   Which recording store this database owns (no secrets)
+|-- recordings/            Finished audio, with local storage (the default)
+`-- ...                    Pending and staging files
 ```
 
-Stop Finchvox, then copy the entire data directory so the database and the files it references come from the same point in time. For a container, see the [Docker volume backup example](../../examples/docker/#back-up-or-move-sessions). Use a session ZIP when you only need one saved call. Keep backups and ZIPs private; both can contain call audio and transcripts.
+Stop Finchvox, then copy the entire data directory so the database and the files it references come from the same point in time. When recordings are in S3-compatible storage, `recordings/` is absent: back up the bucket and prefix as well, and keep `recording-store.json` with the database. For a container, see the [Docker volume backup example](../../examples/docker/#back-up-or-move-sessions). Use a session ZIP when you only need one saved call. Keep backups and ZIPs private; both can contain call audio and transcripts.
 
 ## Restore an older backup
 
 An older backup can contain calls deleted since it was made. Restore a copy of the backup into a separate directory and apply the latest deletion records before serving it. Keep those records separately from the older backup and check that they came from the same Finchvox store.
 
-With Finchvox installed, use this Python example to export deletion records from the current store and apply them to a copy of an older backup. Both directories must contain their respective `evidence.duckdb` files, and neither store can be open in a running server.
+For local disk, use this Python example to export deletion records from the current store and apply them to an older backup. Both directories must contain their respective `evidence.duckdb` files, and neither store can be open in a running server. Use a ledger exported by the current Finchvox version; it checks that the ledger belongs to the recording store.
 
 ```python
 from pathlib import Path
@@ -67,3 +92,34 @@ restored.close()
 ```
 
 Check the restored copy on your machine before sharing it. For example, after restoring a backup containing `old-booking`, verify that its trace and audio both return `404` and that it is absent from analysis. Open a call you kept and confirm its recording still plays and an exact trace link opens the expected step. If you cannot recover the latest deletion records, keep the older restore offline.
+
+### Restore S3 recordings into a separate prefix
+
+1. Copy the backed-up data directory to `restored/`. Copy the matching recording objects and both markers (`.finchvox-store` and `.finchvox-generation`) from the same backup into a new, isolated prefix, for example `finchvox-restore`. Keep the live prefix intact.
+2. Prepare `current.yaml` for the current store and `restored.yaml` with the restored data directory and isolated prefix. Keep both Finchvox servers stopped. With the storage credentials available, export and apply the deletion records offline:
+
+   ```python
+   from pathlib import Path
+   from finchvox.config import resolve_config
+   from finchvox.duckdb_capture import DuckDBCapture
+
+   ledger = Path("latest-deletions.json")
+   current, _ = resolve_config(Path("current.yaml"))
+   restored, _ = resolve_config(Path("restored.yaml"))
+
+   source = DuckDBCapture(current.server.data_dir, recording_settings=current.recording_store)
+   try:
+       source.write_deletion_ledger(ledger)
+   finally:
+       source.close()
+
+   target = DuckDBCapture(
+       restored.server.data_dir, recording_settings=restored.recording_store, isolated_restore=True,
+   )
+   try:
+       target.apply_deletion_ledger(ledger)
+   finally:
+       target.close()
+   ```
+
+3. Start only the restored copy on loopback with `finchvox start --config restored.yaml`. Verify that a deleted call is absent from replay and analysis, that its objects are gone from the isolated prefix, and that a retained call still plays. Check a retained recording's checksum against the backup before using the restored copy.

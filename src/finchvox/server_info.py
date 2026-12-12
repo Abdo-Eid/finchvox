@@ -1,6 +1,6 @@
 """What the settings page shows about the running server.
 
-These values are fixed when Finchvox starts (command-line flags or compose.yaml),
+These values are fixed when Finchvox resolves its startup configuration,
 so the settings page only displays them. They are deliberately not editable
 from the browser: Finchvox has no login, so a write endpoint could be called by
 any website the user visits.

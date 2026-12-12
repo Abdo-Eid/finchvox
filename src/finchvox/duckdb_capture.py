@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import re
 import shutil
 import tempfile
 import time
@@ -13,6 +12,7 @@ from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from threading import Lock
+from uuid import uuid4
 
 import duckdb
 from google.protobuf.json_format import SerializeToJsonError
@@ -31,34 +31,69 @@ from finchvox.audio_utils import (
 )
 from finchvox.call_catalog import CallMatchConflict, TraceKey
 from finchvox.collector.audio_handler import recording_start
-from finchvox.collector.config import FINALIZED_AUDIO_EXTENSIONS, get_sessions_base_dir
+from finchvox.collector.config import get_sessions_base_dir
 from finchvox.collector.livekit_recording import (
     PENDING_DIRECTORY,
     pending_recording_key,
 )
 from finchvox.collector.livekit_reports import livekit_job_id, livekit_report_job_id
 from finchvox.collector.otlp_records import ExportUnavailable, log_record, span_record
+from finchvox.config import RecordingStoreSettings
 from finchvox.duckdb_analysis import DuckDBAnalysis
 from finchvox.duckdb_catalog import DuckDBCallCatalog
 from finchvox.duckdb_documents import DuckDBDocumentStore
 from finchvox.duckdb_spans import DuckDBSpanStore, StoredSpan
 from finchvox.livekit_report import timestamp_to_unix_nano
+from finchvox.recording_store import (
+    RecordingStore,
+    RecordingStoreMismatch,
+    bind_recording_store,
+)
 from finchvox.session import SAFE_SESSION_ID, Session
 from finchvox.session_lock import session_write_lock
 from finchvox.trace_fields import timestamp_nano
 
 DEPLOYMENT = "local"
-_ARTIFACT_DIGEST = re.compile(r"[0-9a-f]{64}")
+_recording_locks = tuple(Lock() for _ in range(64))
+
+
+def _recording_lock(trace_id: str):
+    return _recording_locks[hash(trace_id.casefold()) % len(_recording_locks)]
 
 
 class DuckDBCapture:
-    def __init__(self, data_dir: Path):
+    def __init__(
+        self, data_dir: Path, store: RecordingStore | None = None, *,
+        isolated_restore=False, recording_settings: RecordingStoreSettings | None = None,
+    ):
         data_dir.mkdir(parents=True, exist_ok=True)
         self.chunk_dir = data_dir / "pipecat"
         self.artifact_dir = data_dir / "recordings"
         self.staging_dir = data_dir / "recording-staging"
         self.pending_dir = data_dir / PENDING_DIRECTORY
-        self.db = duckdb.connect(data_dir / "evidence.duckdb")
+        database = data_dir / "evidence.duckdb"
+        self.db = duckdb.connect(database)
+        try:
+            existing = self._check_recording_schema()
+            if store is None and recording_settings is not None:
+                if recording_settings.backend == "s3":
+                    store = RecordingStore.s3(
+                        **recording_settings.s3.model_dump(),
+                        stream_min_chunk_kib=recording_settings.stream_min_chunk_kib,
+                    )
+                else:
+                    store = RecordingStore.local(
+                        self.artifact_dir, stream_min_chunk_kib=recording_settings.stream_min_chunk_kib,
+                    )
+            self.store = bind_recording_store(
+                data_dir, store or RecordingStore.local(self.artifact_dir), existing=existing,
+                isolated_restore=isolated_restore,
+            )
+            if self.store.local_root is None:
+                self._verify_store_generation()
+        except BaseException:
+            self.db.close()
+            raise
         self.lock = Lock()
         self.write_timing: Callable[[float, float, float], None] | None = None
         self.catalog = DuckDBCallCatalog(self.db)
@@ -66,6 +101,7 @@ class DuckDBCapture:
         self.documents = DuckDBDocumentStore(self.db)
         self.analysis = DuckDBAnalysis(self.db)
         self.db.execute("""
+            BEGIN TRANSACTION;
             CREATE TABLE IF NOT EXISTS raw_logs (
                 trace_id VARCHAR, identity VARCHAR PRIMARY KEY, payload JSON NOT NULL, pending_job_id VARCHAR
             );
@@ -74,7 +110,11 @@ class DuckDBCapture:
                 PRIMARY KEY (signal, digest)
             );
             CREATE TABLE IF NOT EXISTS recording_refs (
-                trace_id VARCHAR PRIMARY KEY, artifact VARCHAR, playback_start BIGINT
+                trace_id VARCHAR PRIMARY KEY, artifact VARCHAR, playback_start BIGINT, size_bytes BIGINT
+            );
+            CREATE TABLE IF NOT EXISTS recording_writes (
+                trace_id VARCHAR, artifact VARCHAR, uncertain BOOLEAN NOT NULL,
+                PRIMARY KEY (trace_id, artifact)
             );
             CREATE TABLE IF NOT EXISTS recording_receipts (
                 trace_id VARCHAR, digest VARCHAR, PRIMARY KEY (trace_id, digest)
@@ -83,8 +123,49 @@ class DuckDBCapture:
                 trace_id VARCHAR PRIMARY KEY, session_id VARCHAR, call_id VARCHAR, purged BOOLEAN
             );
             CREATE TABLE IF NOT EXISTS deleted_jobs (job_id VARCHAR PRIMARY KEY, call_id VARCHAR);
-            CREATE TABLE IF NOT EXISTS pending_trace_jobs (trace_id VARCHAR PRIMARY KEY, job_id VARCHAR)
+            CREATE TABLE IF NOT EXISTS pending_trace_jobs (trace_id VARCHAR PRIMARY KEY, job_id VARCHAR);
+            COMMIT;
         """)
+
+    def _check_recording_schema(self) -> bool:
+        tables = {name for (name,) in self.db.execute("""
+            SELECT table_name FROM information_schema.tables
+            WHERE table_schema = 'main' AND table_name IN ('recording_refs', 'recording_writes')
+        """).fetchall()}
+        if "recording_refs" not in tables:
+            return False
+        has_size = self.db.execute("""
+            SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'main'
+                           AND table_name = 'recording_refs' AND column_name = 'size_bytes')
+        """).fetchone()[0]
+        if "recording_writes" not in tables or not has_size or self.db.execute("""
+            SELECT EXISTS (SELECT 1 FROM recording_refs r WHERE r.artifact IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM recording_writes w WHERE w.trace_id = r.trace_id AND w.artifact = r.artifact
+            ))
+        """).fetchone()[0]:
+            raise RecordingStoreMismatch(
+                "This database predates complete recording write tracking. Start with a clean data directory. "
+                "To keep saved sessions, export ZIPs with the previous build and import them into the new one."
+            )
+        return True
+
+    def _verify_store_generation(self) -> None:
+        """Fence older offline backups before any cleanup or listener starts."""
+        self.db.execute("CREATE TABLE IF NOT EXISTS recording_generation (current_id VARCHAR, next_id VARCHAR)")
+        remote, remote_etag = self.store.generation()
+        row = self.db.execute("SELECT current_id, next_id FROM recording_generation").fetchone()
+        current, pending = row if row else (None, None)
+        if remote != current and (pending is None or remote != pending):
+            raise RecordingStoreMismatch("This database snapshot does not match the S3 recording generation")
+        if pending is None:
+            pending = uuid4().hex
+            if row is None:
+                self.db.execute("INSERT INTO recording_generation VALUES (?, ?)", [current, pending])
+            else:
+                self.db.execute("UPDATE recording_generation SET next_id = ?", [pending])
+        if remote != pending:
+            self.store.set_generation(pending, remote_etag)
+        self.db.execute("UPDATE recording_generation SET current_id = ?, next_id = NULL", [pending])
 
     @contextmanager
     def write(self):
@@ -115,18 +196,47 @@ class DuckDBCapture:
 
     def recover_artifacts(self) -> None:
         """Finish deletion and clear unused recording versions before starting HTTP."""
-        self.purge_deleted()
-        with self.read() as db:
-            referenced = set(db.execute("SELECT trace_id, artifact FROM recording_refs").fetchall())
-        for path in self.artifact_dir.glob("*/*"):
-            managed = path.name.startswith(".recording-") or (
-                path.suffix in FINALIZED_AUDIO_EXTENSIONS and _ARTIFACT_DIGEST.fullmatch(path.stem)
-            )
-            if managed and path.is_file() and (path.parent.name, path.name) not in referenced:
-                path.unlink(missing_ok=True)
+        self.reconcile_recordings()
         for path in self.staging_dir.glob(".audio-*"):
             if path.is_file():
                 path.unlink(missing_ok=True)
+
+    def reconcile_recordings(self) -> None:
+        self.purge_deleted()
+        with self.read() as db:
+            traces = db.execute("""
+                SELECT DISTINCT w.trace_id FROM recording_writes w
+                WHERE NOT EXISTS (SELECT 1 FROM recording_refs r
+                    WHERE r.trace_id = w.trace_id AND r.artifact = w.artifact)
+                  AND NOT EXISTS (SELECT 1 FROM deleted_traces d WHERE d.trace_id = w.trace_id)
+            """).fetchall()
+        for (trace_id,) in traces:
+            with _recording_lock(trace_id):
+                self._reconcile_trace_recordings(trace_id)
+
+    def _reconcile_trace_recordings(self, trace_id: str) -> bool:
+        """Caller owns the trace's lifecycle lock. Return whether cleanup is settled."""
+        with self.read() as db:
+            pending = db.execute("""
+                SELECT w.artifact, w.uncertain FROM recording_writes w
+                WHERE w.trace_id = ? AND NOT EXISTS (SELECT 1 FROM recording_refs r
+                    WHERE r.trace_id = w.trace_id AND r.artifact = w.artifact)
+            """, [trace_id]).fetchall()
+        settled = True
+        for name, uncertain in pending:
+            try:
+                self.store.delete(self._recording_key(trace_id, name))
+            except OSError:
+                logger.exception("Could not clean up a recording")
+                settled = False
+                continue
+            if uncertain and self.store.local_root is None:
+                # An absent object does not prove a remote PUT cannot finish later.
+                settled = False
+                continue
+            with self.write():
+                self.db.execute("DELETE FROM recording_writes WHERE trace_id = ? AND artifact = ?", [trace_id, name])
+        return settled
 
     def _receipt(self, signal: str, digest: str) -> int | None:
         row = self.db.execute(
@@ -368,14 +478,16 @@ class DuckDBCapture:
     def store_recording(self, trace_id: str, audio: Path) -> None:
         name = self._artifact_name(audio)
         trace = TraceKey(DEPLOYMENT, trace_id)
-        with self.write():
-            if self._retired(trace_id):
-                raise FileNotFoundError(trace_id)
-            report = self.documents.current(trace, "report")
-            # This SDK endpoint only carries audio. A retry of the same bytes
-            # must not pin them to a later report or replace newer audio.
-            self._publish_audio(trace_id, audio, name, f"sdk:{name}",
-                                _report_start(report.payload if report else None))
+        digest = f"sdk:{name}"
+        with _recording_lock(trace_id):
+            size = self._stage_recording(trace_id, name, audio, digest)
+            if size is None:
+                return
+            with self.write():
+                if self._retired(trace_id):
+                    raise FileNotFoundError(trace_id)
+                report = self.documents.current(trace, "report")
+                self._publish_audio(trace_id, name, digest, _report_start(report.payload if report else None), size)
 
     def publish_recording(self, pending: Path, trace_id: str, report: dict) -> None:
         trace = TraceKey(DEPLOYMENT, trace_id)
@@ -383,14 +495,21 @@ class DuckDBCapture:
         name = self._artifact_name(audio) if audio is not None else None
         digest = _digest([report, name])
         try:
-            with self.write():
-                if self._retired(trace_id, report["job_id"]):
-                    return
-                if self._resolve_job(self.db, report["job_id"]) != trace_id:
-                    raise OSError("Recording target changed before publication")
-                if audio is not None:
-                    self._publish_audio(trace_id, audio, name, digest, _report_start(report))
-                self._publish_report(trace, report)
+            with _recording_lock(trace_id):
+                try:
+                    size = self._stage_recording(trace_id, name, audio, digest) if audio is not None else None
+                except FileNotFoundError:
+                    if self.trace_deleted(trace_id):
+                        return
+                    raise
+                with self.write():
+                    if self._retired(trace_id, report["job_id"]):
+                        return
+                    if self._resolve_job(self.db, report["job_id"]) != trace_id:
+                        raise OSError("Recording target changed before publication")
+                    if size is not None:
+                        self._publish_audio(trace_id, name, digest, _report_start(report), size)
+                    self._publish_report(trace, report)
         except duckdb.Error as error:
             raise OSError("Could not commit pending LiveKit recording") from error
 
@@ -399,35 +518,42 @@ class DuckDBCapture:
         with audio.open("rb") as source:
             return f"{hashlib.file_digest(source, 'sha256').hexdigest()}{audio.suffix}"
 
-    def _publish_audio(self, trace_id: str, audio: Path, name: str, digest: str, start: int | None) -> None:
-        if not self.db.execute("SELECT 1 FROM recording_receipts WHERE trace_id = ? AND digest = ?",
-                               [trace_id, digest]).fetchone():
-            self._write_artifact(audio, self.artifact_dir / trace_id / name)
-            self.db.execute("""
-                INSERT INTO recording_refs VALUES (?, ?, ?)
-                ON CONFLICT (trace_id) DO UPDATE
-                SET artifact = excluded.artifact, playback_start = excluded.playback_start
-            """, [trace_id, name, start])
-            self.db.execute("INSERT INTO recording_receipts VALUES (?, ?)", [trace_id, digest])
-
     @staticmethod
-    def _write_artifact(source: Path, destination: Path) -> None:
-        if destination.exists():
-            return
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        # Close the writable handle before replacing the file on Windows.
-        staged = tempfile.NamedTemporaryFile(  # noqa: SIM115 - close before replacing on Windows
-            dir=destination.parent, prefix=".recording-", delete=False,
-        )
-        temp_path = Path(staged.name)
-        try:
-            with staged, source.open("rb") as audio:
-                shutil.copyfileobj(audio, staged)
-                staged.flush()
-                os.fsync(staged.fileno())
-            temp_path.replace(destination)
-        finally:
-            temp_path.unlink(missing_ok=True)
+    def _recording_key(trace_id: str, name: str) -> str:
+        return f"{trace_id}/{name}"
+
+    def _stage_recording(self, trace_id: str, name: str, audio: Path, digest: str | None) -> int | None:
+        """Journal the write before starting I/O, under the trace lifecycle lock."""
+        with self.write():
+            if self._retired(trace_id):
+                raise FileNotFoundError(trace_id)
+            if digest is not None and self.db.execute(
+                "SELECT 1 FROM recording_receipts WHERE trace_id = ? AND digest = ?", [trace_id, digest],
+            ).fetchone():
+                return None
+            prior = self.db.execute(
+                "SELECT uncertain FROM recording_writes WHERE trace_id = ? AND artifact = ?", [trace_id, name],
+            ).fetchone()
+            self.db.execute("""
+                INSERT INTO recording_writes VALUES (?, ?, TRUE)
+                ON CONFLICT (trace_id, artifact) DO UPDATE SET uncertain = TRUE
+            """, [trace_id, name])
+        self.store.put(self._recording_key(trace_id, name), audio)
+        with self.write():
+            if not prior or not prior[0]:
+                self.db.execute(
+                    "UPDATE recording_writes SET uncertain = FALSE WHERE trace_id = ? AND artifact = ?",
+                    [trace_id, name],
+                )
+        return audio.stat().st_size
+
+    def _publish_audio(self, trace_id: str, name: str, digest: str, start: int | None, size: int) -> None:
+        self.db.execute("""
+            INSERT INTO recording_refs VALUES (?, ?, ?, ?)
+            ON CONFLICT (trace_id) DO UPDATE
+            SET artifact = excluded.artifact, playback_start = excluded.playback_start, size_bytes = excluded.size_bytes
+        """, [trace_id, name, start, size])
+        self.db.execute("INSERT INTO recording_receipts VALUES (?, ?) ON CONFLICT DO NOTHING", [trace_id, digest])
 
     def import_archive(self, session: Session) -> None:
         """Publish an explicitly uploaded session ZIP."""
@@ -458,42 +584,53 @@ class DuckDBCapture:
             raise ValueError("Archive contains an unreadable audio chunk") from error
         audio = audio or merged
         try:
-            with self.write():
-                if self._retired(trace_id, job) or self.db.execute(
-                    "SELECT 1 FROM deleted_traces WHERE session_id = ?", [session.session_id],
-                ).fetchone():
-                    raise ValueError("Cannot import a deleted call")
-                known = self.catalog.replay_trace(DEPLOYMENT, session.session_id)
-                if known is not None:
-                    if known != trace:
-                        raise ValueError("Archive trace does not match the saved session")
-                    self._remove_trace_evidence(trace_id)
-                if job:
-                    link = self.catalog.register_conversation(trace, job_id=job, session_id=session.session_id)
-                else:
-                    link = self.catalog.register_trace(trace, session_id=session.session_id)
-                result = self.spans.append(trace, spans)
-                if result.conflicts or result.rejected:
-                    raise ValueError("Archive conflicts with stored spans or has invalid span records")
-                if logs:
-                    self._import_logs(trace_id, logs)
-                if exceptions:
-                    self.documents.append(trace, "exceptions", exceptions)
-                if session.has_report:
-                    self.documents.append(trace, "report", report)
-                if session.has_environment:
-                    self.documents.append(trace, "environment", session.read_environment())
-                if audio is not None:
-                    name = self._artifact_name(audio)
-                    self._publish_audio(trace_id, audio, name, _digest(["archive", name, start]),
-                                        timestamp_nano(start))
-                self._refresh(trace, link.session_id)
-                if job:
-                    self._link_pending(job)
-                self.analysis.advance()
+            with _recording_lock(trace_id):
+                name = self._artifact_name(audio) if audio is not None else None
+                try:
+                    size = self._stage_recording(trace_id, name, audio, None) if audio is not None else None
+                except FileNotFoundError:
+                    if self.trace_deleted(trace_id):
+                        raise ValueError("Cannot import a deleted call") from None
+                    raise
+                self._commit_archive(session, trace, spans, job, name, size, start, logs, exceptions, report)
         finally:
             if merged is not None:
                 merged.unlink(missing_ok=True)
+
+    def _commit_archive(self, session, trace, spans, job, name, size, start, logs, exceptions, report):
+        trace_id = trace.trace_id
+        with self.write():
+            if self._retired(trace_id, job) or self.db.execute(
+                "SELECT 1 FROM deleted_traces WHERE session_id = ?", [session.session_id],
+            ).fetchone():
+                raise ValueError("Cannot import a deleted call")
+            known = self.catalog.replay_trace(DEPLOYMENT, session.session_id)
+            if known is not None:
+                if known != trace:
+                    raise ValueError("Archive trace does not match the saved session")
+                self._remove_trace_evidence(trace_id, keep_recording_receipts=True)
+            if job:
+                link = self.catalog.register_conversation(trace, job_id=job, session_id=session.session_id)
+            else:
+                link = self.catalog.register_trace(trace, session_id=session.session_id)
+            result = self.spans.append(trace, spans)
+            if result.conflicts or result.rejected:
+                raise ValueError("Archive conflicts with stored spans or has invalid span records")
+            if logs:
+                self._import_logs(trace_id, logs)
+            if exceptions:
+                self.documents.append(trace, "exceptions", exceptions)
+            if session.has_report:
+                self.documents.append(trace, "report", report)
+            if session.has_environment:
+                self.documents.append(trace, "environment", session.read_environment())
+            if size is not None:
+                self._publish_audio(trace_id, name, _digest(["archive", name, start]),
+                                    timestamp_nano(start), size)
+            self._refresh(trace, link.session_id)
+            if job:
+                self._link_pending(job)
+            self.analysis.advance()
 
     def _import_logs(self, trace_id: str, logs: list[dict]) -> None:
         rows = [
@@ -505,7 +642,8 @@ class DuckDBCapture:
             SELECT ?, unnest(?::STRUCT(identity VARCHAR, payload JSON)[], recursive := true)
         """, [trace_id, rows])
 
-    def delete(self, session_id: str) -> None:
+    def delete(self, session_id: str) -> bool:
+        """Hide the call and return whether its recording cleanup is complete."""
         with self.write():
             call = self.db.execute(
                 "SELECT call_id FROM call_traces WHERE deployment_key = ? AND session_id = ?",
@@ -513,7 +651,7 @@ class DuckDBCapture:
             ).fetchone()
             if call is None:
                 pending = self.db.execute(
-                    "SELECT call_id FROM deleted_traces WHERE session_id = ? AND NOT purged", [session_id],
+                    "SELECT call_id FROM deleted_traces WHERE session_id = ?", [session_id],
                 ).fetchone()
                 if pending is None:
                     raise FileNotFoundError(session_id)
@@ -521,6 +659,25 @@ class DuckDBCapture:
             else:
                 self._hide_call(call[0])
         self.purge_deleted(call[0])
+        with self.read() as db:
+            return db.execute(
+                "SELECT NOT EXISTS (SELECT 1 FROM deleted_traces WHERE call_id = ? AND NOT purged)",
+                [call[0]],
+            ).fetchone()[0]
+
+    def confirm_deleted_recording_writes_settled(self, session_id: str) -> bool:
+        """Offline only: operator has verified the provider cannot finish any earlier PUT."""
+        with self.write():
+            row = self.db.execute(
+                "SELECT call_id FROM deleted_traces WHERE session_id = ?", [session_id],
+            ).fetchone()
+            if row is None:
+                raise FileNotFoundError(session_id)
+            self.db.execute("""
+                UPDATE recording_writes SET uncertain = FALSE
+                WHERE trace_id IN (SELECT trace_id FROM deleted_traces WHERE call_id = ?)
+            """, row)
+        return self.delete(session_id)
 
     def _hide_call(self, call_id: str) -> None:
         rows = self.db.execute("""
@@ -537,10 +694,12 @@ class DuckDBCapture:
         self.db.execute("DELETE FROM call_traces WHERE deployment_key = ? AND call_id = ?", [DEPLOYMENT, call_id])
         self.analysis.advance()
 
-    def _remove_trace_evidence(self, trace_id: str) -> None:
+    def _remove_trace_evidence(self, trace_id: str, *, keep_recording_receipts: bool = False) -> None:
+        if not keep_recording_receipts:
+            self.db.execute("DELETE FROM recording_receipts WHERE trace_id = ?", [trace_id])
         for table in (
             "raw_spans", "raw_logs", "document_revisions", "recording_refs",
-            "recording_receipts", "pending_trace_jobs",
+            "pending_trace_jobs",
         ):
             self.db.execute(f"DELETE FROM {table} WHERE trace_id = ?", [trace_id])
 
@@ -548,7 +707,8 @@ class DuckDBCapture:
         """Export tombstones separately from the older backup they protect."""
         with self.read() as db:
             ledger = {
-                "version": 1,
+                "version": 2,
+                "store_id": self.store.store_id,
                 "traces": db.execute("SELECT trace_id, session_id, call_id FROM deleted_traces").fetchall(),
                 "jobs": db.execute("SELECT job_id, call_id FROM deleted_jobs").fetchall(),
             }
@@ -568,8 +728,10 @@ class DuckDBCapture:
     def apply_deletion_ledger(self, source: Path) -> None:
         """Apply the latest exported ledger to an isolated restore before serving."""
         ledger = json.loads(source.read_text(encoding="utf-8"))
-        if ledger.get("version") != 1:
+        if ledger.get("version") != 2:
             raise ValueError("Unrecognized deletion ledger version")
+        if ledger.get("store_id") != self.store.store_id:
+            raise ValueError("Deletion ledger belongs to a different recording store")
         traces = ledger["traces"]
         jobs = ledger["jobs"]
         if any(not all(isinstance(value, str) and SAFE_SESSION_ID.fullmatch(value) for value in row)
@@ -617,15 +779,25 @@ class DuckDBCapture:
             pending = self.pending_dir / pending_recording_key(job_id)
             with session_write_lock(pending), suppress(FileNotFoundError):
                 shutil.rmtree(pending)
+        purged_traces = []
         for (trace_id,) in traces:
-            with suppress(FileNotFoundError):
-                shutil.rmtree(self.artifact_dir / trace_id)
-            chunks = get_sessions_base_dir(self.chunk_dir) / trace_id
-            with session_write_lock(chunks), suppress(FileNotFoundError):
-                shutil.rmtree(chunks)
-        if traces:
+            with _recording_lock(trace_id):
+                settled = self._reconcile_trace_recordings(trace_id)
+                try:
+                    self.store.delete_prefix(f"{trace_id}/")
+                except OSError:
+                    logger.exception(f"Could not remove recordings for deleted trace {trace_id}")
+                    continue
+                chunks = get_sessions_base_dir(self.chunk_dir) / trace_id
+                with session_write_lock(chunks), suppress(FileNotFoundError):
+                    shutil.rmtree(chunks)
+                if settled:
+                    purged_traces.append((trace_id,))
+        if purged_traces:
             with self.write():
-                self.db.executemany("UPDATE deleted_traces SET purged = TRUE WHERE trace_id = ?", traces)
+                self.db.executemany(
+                    "UPDATE deleted_traces SET purged = TRUE WHERE trace_id = ?", purged_traces,
+                )
 
 
 def _conversation(spans: list[StoredSpan]) -> bool:

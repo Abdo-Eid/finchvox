@@ -51,7 +51,9 @@ RUN useradd --uid "${UID}" --create-home --shell /usr/sbin/nologin finchvox \
 
 COPY --from=builder --chown=finchvox:finchvox /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH" \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    FINCHVOX_SERVER__HOST=0.0.0.0 \
+    FINCHVOX_SERVER__DATA_DIR=/data
 
 USER finchvox
 WORKDIR /data
@@ -62,6 +64,6 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/collector/health', timeout=4)"]
 
 # Started directly, not through `uv run`, so `docker stop` reaches the
-# server's own shutdown handler. --host 0.0.0.0 lets traffic in from outside
+# server's own shutdown handler. The bind address lets traffic in from outside
 # the container; compose.yaml keeps the published ports private to the host.
-CMD ["finchvox", "start", "--host", "0.0.0.0", "--data-dir", "/data"]
+CMD ["finchvox", "start"]

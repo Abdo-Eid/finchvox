@@ -92,6 +92,34 @@ Run `node --check` on each changed JavaScript file. For example:
 node --check ui/js/conversation.js
 ```
 
+### Run the recording suites against a real S3-compatible server
+
+The store, delivery and end-to-end suites use moto's HTTP server by default. To repeat the real-provider check, start Chainguard's MinIO package in Docker. This pins the image used in the [verified run](DEVELOPER_NOTES.md#recording-storage):
+
+```bash
+docker run --rm --name finchvox-minio-check -p 127.0.0.1:9000:9000 \
+  --tmpfs /data:rw,uid=65532,gid=65532 \
+  -e MINIO_ROOT_USER=finchvox-test -e MINIO_ROOT_PASSWORD=finchvox-local-test-only \
+  cgr.dev/chainguard/minio@sha256:1d62b9f15204c202bb495aab15a1ab9e07b436cb14a9b31fc2934efe36166bfe \
+  server /data --address :9000
+```
+
+Once the server logs its API address, open a second terminal and create a fresh scratch bucket using the test credentials. The endpoint, bucket and credentials are read from the environment:
+
+```bash
+export FVOX_TEST_S3_ENDPOINT=http://127.0.0.1:9000
+export FVOX_TEST_S3_BUCKET=recordings-test
+export FVOX_TEST_S3_ACCESS_KEY=finchvox-test
+export FVOX_TEST_S3_SECRET_KEY=finchvox-local-test-only
+export FVOX_TEST_S3_REGION=us-east-1
+uv run --locked --extra dev python -c "import os, boto3; boto3.client('s3', endpoint_url=os.environ['FVOX_TEST_S3_ENDPOINT'], aws_access_key_id=os.environ['FVOX_TEST_S3_ACCESS_KEY'], aws_secret_access_key=os.environ['FVOX_TEST_S3_SECRET_KEY'], region_name=os.environ['FVOX_TEST_S3_REGION']).create_bucket(Bucket=os.environ['FVOX_TEST_S3_BUCKET'])"
+uv run --locked --extra livekit --extra dev pytest -q \
+  tests/test_recording_store.py tests/test_recording_delivery.py \
+  tests/test_duckdb_livekit.py tests/test_config.py
+```
+
+Setting `FVOX_TEST_S3_ENDPOINT` selects the real-provider path and requires the bucket and credential variables; the region defaults to `us-east-1`. The tests require a bucket that has never had versioning enabled and write under isolated prefixes. Use synthetic audio only. Stop the container with `docker stop finchvox-minio-check` to discard the scratch data. Record the provider, outcome and date in [Developer Notes](DEVELOPER_NOTES.md#recording-storage).
+
 Browser-script tests (Node.js; no npm install required). `uv run pytest` runs these too, through `tests/test_browser_scripts.py`, and skips them when Node.js is not installed:
 
 ```bash

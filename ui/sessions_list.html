@@ -48,6 +48,11 @@
             </div>
         </section>
 
+        <p x-cloak x-show="new URLSearchParams(window.location.search).get('recording-cleanup') === 'pending'"
+           class="sessions-upload-card" role="status">
+            Session removed from replay. Recording cleanup is pending.
+        </p>
+
         <section x-cloak x-show="showUploadSection" x-transition class="sessions-upload-card">
             <div>
                 <div class="sessions-upload-title">Import a Finchvox session bundle</div>

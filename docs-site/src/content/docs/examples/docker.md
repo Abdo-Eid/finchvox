@@ -49,10 +49,23 @@ Put these values in the `.env` next to `compose.yaml`:
 |---|---|---|
 | `FINCHVOX_HTTP_PORT` | `3000` | Host port for the dashboard and HTTP uploads. |
 | `FINCHVOX_GRPC_PORT` | `4317` | Host port for Python trace and log export. |
-| `FINCHVOX_MAX_UPLOAD_MB` | `1024` | Largest session zip the UI accepts. |
 | `FINCHVOX_INSTALL_FFMPEG` | `false` | Set to `true` to compress Pipecat audio chunks into one Opus file. LiveKit finished recordings don't need ffmpeg. |
 
-Run `docker compose up -d` again to apply port or upload-limit changes; add `--build` for ffmpeg changes. These variables configure Compose, not the Finchvox CLI. For example, with `FINCHVOX_HTTP_PORT=3100`, a room agent on the host uses `LIVEKIT_OBSERVABILITY_URL=http://localhost:3100`; a Python agent on the host passes `http_endpoint="http://localhost:3100"` to `init_livekit()`. Other containers on the same Compose network still use `finchvox:3000`.
+Run `docker compose up -d` again to apply port changes; add `--build` for ffmpeg changes. These variables configure Docker. For example, with `FINCHVOX_HTTP_PORT=3100`, a room agent on the host uses `LIVEKIT_OBSERVABILITY_URL=http://localhost:3100`; a Python agent on the host passes `http_endpoint="http://localhost:3100"` to `init_livekit()`. Other containers on the same Compose network still use `finchvox:3000`.
+
+### Finchvox settings in Docker
+
+The image sets `FINCHVOX_SERVER__HOST=0.0.0.0` and `FINCHVOX_SERVER__DATA_DIR=/data` inside the container. These environment values override `server.host` and `server.data_dir` in a mounted YAML file. To change either value, override the container environment or pass the corresponding CLI flag. If you move the data directory, mount its volume at the new path. Compose passes through `FINCHVOX_COLLECTOR__MAX_UPLOAD_MB` if set in the Compose environment. For other [Finchvox settings](../../reference/settings/), put this in `compose.override.yaml` beside `compose.yaml`:
+
+```yaml
+services:
+  finchvox:
+    command: ["finchvox", "start", "--config", "/etc/finchvox/finchvox.yaml"]
+    volumes:
+      - ./finchvox.yaml:/etc/finchvox/finchvox.yaml:ro
+```
+
+Keep listener ports at their defaults inside the container. Changing them also requires changing the container side of the port mappings and, for HTTP, the image's health check. If you increase Finchvox's shutdown deadline, give Docker a longer stop timeout using Compose's `stop_grace_period` or `docker stop --timeout`. If using S3, make credentials available separately to the container; keep them out of the mounted YAML. If a recording volume is mounted separately at `/data/recordings`, include it in your backup.
 
 ### Back up or move sessions
 

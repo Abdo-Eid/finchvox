@@ -11,6 +11,7 @@ from finchvox.collector.config import get_sessions_base_dir
 from finchvox.duckdb_capture import DEPLOYMENT, DuckDBCapture
 from finchvox.duckdb_documents import DuckDBDocumentStore
 from finchvox.duckdb_spans import DuckDBSpanStore
+from finchvox.recording_store import Recording, recording_from_path
 from finchvox.session import Session
 from finchvox.session_repository import PaginatedSessions, paginate_sessions
 
@@ -65,7 +66,10 @@ class DuckDBSession(Session):
 
     def get_audio_size_bytes(self) -> int | None:
         if self._recording is not None:
-            return self._recording.stat().st_size
+            try:
+                return self._recording.size()
+            except FileNotFoundError:
+                return None
         if self._chunk_session is None:
             return None
         chunks = find_chunks(self._chunk_session.parent, self._chunk_session.name)
@@ -84,7 +88,10 @@ class DuckDBSession(Session):
                 if self.has_environment:
                     archive.writestr(f"{prefix}/environment_{prefix}.json", json.dumps(self.read_environment()))
                 if self._recording is not None:
-                    archive.write(self._recording, f"{prefix}/audio{self._recording.suffix}")
+                    with tempfile.TemporaryDirectory() as staging:
+                        audio = Path(staging) / f"audio{self._recording.suffix}"
+                        self._recording.save(audio)
+                        archive.write(audio, f"{prefix}/audio{self._recording.suffix}")
                     archive.writestr(f"{prefix}/recording_start.json", json.dumps(self.recording_start))
                 elif self._chunk_session is not None and (audio := self._chunk_session / "audio").is_dir():
                     for path in audio.glob("chunk_*"):
@@ -100,7 +107,6 @@ class DuckDBSession(Session):
 class DuckDBReplay:
     def __init__(self, capture: DuckDBCapture):
         self.capture = capture
-        self.sessions_base_dir = capture.artifact_dir
         self.chunk_sessions = get_sessions_base_dir(capture.chunk_dir)
 
     @staticmethod
@@ -129,9 +135,15 @@ class DuckDBReplay:
             DuckDBDocumentStore.current_from(db, trace, "report"),
             DuckDBDocumentStore.current_from(db, trace, "environment"),
             DuckDBDocumentStore.current_from(db, trace, "exceptions"),
-            self.sessions_base_dir / trace_id / artifact if artifact else find_finalized_audio(chunk_session),
+            self._recording(trace_id, artifact),
             start, chunk_session, load_metadata=load_metadata,
         )
+
+    def _recording(self, trace_id: str, artifact: str | None) -> Recording | None:
+        if artifact is not None:
+            return self.capture.store.recording(trace_id, artifact)
+        finalized = find_finalized_audio(self.chunk_sessions / trace_id)
+        return recording_from_path(finalized) if finalized is not None else None
 
     def open(self, session_id: str, *, load_metadata: bool = True) -> DuckDBSession | None:
         with self.capture.read() as db:
@@ -151,18 +163,13 @@ class DuckDBReplay:
             raise FileNotFoundError(session_id)
         return session.read_environment()
 
-    def finalized_recording(self, session_id: str) -> Path | None:
+    def finalized_recording(self, session_id: str) -> Recording | None:
         with self.capture.read() as db:
             row = self._published_trace(db, session_id)
         if row is None:
             return None
         trace_id, artifact, _ = row
-        if artifact is None:
-            return find_finalized_audio(self.chunk_sessions / trace_id)
-        recording = self.sessions_base_dir / trace_id / artifact
-        if not recording.is_file():
-            raise FileNotFoundError("The saved recording is missing from the artifact directory")
-        return recording
+        return self._recording(trace_id, artifact)
 
     def audio_chunks(self, session_id: str) -> list[tuple[int, Path]] | None:
         with self.capture.read() as db:
@@ -194,21 +201,22 @@ class DuckDBReplay:
                 WITH log_counts AS (
                     SELECT trace_id, count(*) AS log_count FROM raw_logs GROUP BY trace_id
                 )
-                SELECT c.trace_id, r.artifact, c.replay_summary, coalesce(l.log_count, 0)
+                SELECT c.trace_id, r.artifact, r.size_bytes, c.replay_summary, coalesce(l.log_count, 0)
                 FROM call_traces AS c
                 LEFT JOIN log_counts AS l USING (trace_id)
                 LEFT JOIN recording_refs AS r USING (trace_id)
                 WHERE c.deployment_key = ? AND c.replay_summary IS NOT NULL
             """, [DEPLOYMENT])
             while rows := db.fetchmany(64):
-                for trace_id, artifact, summary, log_count in rows:
+                for trace_id, artifact, size_bytes, summary, log_count in rows:
                     chunk_session = self.chunk_sessions / trace_id if has_chunks else None
-                    recording = self.sessions_base_dir / trace_id / artifact if artifact else None
-                    if recording is None and chunk_session is not None:
-                        recording = find_finalized_audio(chunk_session)
                     try:
-                        if recording is not None:
-                            audio_bytes = recording.stat().st_size
+                        if artifact is not None:
+                            audio_bytes = size_bytes
+                            if audio_bytes is None and self.capture.store.local_root is not None:
+                                audio_bytes = self.capture.store.recording(trace_id, artifact).size()
+                        elif chunk_session is not None and (finalized := find_finalized_audio(chunk_session)) is not None:
+                            audio_bytes = finalized.stat().st_size
                         elif chunk_session is not None:
                             chunks = find_chunks(self.chunk_sessions, trace_id)
                             audio_bytes = sum(path.stat().st_size for _, path in chunks) if chunks else None
@@ -223,8 +231,8 @@ class DuckDBReplay:
                     })
         return sorted(sessions, key=lambda session: (-(session["start_time"] or 0), session["session_id"]))
 
-    def delete(self, session_id: str) -> None:
-        self.capture.delete(session_id)
+    def delete(self, session_id: str) -> bool:
+        return self.capture.delete(session_id)
 
     def list_paginated(self, page: int = 1) -> PaginatedSessions:
         return paginate_sessions(self._load_all_sessions(), str(self.capture.artifact_dir.parent), page)

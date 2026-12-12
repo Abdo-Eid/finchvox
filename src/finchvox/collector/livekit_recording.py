@@ -24,6 +24,7 @@ from livekit.protocol.metrics import MetricsRecordingHeader
 from loguru import logger
 from starlette.concurrency import run_in_threadpool
 
+from finchvox.config import MaintenanceSettings
 from finchvox.session_lock import session_write_lock
 
 from .audio_handler import RecordingTooLargeError
@@ -34,9 +35,6 @@ from .config import (
 )
 from .livekit_reports import livekit_job_id
 
-PENDING_CHECK_SECONDS = 30
-PENDING_MAX_AGE_SECONDS = 24 * 60 * 60
-PENDING_MAX_RECORDINGS = 8
 PENDING_DIRECTORY = "pending-livekit-recordings"
 
 
@@ -116,10 +114,12 @@ class LiveKitRecordingReceiver:
         resolve_trace: Callable[[dict], str | None],
         publish_upload: Callable[[Path, str, dict], None],
         deleted_job: Callable[[str], bool],
+        maintenance: MaintenanceSettings,
     ):
         self._resolve_trace = resolve_trace
         self._publish = publish_upload
         self._deleted_job = deleted_job
+        self.maintenance = maintenance
         self.pending_dir = data_dir / PENDING_DIRECTORY
         self._enqueue_lock = asyncio.Lock()
         self._wake = asyncio.Event()
@@ -202,7 +202,7 @@ class LiveKitRecordingReceiver:
             destination = self.pending_dir / key
             if destination.exists():
                 return  # A retry must not replace a pending, acknowledged upload.
-            if len(await run_in_threadpool(self._pending)) >= PENDING_MAX_RECORDINGS:
+            if len(await run_in_threadpool(self._pending)) >= self.maintenance.pending_upload_limit:
                 raise PendingRecordingsFull("Too many LiveKit recordings are awaiting traces")
 
             staging = Path(
@@ -268,7 +268,7 @@ class LiveKitRecordingReceiver:
             except OSError:
                 logger.exception("Could not list pending LiveKit recordings")
             try:
-                await asyncio.wait_for(self._wake.wait(), timeout=PENDING_CHECK_SECONDS)
+                await asyncio.wait_for(self._wake.wait(), timeout=self.maintenance.pending_upload_check_seconds)
             except TimeoutError:
                 pass
 
@@ -296,7 +296,7 @@ class LiveKitRecordingReceiver:
             return
         trace_id = await run_in_threadpool(self._resolve_trace, report)
         if not trace_id:
-            if time.time() - path.stat().st_mtime >= PENDING_MAX_AGE_SECONDS:
+            if time.time() - path.stat().st_mtime >= self.maintenance.pending_upload_max_age_seconds:
                 logger.warning(
                     f"Expiring LiveKit recording without a matching trace: {report['job_id']!r}"
                 )

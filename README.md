@@ -36,6 +36,8 @@ Finchvox has no login, listens only on your machine by default, and doesn't send
 
 Start with the [development guide](docs/DEVELOPMENT.md) for setup, tests, and app UI work. The [docs-site guide](docs-site/README.md) explains how to edit and preview the documentation. Pipecat remains available as a [maintenance-only integration](docs-site/src/content/docs/reference/pipecat.md).
 
+See [server settings](docs-site/src/content/docs/reference/settings.md) for optional YAML configuration and S3-compatible recording storage. [Recording storage in Developer Notes](docs/DEVELOPER_NOTES.md#recording-storage) covers the storage design and verification.
+
 ## Upstream and license
 
 Finchvox continues the MIT-licensed [upstream project's](https://github.com/finchvox/finchvox) [`livekit-agents` branch](https://github.com/finchvox/finchvox/tree/livekit-agents) from `74f2f77`. It is independent of LiveKit and is not affiliated with or endorsed by it. The `finchvox` package on PyPI belongs to the upstream project; use the documented [Git installation](docs-site/src/content/docs/start/install.md#without-docker) for this version.

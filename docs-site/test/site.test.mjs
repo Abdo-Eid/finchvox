@@ -109,7 +109,7 @@ test('the site covers LiveKit uploads and Docker operations beyond the quickstar
 
   const docker = await getPage('examples/docker/');
   for (const detail of [
-    'FINCHVOX_MAX_UPLOAD_MB',
+    'FINCHVOX_COLLECTOR__MAX_UPLOAD_MB',
     'FINCHVOX_INSTALL_FFMPEG',
     'id="notes-for-windows"',
     'id="back-up-or-move-sessions"',

@@ -18,6 +18,7 @@ from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
 from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span
 
 from finchvox.collector import livekit_recording
+from finchvox.config import FinchvoxConfig, MaintenanceSettings
 from finchvox.server import UnifiedServer
 
 TRACE_ID = "0123456789abcdef0123456789abcdef"
@@ -33,9 +34,9 @@ CHAT = {
 
 
 @pytest.fixture
-def server(tmp_path, monkeypatch):
-    monkeypatch.setattr(livekit_recording, "PENDING_CHECK_SECONDS", 0.05)
-    unified = UnifiedServer(data_dir=tmp_path)
+def server(tmp_path):
+    config = FinchvoxConfig(maintenance=MaintenanceSettings(pending_upload_check_seconds=1))
+    unified = UnifiedServer(data_dir=tmp_path, config=config)
     with TestClient(unified.app) as client:
         yield unified, client
 
@@ -124,15 +125,15 @@ def test_redirected_replacement_keeps_the_start_until_audio_is_published(server,
     assert client.post(f"/collector/livekit/{TRACE_ID}/audio", files={"audio": ("a.ogg", b"original")}).is_success
     attempted = Event()
     retry_allowed = Event()
-    publish = unified.capture._write_artifact
+    publish = unified.capture.store.put
 
-    def replace(staged, destination):
+    def replace(key, staged):
         if not retry_allowed.is_set():
             attempted.set()
             raise PermissionError("recording is in use")
-        publish(staged, destination)
+        publish(key, staged)
 
-    monkeypatch.setattr(unified.capture, "_write_artifact", replace)
+    monkeypatch.setattr(unified.capture.store, "put", replace)
     trace = f"/api/sessions/{TRACE_ID}/trace"
     assert upload(client, header_bytes=header(audio_start=105)).status_code == 202
     assert attempted.wait(timeout=3)
@@ -218,15 +219,15 @@ def test_audio_status_distinguishes_missing_pending_retrying_and_attached(server
 
     attempted = Event()
     retry_allowed = Event()
-    publish = unified.capture._write_artifact
+    publish = unified.capture.store.put
 
-    def replace(staged, destination):
+    def replace(key, staged):
         if not retry_allowed.is_set():
             attempted.set()
             raise PermissionError("recording is in use")
-        publish(staged, destination)
+        publish(key, staged)
 
-    monkeypatch.setattr(unified.capture, "_write_artifact", replace)
+    monkeypatch.setattr(unified.capture.store, "put", replace)
     write_span(unified)
     assert attempted.wait(timeout=3)
     deadline = time.monotonic() + 3
@@ -265,8 +266,7 @@ def test_a_malformed_report_is_rejected_without_stopping_attachment(server):
     assert client.get(audio_url()).content == AUDIO
 
 
-def test_a_bad_queued_report_does_not_stop_attachment_after_restart(tmp_path, monkeypatch):
-    monkeypatch.setattr(livekit_recording, "PENDING_CHECK_SECONDS", 0.05)
+def test_a_bad_queued_report_does_not_stop_attachment_after_restart(tmp_path):
     unified = UnifiedServer(data_dir=tmp_path)
     bad_job = "AJ_bad_report"
     bad_upload = unified.recordings.pending_dir / livekit_recording.pending_recording_key(bad_job)
@@ -312,8 +312,7 @@ def test_same_room_is_not_a_match_for_a_different_job(server):
     assert read_report(client, OTHER_TRACE_ID) == earlier_report
 
 
-def test_staged_recording_survives_restart(tmp_path, monkeypatch):
-    monkeypatch.setattr(livekit_recording, "PENDING_CHECK_SECONDS", 0.05)
+def test_staged_recording_survives_restart(tmp_path):
     with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
         assert upload(client).status_code == 202
 
@@ -323,9 +322,9 @@ def test_staged_recording_survives_restart(tmp_path, monkeypatch):
         wait_for_report(client)
 
 
-def test_duplicate_upload_does_not_consume_another_pending_slot(server, monkeypatch):
-    monkeypatch.setattr(livekit_recording, "PENDING_MAX_RECORDINGS", 1)
+def test_duplicate_upload_does_not_consume_another_pending_slot(server):
     unified, client = server
+    unified.recordings.maintenance = MaintenanceSettings(pending_upload_limit=1)
     assert upload(client).status_code == 202
     assert upload(client, audio=False).status_code == 202
     assert upload(client, header_bytes=header("AJ_second")).status_code == 507
@@ -342,9 +341,9 @@ def test_failed_upload_does_not_leave_a_pending_recording(server, monkeypatch):
     assert list(pending.iterdir()) == []
 
 
-def test_unmatched_upload_expires(server, monkeypatch):
-    monkeypatch.setattr(livekit_recording, "PENDING_MAX_AGE_SECONDS", 0)
+def test_unmatched_upload_expires(server):
     unified, client = server
+    unified.recordings.maintenance = MaintenanceSettings().model_copy(update={"pending_upload_max_age_seconds": 0})
     assert upload(client).status_code == 202
     pending = unified.data_dir / livekit_recording.PENDING_DIRECTORY
     deadline = time.monotonic() + 3

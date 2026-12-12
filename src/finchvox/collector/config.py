@@ -1,9 +1,8 @@
 from pathlib import Path
 
-GRPC_PORT = 4317
+from finchvox.config import BYTES_PER_MIB, CollectorSettings, ServerSettings
+
 LOG_BATCH_DIRECTORY = "log-batches"
-HTTP_PORT = 3000
-MAX_WORKERS = 10
 
 LOG_LEVEL = "INFO"
 
@@ -20,7 +19,7 @@ ALLOWED_FINAL_AUDIO_FORMATS = {
     ".m4a",
 }
 
-BYTES_PER_MB = 1024 * 1024
+BYTES_PER_MB = BYTES_PER_MIB
 
 # An audio upload's request body also holds form boundaries and metadata (which
 # Starlette caps at 1 MB per field), so its limit allows this much beyond the file.
@@ -36,8 +35,7 @@ MAX_OTLP_BYTES = 64 * BYTES_PER_MB
 
 # Largest session zip accepted by the UI upload. Change it at startup with
 # `finchvox start --max-upload-mb N`; the two limits below scale with it.
-DEFAULT_MAX_UPLOAD_MB = 1024
-DEFAULT_MAX_UPLOAD_BYTES = DEFAULT_MAX_UPLOAD_MB * BYTES_PER_MB
+DEFAULT_MAX_UPLOAD_BYTES = CollectorSettings().max_upload_bytes
 
 # A small zip can expand enormously, so unzipped sizes are limited as well.
 # Total unzipped size is capped to protect the disk. JSON and JSONL get a much
@@ -58,7 +56,7 @@ LOG_FLUSH_INTERVAL = 5.0
 
 
 def get_default_data_dir() -> Path:
-    return Path.home() / ".finchvox"
+    return ServerSettings().data_dir
 
 
 def get_sessions_base_dir(data_dir: Path) -> Path:

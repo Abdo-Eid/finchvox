@@ -41,10 +41,11 @@ class TestConfiguration:
         assert all(port.startswith("127.0.0.1:") for port in ports)
 
     def test_server_accepts_traffic_from_outside_the_container(self):
-        command = _compose()["services"]["finchvox"]["command"]
+        dockerfile = (ROOT / "Dockerfile").read_text()
+        final_stage = dockerfile.rsplit("\nFROM ", 1)[1]
 
-        assert command[command.index("--host") + 1] == "0.0.0.0"
-        assert command[command.index("--data-dir") + 1] == "/data"
+        assert "FINCHVOX_SERVER__HOST=0.0.0.0" in final_stage
+        assert "FINCHVOX_SERVER__DATA_DIR=/data" in final_stage
 
     def test_sessions_live_in_a_named_volume(self):
         compose = _compose()
@@ -118,6 +119,7 @@ class TestContainerSmoke:
             **os.environ,
             "FINCHVOX_HTTP_PORT": str(http_port),
             "FINCHVOX_GRPC_PORT": str(grpc_port),
+            "FINCHVOX_COLLECTOR__MAX_UPLOAD_MB": "128",
         }
         base = ["docker", "compose", "-p", project, "-f", str(ROOT / "compose.yaml")]
 
@@ -191,6 +193,11 @@ class TestContainerSmoke:
     def test_container_end_to_end(self, stack, tmp_path):
         compose, base_url, grpc_port = stack
         self._wait_until_healthy(compose)
+
+        with urllib.request.urlopen(f"{base_url}/api/settings/server", timeout=10) as response:
+            settings = json.load(response)
+        assert settings["max_upload_mb"] == 128
+        assert settings["data_dir"] == "/data"
 
         # The UI and its assets are served from the installed package.
         for path in ("/", "/js/session_detail.js"):

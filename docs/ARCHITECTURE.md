@@ -4,10 +4,14 @@ This is a map of the current code for contributors. It follows one LiveKit call 
 
 ```text
 Call:      Caller <--> LiveKit media server <--> LiveKit agent
-Capture:   LiveKit agent --> Finchvox collector --> DuckDB + recording files
-Replay:    Browser <-- Finchvox read API <-- DuckDB + recording files
+Capture:   LiveKit agent --> Finchvox collector --> DuckDB + recording store
+Replay:    Browser <-- Finchvox read API <-- DuckDB + recording store
 Analysis:  CLI <-- API <-- analysis tables in the same DuckDB file
 ```
+
+Recording bytes live in a recording store: local disk by default, or S3-compatible storage. The database keeps only their reference.
+
+The CLI resolves startup settings once in [the typed configuration models](../src/finchvox/config.py) and passes them into the server. That configuration controls listeners, gRPC worker count, recording storage and maintenance. The store binding and ownership marker are separate state checked at startup. Tests and embedded callers can construct `UnifiedServer` directly with low-level overrides such as a port of zero or an injected recording store. Those arguments apply to the server without changing `server.config`, which represents the supplied startup settings. Embedded callers own process shutdown; the CLI caps process shutdown at the configured grace period.
 
 ## Capture the call
 
@@ -19,7 +23,9 @@ The Python integration can send a local copy without replacing Cloud uploads. [`
 
 ## Match and store the evidence
 
-The trace ID identifies the group of timed steps. [DuckDB capture](../src/finchvox/duckdb_capture.py) stores trace membership, spans, logs, reports, environment snapshots, recording references, and upload receipts in `<data-dir>/evidence.duckdb`. Recording bytes remain on disk. [The replay repository](../src/finchvox/duckdb_replay.py) keeps existing session links and reads the same committed evidence for the UI and ZIP exports.
+The trace ID identifies the group of timed steps. [DuckDB capture](../src/finchvox/duckdb_capture.py) stores trace membership, spans, logs, reports, environment snapshots, recording references, and upload receipts in `<data-dir>/evidence.duckdb`. Recording bytes go through [the recording store](../src/finchvox/recording_store.py), which uses obstore against local disk or S3-compatible storage, and are keyed by trace and content digest. [The replay repository](../src/finchvox/duckdb_replay.py) keeps existing session links and reads the same committed evidence for the UI and ZIP exports. [The delivery module](../src/finchvox/recording_response.py) serves audio ranges for both backends.
+
+See [Recording storage in Developer Notes](DEVELOPER_NOTES.md#recording-storage) for backend decisions and verification.
 
 The LiveKit job ID identifies the agent job, not the trace. The collector uses accepted spans to establish matching claims before committing links and evidence together. In the SDK upload path, the [recording receiver](../src/finchvox/collector/livekit_recording.py) saves the upload and waits for a unique call trace with that job ID, ignoring shutdown-only spans when matching. `202 Accepted` means it was saved, not that it is attached. A malformed report is rejected, and a bad saved upload does not stop attachment for other calls.
 
@@ -35,7 +41,7 @@ The generated [API reference](http://127.0.0.1:3000/openapi.json) describes the 
 
 The browser loads the trace, transcript, and recording separately. The trace API uses the playback start stored with the finalized recording. When importing a ZIP without separate recording timing, Finchvox can read the start from the included LiveKit report. The browser uses the published start to place events on the waveform and falls back to the earliest trace step when it is missing. [Transcript seeking](../ui/js/conversation.js) prefers the report's speech start, then the message creation time; trace-derived messages use their trace timestamps. These seeks only move the audio while playback is paused. The report links a message to a trace step only when the same speaker and exact message text appear once in each source. The trace ruler remains relative to the first span.
 
-The server owns the schedule for [Pipecat WAV chunk compression](../src/finchvox/audio_compressor.py). It scans Pipecat's dedicated audio directory at startup and once per minute while running. LiveKit uploads a finished recording and does not use this job.
+The server owns the schedule for [Pipecat WAV chunk compression](../src/finchvox/audio_compressor.py). It scans Pipecat's dedicated audio directory at startup and then on the configured interval (60 seconds by default). LiveKit uploads a finished recording and does not use this job.
 
 Finchvox has no built-in login and binds to the local machine by default. It does not collect SIP call attempts or media-server diagnostics. See [Data and privacy](../docs-site/src/content/docs/reference/data-and-privacy.md) before making it reachable from another machine.
 

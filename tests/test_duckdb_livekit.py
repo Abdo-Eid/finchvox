@@ -6,12 +6,16 @@ import json
 import multiprocessing
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import time
 import wave
-from contextlib import asynccontextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, contextmanager
+from threading import Event
+from zipfile import ZipFile
 
 import duckdb
 import grpc
@@ -33,10 +37,11 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2_grpc import (
 )
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
 
-from finchvox.collector import livekit_recording
 from finchvox.collector.otlp_records import log_record, span_record
+from finchvox.config import FinchvoxConfig, MaintenanceSettings, ServerSettings
 from finchvox.duckdb_capture import DuckDBCapture
 from finchvox.livekit import upload_session_artifacts
+from finchvox.recording_store import RecordingStoreMismatch
 from finchvox.server import UnifiedServer
 from finchvox.session import Session
 from tests import test_pipecat_session as saved_pipecat
@@ -210,8 +215,7 @@ def test_log_limit_uses_observed_time_when_event_time_is_missing(tmp_path):
         assert [log["body"]["string_value"] for log in result["logs"]] == ["earlier event"]
 
 
-def test_duckdb_replays_the_same_call_after_retry_and_restart(tmp_path, monkeypatch):
-    monkeypatch.setattr(livekit_recording, "PENDING_CHECK_SECONDS", 0.02)
+def test_duckdb_replays_the_same_call_after_retry_and_restart(tmp_path):
     audio = recording()
     candidate = tmp_path / "candidate"
     with TestClient(UnifiedServer(data_dir=candidate).app) as client:
@@ -245,9 +249,51 @@ def test_duckdb_replays_the_same_call_after_retry_and_restart(tmp_path, monkeypa
     assert not list((candidate / "recordings").rglob("*.wav"))
 
 
-def _capture_until_killed(data_dir, stage, pipe):
-    server = UnifiedServer(data_dir=data_dir, grpc_port=0)
+def _capture_until_killed(data_dir, stage, pipe, s3=None):
+    if s3:
+        from finchvox.recording_store import RecordingStore
+
+        server = UnifiedServer(data_dir=data_dir, grpc_port=0, store=RecordingStore.s3(**s3))
+    else:
+        server = UnifiedServer(data_dir=data_dir, grpc_port=0)
     with pipe, TestClient(server.app) as client:
+        def reached():
+            pipe.send(stage)
+            pipe.recv()
+
+        if stage in {"journaled", "stored", "settled", "published"}:
+            send(client, "traces", traces())
+            put = server.capture.store.put
+            stage_recording = server.capture._stage_recording
+
+            def pause_put(*args):
+                if stage == "journaled":
+                    reached()
+                put(*args)
+                reached()
+
+            def pause_publication(*args):
+                size = stage_recording(*args)
+                reached()
+                return size
+
+            if stage in {"journaled", "stored"}:
+                server.capture.store.put = pause_put
+            elif stage == "settled":
+                server.capture._stage_recording = pause_publication
+            else:
+                # Pause the route after the reference commits but before its HTTP response.
+                write = server.capture.store_recording
+
+                def pause_reply(*args):
+                    write(*args)
+                    reached()
+
+                server.capture.store_recording = pause_reply
+            assert client.post(f"/collector/livekit/{TRACE.hex()}/audio", files={
+                "audio": ("call.wav", recording()),
+            }).status_code == 201
+            return
         if stage == "queued":
             assert upload_recording(client, recording()).status_code == 202
         elif stage == "hidden":
@@ -272,10 +318,10 @@ def _capture_until_killed(data_dir, stage, pipe):
         pipe.recv()
 
 
-def _kill_at(data_dir, stage):
+def _kill_at(data_dir, stage, s3=None):
     context = multiprocessing.get_context("spawn")
     parent, child = context.Pipe()
-    process = context.Process(target=_capture_until_killed, args=(data_dir, stage, child))
+    process = context.Process(target=_capture_until_killed, args=(data_dir, stage, child, s3))
     process.start()
     with parent, child:
         try:
@@ -307,10 +353,405 @@ def test_duckdb_http_capture_survives_process_kills_and_isolated_restore(tmp_pat
     restored = tmp_path / "restored"
     shutil.copytree(source / "recordings", restored / "recordings")
     shutil.copyfile(source / "evidence.duckdb", restored / "evidence.duckdb")
+    shutil.copyfile(source / "recording-store.json", restored / "recording-store.json")
     source.rename(tmp_path / "capture-offline")
     with TestClient(UnifiedServer(data_dir=restored).app) as client:
         assert evidence(client) == expected
         assert client.get(f"{SESSION}/audio").content == recording()
+
+
+def _run_shutdown_probe(data_dir, pipe, blocked):
+    config = FinchvoxConfig(
+        server=ServerSettings(data_dir=data_dir, shutdown_grace_seconds=1),
+        maintenance=MaintenanceSettings(recording_reconcile_interval_seconds=1),
+    )
+    server = UnifiedServer(config=config, port=0, grpc_port=0)
+    reconcile = server.capture.reconcile_recordings
+    startup = True
+
+    def reconcile_on_timer():
+        nonlocal startup
+        if startup:
+            startup = False
+            reconcile()
+            return
+        scratch = data_dir / "probe.wav"
+        audio = recording()
+        for version in (audio, audio[:-2] + b"\x01\x00"):
+            scratch.write_bytes(version)
+            server.capture.store_recording(TRACE.hex(), scratch)
+        delete = server.capture.store.delete
+
+        def delete_during_shutdown(key):
+            pipe.send(key)
+            signal.raise_signal(signal.SIGINT)
+            if blocked:
+                Event().wait()
+            delete(key)
+
+        server.capture.store.delete = delete_during_shutdown
+        reconcile()
+
+    with pipe:
+        server.capture.reconcile_recordings = reconcile_on_timer
+        server.run()
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_cli_shutdown_deadline_preserves_interrupted_recording_cleanup(tmp_path, blocked):
+    context = multiprocessing.get_context("spawn")
+    parent, child = context.Pipe()
+    process = context.Process(target=_run_shutdown_probe, args=(tmp_path, child, blocked))
+    process.start()
+    with parent, child:
+        try:
+            assert parent.poll(25), "Background cleanup did not start"
+            obsolete = parent.recv().split("/")[-1]
+            process.join(5)
+            assert not process.is_alive(), "Shutdown did not stop a blocked storage call"
+            assert process.exitcode == (1 if blocked else 0)
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join(10)
+            process.close()
+
+    capture = DuckDBCapture(tmp_path)
+    try:
+        key = f"{TRACE.hex()}/{obsolete}"
+        before = [item["path"] for item in capture.store.list()]
+        assert (key in before) is blocked
+        with capture.read() as db:
+            pending = db.execute("SELECT 1 FROM recording_writes WHERE artifact = ?", [obsolete]).fetchone()
+        assert (pending is not None) is blocked
+        capture.recover_artifacts()
+        assert key not in [item["path"] for item in capture.store.list()]
+        with capture.read() as db:
+            current = db.execute("SELECT artifact FROM recording_refs WHERE trace_id = ?", [TRACE.hex()]).fetchone()[0]
+        assert capture.store.read_bytes(f"{TRACE.hex()}/{current}") == recording()[:-2] + b"\x01\x00"
+    finally:
+        capture.close()
+
+
+@pytest.mark.parametrize("has_journal", [False, True])
+def test_start_rejects_a_recording_without_a_write_journal_entry(tmp_path, has_journal):
+    database = tmp_path / "evidence.duckdb"
+    with duckdb.connect(database) as connection:
+        connection.execute("CREATE TABLE recording_refs (trace_id VARCHAR, artifact VARCHAR, playback_start BIGINT)")
+        connection.execute("INSERT INTO recording_refs VALUES ('saved-call', 'original.wav', 42)")
+        if has_journal:
+            connection.execute("ALTER TABLE recording_refs ADD COLUMN size_bytes BIGINT")
+            connection.execute("CREATE TABLE recording_writes (trace_id VARCHAR, artifact VARCHAR, uncertain BOOLEAN)")
+    with pytest.raises(RecordingStoreMismatch, match="Start with a clean data directory"):
+        UnifiedServer(data_dir=tmp_path)
+    assert not (tmp_path / "recording-store.json").exists()
+    with duckdb.connect(database) as connection:
+        assert connection.execute("SELECT artifact FROM recording_refs").fetchone() == ("original.wav",)
+
+
+@pytest.mark.parametrize("backend", ["s3"])
+def test_the_same_call_replays_from_s3_storage(tmp_path, store_factory):
+    store = store_factory()
+    data_dir = tmp_path / "live"
+    with TestClient(UnifiedServer(data_dir=data_dir, store=store).app) as client:
+        assert upload_recording(client, recording()).status_code == 202
+        send(client, "traces", traces())
+        send(client, "logs", logs())
+        wait_for_call(client)
+        expected = evidence(client)
+        assert len(store.list(f"{TRACE.hex()}/")) == 1
+        assert client.get(f"{SESSION}/audio").content == recording()
+        archive = client.get(f"{SESSION}/download")
+        assert archive.status_code == 200
+        with ZipFile(io.BytesIO(archive.content)) as zipped:
+            assert zipped.read(f"{TRACE.hex()}/audio.wav") == recording()
+
+    with TestClient(UnifiedServer(data_dir=tmp_path / "import", store=store_factory("import")).app) as client:
+        imported = client.post("/api/sessions/upload", files={"file": ("session.zip", archive.content)})
+        assert imported.status_code == 200, imported.text
+        assert client.get(f"{SESSION}/audio").content == recording()
+
+    with TestClient(UnifiedServer(data_dir=data_dir, store=store).app) as client:
+        assert evidence(client) == expected
+
+    with TestClient(UnifiedServer(data_dir=data_dir, store=store).app) as client:
+        assert client.delete(SESSION).status_code == 204
+        assert client.get(f"{SESSION}/trace").status_code == 404
+        assert client.get(f"{SESSION}/audio").status_code == 404
+
+    with TestClient(UnifiedServer(data_dir=data_dir, store=store).app) as client:
+        assert client.get(f"{SESSION}/trace").status_code == 404
+    assert store.list(f"{TRACE.hex()}/") == []
+
+
+@pytest.mark.parametrize("backend", ["s3"])
+@pytest.mark.parametrize("stage", ["journaled", "stored", "settled", "published"])
+def test_s3_recording_publication_survives_process_kill(tmp_path, stage, store_factory, s3_environment):
+    store = store_factory()
+    s3 = {**s3_environment, "bucket": store.identity["bucket"], "prefix": store.identity["prefix"]}
+    data_dir = tmp_path / "capture"
+    prefix = f"{TRACE.hex()}/"
+    route = f"/collector/livekit/{TRACE.hex()}/audio"
+    _kill_at(data_dir, stage, s3)
+    assert len(store.list(prefix)) == (0 if stage == "journaled" else 1)
+    with TestClient(UnifiedServer(data_dir=data_dir, store=store).app) as client:
+        if stage == "published":
+            assert client.get(f"{SESSION}/audio").content == recording()
+        else:
+            assert client.get(f"{SESSION}/audio").status_code == 404
+            assert store.list(prefix) == []
+        assert client.post(route, files={"audio": ("call.wav", recording())}).status_code == 201
+        assert client.get(f"{SESSION}/audio").content == recording()
+        assert len(store.list(prefix)) == 1
+
+
+def test_delete_wins_over_a_replacement_in_flight(tmp_path, store_factory, monkeypatch):
+    store = store_factory()
+    server = UnifiedServer(data_dir=tmp_path, store=store)
+    route = f"/collector/livekit/{TRACE.hex()}/audio"
+    old = recording()
+    replacement = old[:-2] + b"\x01\x00"
+    with TestClient(server.app) as client, ThreadPoolExecutor(max_workers=2) as pool:
+        send(client, "traces", traces())
+        assert client.post(route, files={"audio": ("call.wav", old)}).status_code == 201
+        replacing, hidden, proceed = Event(), Event(), Event()
+        put = store.put
+        purge = server.capture.purge_deleted
+
+        def pause_put(*args):
+            replacing.set()
+            assert proceed.wait(10)
+            put(*args)
+
+        def signal_hidden(*args):
+            hidden.set()
+            purge(*args)
+
+        monkeypatch.setattr(store, "put", pause_put)
+        monkeypatch.setattr(server.capture, "purge_deleted", signal_hidden)
+        upload = pool.submit(client.post, route, files={"audio": ("call.wav", replacement)})
+        try:
+            assert replacing.wait(10)
+            removal = pool.submit(client.delete, SESSION)
+            assert hidden.wait(10)
+            assert client.get(f"{SESSION}/audio").status_code == 404
+        finally:
+            proceed.set()
+        assert upload.result(timeout=10).status_code == 404
+        assert removal.result(timeout=10).status_code == 204
+        assert not store.list(f"{TRACE.hex()}/")
+
+
+@pytest.mark.parametrize("redirected", [False, True])
+def test_old_upload_cannot_replace_audio_imported_from_zip(tmp_path, store_factory, monkeypatch, redirected):
+    store = store_factory()
+    server = UnifiedServer(data_dir=tmp_path, store=store)
+    path = f"/collector/livekit/{TRACE.hex()}/audio"
+    old = recording()
+    replacement = old[:-2] + b"\x01\x00"
+    attached = Event()
+    attach = server.recordings._attach
+
+    async def signal_attachment(path):
+        await attach(path)
+        if not path.exists():
+            attached.set()
+
+    monkeypatch.setattr(server.recordings, "_attach", signal_attachment)
+    with TestClient(server.app) as client:
+        def send_old():
+            if redirected:
+                assert upload_recording(client, old).status_code == 202
+                assert attached.wait(10)
+                attached.clear()
+            else:
+                assert client.post(path, files={"audio": ("call.wav", old)}).status_code == 201
+
+        send(client, "traces", traces())
+        send_old()
+        exported = client.get(f"{SESSION}/download")
+        destination = io.BytesIO()
+        with ZipFile(io.BytesIO(exported.content)) as source, ZipFile(destination, "w") as archive:
+            for name in source.namelist():
+                archive.writestr(name, replacement if name.endswith("/audio.wav") else source.read(name))
+        assert client.post("/api/sessions/upload", files={"file": ("replacement.zip", destination.getvalue())}).status_code == 200
+        server.capture.reconcile_recordings()
+        assert len(store.list(f"{TRACE.hex()}/")) == 1
+        send_old()
+        assert len(store.list(f"{TRACE.hex()}/")) == 1
+        assert client.get(f"{SESSION}/audio").content == replacement
+
+
+@pytest.mark.parametrize("backend", ["s3"])
+def test_late_s3_put_is_reconciled_while_deleted_call_stays_hidden(tmp_path, store_factory, monkeypatch):
+    store = store_factory()
+    server = UnifiedServer(data_dir=tmp_path, store=store)
+    path = tmp_path / "audio.wav"
+    path.write_bytes(recording())
+    trace_id = TRACE.hex()
+    key = f"{trace_id}/{server.capture._artifact_name(path)}"
+    route = f"/collector/livekit/{trace_id}/audio"
+    with TestClient(server.app, raise_server_exceptions=False) as client:
+        send(client, "traces", traces())
+        with monkeypatch.context() as patch:
+            def timeout(*args):
+                raise TimeoutError("response lost")
+
+            patch.setattr(store, "put", timeout)
+            assert client.post(route, files={"audio": ("call.wav", recording())}).status_code == 500
+        deletion = client.delete(SESSION)
+        assert deletion.status_code == 202
+        assert deletion.json() == {"status": "cleanup_pending"}
+        assert store.list(f"{trace_id}/") == []
+
+        store.put(key, path)  # The provider finishes the earlier write after deletion.
+        server.capture.reconcile_recordings()
+        assert store.list(f"{trace_id}/") == []
+        assert client.get(f"{SESSION}/audio").status_code == 404
+        assert client.delete(SESSION).status_code == 202
+        with server.capture.read() as db:
+            assert db.execute("SELECT purged FROM deleted_traces WHERE trace_id = ?", [trace_id]).fetchone() == (False,)
+    capture = DuckDBCapture(tmp_path, store)
+    try:
+        with pytest.raises(FileNotFoundError):
+            capture.confirm_deleted_recording_writes_settled("unknown")
+        # The test controls the provider outcome: the simulated late write is finished.
+        assert capture.confirm_deleted_recording_writes_settled(trace_id)
+    finally:
+        capture.close()
+    with TestClient(UnifiedServer(data_dir=tmp_path, store=store).app) as client:
+        assert client.delete(SESSION).status_code == 204
+        assert store.list(f"{trace_id}/") == []
+
+
+def test_delete_retries_until_storage_cleanup_succeeds(tmp_path, monkeypatch):
+    server = UnifiedServer(data_dir=tmp_path)
+    route = f"/collector/livekit/{TRACE.hex()}/audio"
+    with TestClient(server.app) as client:
+        send(client, "traces", traces())
+        assert client.post(route, files={"audio": ("call.wav", recording())}).status_code == 201
+        with monkeypatch.context() as patch:
+            def unavailable(*args):
+                raise OSError("storage unavailable")
+
+            patch.setattr(server.capture.store, "delete", unavailable)
+            assert client.delete(SESSION).status_code == 202
+            assert client.get(f"{SESSION}/audio").status_code == 404
+        assert client.delete(SESSION).status_code == 204
+        assert client.delete(SESSION).status_code == 204
+        assert not server.capture.store.list(f"{TRACE.hex()}/")
+
+
+@pytest.mark.parametrize("backend", ["s3"])
+def test_older_s3_database_cannot_open_live_prefix(tmp_path, store_factory):
+    live_dir = tmp_path / "live"
+    store = store_factory()
+    kept_trace = b"\x33" * 16
+    kept_route = f"/api/sessions/{kept_trace.hex()}"
+    kept_upload = f"/collector/livekit/{kept_trace.hex()}/audio"
+    removed_upload = f"/collector/livekit/{TRACE.hex()}/audio"
+    before = recording()
+    after = before[:-2] + b"\x01\x00"
+    with TestClient(UnifiedServer(data_dir=live_dir, store=store).app) as client:
+        send(client, "traces", traces())
+        request = ExportTraceServiceRequest.FromString(traces())
+        for span in request.resource_spans[0].scope_spans[0].spans:
+            span.trace_id = kept_trace
+        request.resource_spans[0].scope_spans[0].spans[0].attributes[0].value.string_value = "AJ_kept"
+        send(client, "traces", request.SerializeToString())
+        for route in (kept_upload, removed_upload):
+            assert client.post(route, files={"audio": ("call.wav", before)}).status_code == 201
+    backup = tmp_path / "backup"
+    shutil.copytree(live_dir, backup)
+    isolated_store = store_factory("isolated")
+    for object_info in store.list():
+        key = object_info["path"]
+        path = tmp_path / "backup-object"
+        store.download(key, path)
+        isolated_store.put(key, path)
+
+    server = UnifiedServer(data_dir=live_dir, store=store)
+    ledger = tmp_path / "current-deletions.json"
+    with TestClient(server.app) as client:
+        assert client.post(kept_upload, files={"audio": ("call.wav", after)}).status_code == 201
+        assert client.delete(SESSION).status_code == 204
+        server.capture.write_deletion_ledger(ledger)
+        with pytest.raises(RecordingStoreMismatch, match="snapshot"):
+            DuckDBCapture(backup, store)
+        assert client.get(f"{kept_route}/audio").content == after
+    restored = DuckDBCapture(backup, isolated_store, isolated_restore=True)
+    try:
+        wrong = tmp_path / "wrong-deletions.json"
+        wrong.write_text(json.dumps({**json.loads(ledger.read_text()), "store_id": "other"}), encoding="utf-8")
+        with pytest.raises(ValueError, match="different recording store"):
+            restored.apply_deletion_ledger(wrong)
+        restored.apply_deletion_ledger(ledger)
+    finally:
+        restored.close()
+    with TestClient(UnifiedServer(data_dir=backup, store=isolated_store).app) as client:
+        assert client.get(f"{SESSION}/trace").status_code == 404
+        assert client.get(f"{SESSION}/audio").status_code == 404
+        assert client.get(f"{kept_route}/audio").content == before
+        assert client.get(f"/api/v1/sessions/{kept_trace.hex()}/spans/{TURN.hex()}").status_code == 200
+        assert analysis(client, "spans").json()["total_count"] == 3
+        assert client.post(removed_upload, files={"audio": ("call.wav", before)}).status_code == 404
+    assert isolated_store.list(f"{TRACE.hex()}/") == []
+    with TestClient(UnifiedServer(data_dir=live_dir, store=store).app) as client:
+        assert client.get(f"{kept_route}/audio").content == after
+
+
+def test_failed_commit_cleanup_can_race_a_retry_without_removing_published_bytes(tmp_path, monkeypatch):
+    capture = DuckDBCapture(tmp_path)
+    trace_id = TRACE.hex()
+    path = tmp_path / "audio.wav"
+    path.write_bytes(recording())
+    artifact = capture._artifact_name(path)
+    real_write = capture.write
+    calls = 0
+
+    @contextmanager
+    def fail_publication_commit():
+        nonlocal calls
+        with real_write():
+            yield
+            calls += 1
+            if calls == 3:
+                raise duckdb.TransactionException("commit failed")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(capture, "write", fail_publication_commit)
+            with pytest.raises(duckdb.TransactionException):
+                capture.store_recording(trace_id, path)
+        assert capture.store.recording(trace_id, artifact).size() == len(recording())
+        cleanup_reached_delete, allow_delete, retry_started = Event(), Event(), Event()
+        delete = capture.store.delete
+
+        def paused_delete(key):
+            cleanup_reached_delete.set()
+            assert allow_delete.wait(10)
+            delete(key)
+
+        def retry():
+            retry_started.set()
+            capture.store_recording(trace_id, path)
+
+        monkeypatch.setattr(capture.store, "delete", paused_delete)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cleanup = pool.submit(capture.reconcile_recordings)
+            try:
+                assert cleanup_reached_delete.wait(10)
+                retrying = pool.submit(retry)
+                assert retry_started.wait(10)
+            finally:
+                allow_delete.set()
+            cleanup.result(timeout=10)
+            retrying.result(timeout=10)
+        assert capture.store.read_bytes(f"{trace_id}/{artifact}") == recording()
+        with capture.read() as db:
+            assert db.execute("SELECT artifact FROM recording_refs").fetchone() == (artifact,)
+    finally:
+        capture.close()
 
 
 def test_restore_before_deletion_applies_later_ledger_before_serving(tmp_path):
@@ -342,6 +783,7 @@ def test_restore_before_deletion_applies_later_ledger_before_serving(tmp_path):
     restored = tmp_path / "restored"
     shutil.copytree(source / "recordings", restored / "recordings")
     shutil.copyfile(source / "evidence.duckdb", restored / "evidence.duckdb")
+    shutil.copyfile(source / "recording-store.json", restored / "recording-store.json")
     _kill_at(source, "hidden")
     assert list((source / "recordings" / TRACE.hex()).iterdir())
     with TestClient(UnifiedServer(data_dir=source).app) as client:
@@ -394,7 +836,7 @@ def test_recording_replacement_preserves_previous_bytes_and_timing_until_commit(
             raise OSError("simulated recording copy failure")
 
         with monkeypatch.context() as patch:
-            patch.setattr(server.capture, "_write_artifact", fail_copy)
+            patch.setattr(server.capture.store, "put", fail_copy)
             assert client.post(route, files={"audio": ("call.wav", new_audio)}).status_code == 500
         assert client.get(f"{SESSION}/audio").content == old_audio
         assert client.get(f"{SESSION}/trace").json()["audio_start_time_unix_nano"] == 1796893200500000000
@@ -530,9 +972,8 @@ async def serve(server):
 
 
 @pytest.mark.asyncio
-async def test_python_grpc_and_http_use_the_same_catalog_and_replay_as_redirected_http(tmp_path, monkeypatch):
+async def test_python_grpc_and_http_use_the_same_catalog_and_replay_as_redirected_http(tmp_path):
     pytest.importorskip("livekit.agents")
-    monkeypatch.setattr(livekit_recording, "PENDING_CHECK_SECONDS", 0.02)
     audio = tmp_path / "call.wav"
     audio.write_bytes(recording())
     for mode in ("redirected", "python"):

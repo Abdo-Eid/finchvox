@@ -14,7 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Finchvox now saves call evidence and search tables in one local DuckDB file. Recordings remain on disk. Use a [clean data directory](docs-site/src/content/docs/reference/data-and-privacy.md#start-with-a-clean-data-directory) when switching from an earlier development build.
+- Configure Finchvox with optional YAML and environment overrides. Use `finchvox config validate` and `finchvox config show` to check settings before startup. See the [configuration reference](docs-site/src/content/docs/reference/settings.md#configuration-reference).
+- Finished recordings can now live in S3-compatible object storage. Configure `recording_store` in YAML or the equivalent environment variables. Local disk stays the default. See [where recordings are stored](docs-site/src/content/docs/reference/settings.md#where-recordings-are-stored).
+- Session deletion now reports when the call is hidden but [recording cleanup is still pending](docs-site/src/content/docs/reference/data-and-privacy.md#move-or-remove-a-session).
+- `finchvox start` honors its shutdown deadline even during blocked recording cleanup. Unfinished cleanup is retried on startup.
+- Finchvox now saves call evidence and search tables in one local DuckDB file. Recording bytes stay outside DuckDB, on disk or in the configured object store. Use a [clean data directory](docs-site/src/content/docs/reference/data-and-privacy.md#start-with-a-clean-data-directory) when switching from an earlier development build.
 - Python report uploads match by unique LiveKit job ID or explicit trace ID. A room alone does not identify a call.
 - Updated the locked FastAPI version from 0.165.0 to 0.166.0.
 - Updated the locked LiveKit Agents SDK to 1.9.1 and its LiveKit API and Protocol dependencies to 2.0.1.

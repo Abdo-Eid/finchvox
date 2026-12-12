@@ -2,10 +2,11 @@ from functools import wraps
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import JSONResponse, Response
 from loguru import logger
+from obstore.exceptions import BaseError
 
 from finchvox.adapters import get_adapter
 from finchvox.audio_utils import combine_chunks_to_temp_file
@@ -21,6 +22,7 @@ from finchvox.livekit_report import (
     report_usage,
 )
 from finchvox.metrics import Metrics
+from finchvox.recording_response import recording_response
 from finchvox.server_info import ServerInfo
 from finchvox.session import MALFORMED_SESSION_ERRORS, Session
 from finchvox.session_repository import ReplayRepository
@@ -199,10 +201,11 @@ def _read_session_conversation(
 
 @_explains_damaged_session
 async def _handle_get_session_audio(
+    request: Request,
     repository: ReplayRepository,
     session_id: str,
     as_download: bool = False,
-) -> FileResponse:
+):
     disposition = "attachment" if as_download else "inline"
 
     def headers(extension: str) -> dict[str, str]:
@@ -211,12 +214,16 @@ async def _handle_get_session_audio(
         }
 
     finalized = repository.finalized_recording(session_id)
-    if finalized:
+    if finalized is not None:
         media_type = _FINALIZED_AUDIO_MEDIA_TYPES.get(
             finalized.suffix, "application/octet-stream"
         )
-        return FileResponse(
-            str(finalized), media_type=media_type, headers=headers(finalized.suffix)
+        return await recording_response(
+            request,
+            finalized,
+            media_type=media_type,
+            disposition=disposition,
+            filename=f"session_{session_id}{finalized.suffix}",
         )
 
     chunks = _find_session_chunks(repository, session_id)
@@ -230,15 +237,25 @@ def _handle_get_session_audio_status(
     repository: ReplayRepository, session_id: str, recordings: LiveKitRecordingReceiver | None
 ) -> JSONResponse:
     finalized = repository.finalized_recording(session_id)
-    if finalized:
-        return JSONResponse(
-            {
-                "finalized": True,
-                "format": finalized.suffix[1:],
-                "size_bytes": finalized.stat().st_size,
-                "last_modified": finalized.stat().st_mtime,
-            }
-        )
+    if finalized is not None:
+        try:
+            stat = finalized.stat()
+        except FileNotFoundError:
+            stat = None
+        except (BaseError, OSError) as error:
+            logger.exception("Could not read recording metadata")
+            raise HTTPException(
+                status_code=503, detail="Recording storage is unavailable"
+            ) from error
+        if stat is not None:
+            return JSONResponse(
+                {
+                    "finalized": True,
+                    "format": finalized.suffix[1:],
+                    "size_bytes": stat.size,
+                    "last_modified": stat.last_modified,
+                }
+            )
 
     chunks = repository.audio_chunks(session_id)
     if chunks is None:
@@ -369,10 +386,13 @@ def register_ui_routes(
         """
         return await _handle_list_sessions(repository, max_upload_bytes, page)
 
-    @app.delete("/api/sessions/{session_id}", status_code=204, response_class=Response)
-    def delete_session(session_id: str) -> None:
+    @app.delete(
+        "/api/sessions/{session_id}", status_code=204, response_class=Response,
+        responses={202: {"description": "Session hidden; recording cleanup is pending"}},
+    )
+    def delete_session(session_id: str) -> Response:
         try:
-            repository.delete(session_id)
+            complete = repository.delete(session_id)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         except FileNotFoundError as e:
@@ -388,6 +408,9 @@ def register_ui_routes(
             raise HTTPException(
                 status_code=500, detail="Could not delete this session. See the server log."
             ) from e
+        if not complete:
+            return JSONResponse({"status": "cleanup_pending"}, status_code=202)
+        return Response(status_code=204)
 
     @app.get("/api/sessions/{session_id}/trace")
     @_explains_damaged_session
@@ -422,8 +445,12 @@ def register_ui_routes(
         return await _handle_get_session_exceptions(repository, session_id)
 
     @app.get("/api/sessions/{session_id}/audio")
-    async def get_session_audio(session_id: str):
-        return await _handle_get_session_audio(repository, session_id)
+    async def get_session_audio(request: Request, session_id: str):
+        return await _handle_get_session_audio(request, repository, session_id)
+
+    @app.head("/api/sessions/{session_id}/audio", include_in_schema=False)
+    async def head_session_audio(request: Request, session_id: str):
+        return await _handle_get_session_audio(request, repository, session_id)
 
     @app.get("/api/sessions/{session_id}/audio/status")
     @_explains_damaged_session
