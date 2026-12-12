@@ -14,7 +14,7 @@ Finchvox lets you replay a LiveKit voice-agent call on your machine. Audio, tran
 
 ## What stays local
 
-Finchvox runs on your machine and stores the data it receives there. The call and the replay use separate paths:
+Finchvox runs on your machine. Call data stays in a local database, and finished recordings stay on disk by default. You can [store finished recordings in S3-compatible storage](../../reference/settings/#where-recordings-are-stored). The call and the replay use separate paths:
 
 ```text
 Live call: Caller <--> LiveKit <--> Agent

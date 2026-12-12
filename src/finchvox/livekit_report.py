@@ -44,7 +44,7 @@ def timestamp_to_unix_nano(value: Any) -> int:
         if not text:
             return 0
         try:
-            value = float(text)
+            value = int(text) if text.lstrip("+-").isdecimal() else float(text)
         except ValueError:
             try:
                 parsed = datetime.fromisoformat(text)
@@ -53,10 +53,10 @@ def timestamp_to_unix_nano(value: Any) -> int:
             return int(parsed.timestamp() * 1_000_000_000)
 
     try:
-        numeric = float(value)
+        numeric = value if isinstance(value, int) else float(value)
+        if not isfinite(numeric):
+            return 0
     except (OverflowError, TypeError, ValueError):
-        return 0
-    if not isfinite(numeric):
         return 0
 
     magnitude = abs(numeric)

@@ -10,6 +10,12 @@ def test_timestamp_to_unix_nano_accepts_seconds_and_iso():
     assert timestamp_to_unix_nano("2023-11-14T22:13:20+00:00") == 1_700_000_000_000_000_000
 
 
+def test_timestamp_to_unix_nano_preserves_exact_integer_nanoseconds():
+    timestamp = 1_796_893_200_123_456_789
+    assert timestamp_to_unix_nano(timestamp) == timestamp
+    assert timestamp_to_unix_nano(str(timestamp)) == timestamp
+
+
 def test_report_messages_preserve_metrics_and_pair_span_ids():
     report = {
         "chat_history": {

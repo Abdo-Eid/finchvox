@@ -1,6 +1,6 @@
 """Recording bytes in an object store, independent of the backend.
 
-Published recordings are immutable. A key is ``<trace_id>/<sha256><extension>``
+Published recordings are immutable. A key is ``<namespace>/<sha256><extension>``
 and is never reused for different bytes, so a reference in DuckDB and the bytes
 in the store can be reconciled without versioning.
 
@@ -18,6 +18,7 @@ import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import timedelta
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
@@ -35,12 +36,20 @@ BINDING_FILE = "recording-store.json"
 OWNER_KEY = ".finchvox-store"
 GENERATION_KEY = ".finchvox-generation"
 _ARTIFACT_DIGEST = re.compile(r"[0-9a-f]{64}")
+_OTEL_TRACE_ID = re.compile(r"[0-9a-f]{32}")
 _STORE_DEFAULTS = RecordingStoreSettings()
 _S3_DEFAULTS = S3Settings()
 
 
 class RecordingStoreMismatch(RuntimeError):
     """The data directory is bound to a different recording store."""
+
+
+def recording_namespace(trace_id: str) -> str:
+    """Preserve canonical OTLP paths; encode other IDs without filesystem aliases."""
+    if _OTEL_TRACE_ID.fullmatch(trace_id):
+        return trace_id
+    return "archive-" + sha256(trace_id.encode()).hexdigest()
 
 
 class RecordingStore:
@@ -217,7 +226,7 @@ class RecordingStore:
             parent = parent.parent
 
     def recording(self, trace_id: str, name: str) -> Recording:
-        return Recording(self, f"{trace_id}/{name}", Path(name).suffix)
+        return Recording(self, f"{recording_namespace(trace_id)}/{name}", Path(name).suffix)
 
     def ensure_owner(self, store_id: str, *, claim: bool = True) -> None:
         """Check that the store belongs to ``store_id``.
@@ -296,8 +305,8 @@ def bind_recording_store(
     if binding is None:
         if isolated_restore:
             raise RecordingStoreMismatch("An isolated restore requires the backup's recording-store.json")
-        if existing and store.local_root is None:
-            raise RecordingStoreMismatch("An existing unbound database cannot claim an S3 recording store")
+        if existing:
+            raise RecordingStoreMismatch(f"An existing database requires its {BINDING_FILE}")
         if store._read_owner() is not None:
             raise RecordingStoreMismatch("The recording store already belongs to another Finchvox data directory")
         store_id = uuid4().hex

@@ -26,6 +26,7 @@ class DuckDBCallCatalog:
                 session_id VARCHAR NOT NULL UNIQUE,
                 job_id VARCHAR,
                 conversation BOOLEAN NOT NULL,
+                provisional BOOLEAN NOT NULL DEFAULT FALSE,
                 replay_summary JSON,
                 PRIMARY KEY (deployment_key, trace_id)
             )
@@ -55,6 +56,7 @@ class DuckDBCallCatalog:
 
     def _insert(
         self, trace: TraceKey, call_id: str, job_id: str | None, session_id: str | None, *, conversation: bool,
+        provisional: bool = False,
     ) -> TraceLink:
         alias = trace.trace_id if session_id is None else session_id
         if self._db.execute("SELECT 1 FROM call_traces WHERE session_id = ?", [alias]).fetchone():
@@ -62,9 +64,9 @@ class DuckDBCallCatalog:
                 raise CallMatchConflict("Replay session ID already resolves to another trace")
             alias = uuid4().hex
         self._db.execute("""
-            INSERT INTO call_traces (deployment_key, trace_id, call_id, session_id, job_id, conversation)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, [trace.deployment_key, trace.trace_id, call_id, alias, job_id, conversation])
+            INSERT INTO call_traces (deployment_key, trace_id, call_id, session_id, job_id, conversation, provisional)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, [trace.deployment_key, trace.trace_id, call_id, alias, job_id, conversation, provisional])
         return TraceLink(call_id, alias, job_id)
 
     def register_conversation(
@@ -102,19 +104,31 @@ class DuckDBCallCatalog:
             return self._insert(trace, call_id, job_id, session_id, conversation=True)
 
         self._db.execute("""
-            UPDATE call_traces SET conversation = TRUE, job_id = coalesce(?, job_id)
+            UPDATE call_traces SET conversation = TRUE, job_id = coalesce(?, job_id), provisional = FALSE
             WHERE deployment_key = ? AND trace_id = ?
               AND (NOT conversation OR (job_id IS NULL AND ? IS NOT NULL))
         """, [job_id, trace.deployment_key, trace.trace_id, job_id])
         return TraceLink(existing.call_id, existing.session_id, existing.job_id or job_id)
 
-    def register_trace(self, trace: TraceKey, *, session_id: str | None = None) -> TraceLink:
+    def register_trace(
+        self, trace: TraceKey, *, session_id: str | None = None, provisional: bool = False,
+    ) -> TraceLink:
         existing = self._lookup(trace)
         if existing is not None:
             if session_id not in (None, existing.session_id):
                 raise CallMatchConflict("Trace already has a replay session ID")
+            if not provisional:
+                self._db.execute("""
+                    UPDATE call_traces SET provisional = FALSE WHERE deployment_key = ? AND trace_id = ? AND provisional
+                """, [trace.deployment_key, trace.trace_id])
             return existing
-        return self._insert(trace, uuid4().hex, None, session_id, conversation=False)
+        return self._insert(trace, uuid4().hex, None, session_id, conversation=False, provisional=provisional)
+
+    def provisional_call(self, trace: TraceKey) -> str | None:
+        row = self._db.execute("""
+            SELECT call_id FROM call_traces WHERE deployment_key = ? AND trace_id = ? AND provisional
+        """, [trace.deployment_key, trace.trace_id]).fetchone()
+        return row[0] if row is not None else None
 
     def link_related_trace(self, trace: TraceKey, *, job_id: str | None = None) -> TraceLink | None:
         anchor = self._anchor(trace.deployment_key, job_id)
@@ -127,6 +141,14 @@ class DuckDBCallCatalog:
         if existing is not None:
             if existing.job_id is not None and job_id not in (None, existing.job_id):
                 raise CallMatchConflict("Trace has a different job")
+            if job_id is not None and existing.job_id is None and self.provisional_call(trace) is not None:
+                if anchor is None:
+                    return None
+                self._db.execute("""
+                    UPDATE call_traces SET call_id = ?, job_id = ?, provisional = FALSE
+                    WHERE deployment_key = ? AND trace_id = ?
+                """, [anchor[1], job_id, trace.deployment_key, trace.trace_id])
+                return TraceLink(anchor[1], existing.session_id, job_id)
             if job_id != existing.job_id and anchor is not None and anchor[1] != existing.call_id:
                 raise CallMatchConflict("Trace and job identify different calls")
             return existing

@@ -85,7 +85,7 @@ Save it as `finchvox.yaml` and run `finchvox start --config finchvox.yaml`. Use 
 
 Use a bucket that has **never had versioning enabled** and leave versioning off. A versioned or suspended bucket can retain older copies of deleted recordings. Check the bucket in your provider's console, or run `aws s3api get-bucket-versioning --bucket my-recordings` (add `--endpoint-url https://s3.example.com` for a compatible provider). The result must not report `Enabled` or `Suspended`. Finchvox does not check this setting at startup. Configure the provider to expire incomplete multipart uploads, which can retain parts of interrupted recordings.
 
-Finchvox saves an ownership marker in the store and its binding in `recording-store.json`. Those files are managed by Finchvox. A configuration change cannot migrate an existing data directory to a different store. Back up the database and its recordings together with the binding. DuckDB, pending uploads, and Pipecat chunks remain on local disk.
+Finchvox saves an ownership marker in the store and its binding in `recording-store.json`. Startup refuses a different store for a bound data directory. To move individual saved calls to a different store, [export their ZIPs and import them into a new data directory](../data-and-privacy/#move-or-remove-a-session). For disaster recovery, [back up the database and recording store together](../data-and-privacy/#back-up-the-data-directory). DuckDB, pending uploads, and Pipecat chunks remain on local disk.
 
 ## Display preferences
 

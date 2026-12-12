@@ -11,7 +11,7 @@ from finchvox.collector.config import get_sessions_base_dir
 from finchvox.duckdb_capture import DEPLOYMENT, DuckDBCapture
 from finchvox.duckdb_documents import DuckDBDocumentStore
 from finchvox.duckdb_spans import DuckDBSpanStore
-from finchvox.recording_store import Recording, recording_from_path
+from finchvox.recording_store import Recording, recording_from_path, recording_namespace
 from finchvox.session import Session
 from finchvox.session_repository import PaginatedSessions, paginate_sessions
 
@@ -122,7 +122,7 @@ class DuckDBReplay:
         if row is None:
             return None
         trace_id, artifact, start = row
-        chunk_session = self.chunk_sessions / trace_id
+        chunk_session = self.chunk_sessions / recording_namespace(trace_id)
         trace = TraceKey(DEPLOYMENT, trace_id)
         spans = [span.payload for span in DuckDBSpanStore.read_from(db, trace)]
         logs = [json.loads(payload) for (payload,) in db.execute("""
@@ -142,7 +142,7 @@ class DuckDBReplay:
     def _recording(self, trace_id: str, artifact: str | None) -> Recording | None:
         if artifact is not None:
             return self.capture.store.recording(trace_id, artifact)
-        finalized = find_finalized_audio(self.chunk_sessions / trace_id)
+        finalized = find_finalized_audio(self.chunk_sessions / recording_namespace(trace_id))
         return recording_from_path(finalized) if finalized is not None else None
 
     def open(self, session_id: str, *, load_metadata: bool = True) -> DuckDBSession | None:
@@ -176,10 +176,10 @@ class DuckDBReplay:
             row = self._published_trace(db, session_id)
         if row is None:
             return None
-        trace_id, _, _ = row
-        if not (self.chunk_sessions / trace_id / "audio").is_dir():
+        namespace = recording_namespace(row[0])
+        if not (self.chunk_sessions / namespace / "audio").is_dir():
             return None
-        return find_chunks(self.chunk_sessions, trace_id)
+        return find_chunks(self.chunk_sessions, namespace)
 
     def import_zip(self, upload, max_upload_bytes):
         with tempfile.TemporaryDirectory(dir=self.capture.artifact_dir.parent, prefix=".archive-") as staging:
@@ -209,7 +209,7 @@ class DuckDBReplay:
             """, [DEPLOYMENT])
             while rows := db.fetchmany(64):
                 for trace_id, artifact, size_bytes, summary, log_count in rows:
-                    chunk_session = self.chunk_sessions / trace_id if has_chunks else None
+                    chunk_session = self.chunk_sessions / recording_namespace(trace_id) if has_chunks else None
                     try:
                         if artifact is not None:
                             audio_bytes = size_bytes

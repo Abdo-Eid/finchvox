@@ -69,7 +69,7 @@ Keep listener ports at their defaults inside the container. Changing them also r
 
 ### Back up or move sessions
 
-Compose mounts a named volume at `/data`. It survives rebuilds, restarts, and `docker compose down`. Stop Finchvox before copying it so the database and recording files are captured together:
+Compose mounts a named volume at `/data`. It survives rebuilds, restarts, and `docker compose down`. Stop Finchvox before copying it. This captures the database, store binding, and recordings saved in the default local volume:
 
 ```sh
 docker compose stop finchvox
@@ -77,7 +77,9 @@ docker compose cp finchvox:/data ./finchvox-backup
 docker compose start finchvox
 ```
 
-Use the UI to [export and import individual sessions](../../reference/data-and-privacy/#move-or-remove-a-session). Before serving an [older restore](../../reference/data-and-privacy/#restore-an-older-backup), apply later deletion records. `docker compose down -v` deletes the volume and **every recorded session**. Temporary files created during imports, downloads, and merged audio playback also use space inside Docker, not directly on the host's filesystem.
+Before starting Finchvox again, [back up the S3 prefix or separately mounted recordings](../../reference/data-and-privacy/#back-up-the-data-directory) if you use either. Before serving an [older restore](../../reference/data-and-privacy/#restore-an-older-backup), apply later deletion records.
+
+Use the UI to [export and import individual sessions](../../reference/data-and-privacy/#move-or-remove-a-session). `docker compose down -v` deletes the named volume, including the database and default local recordings. It does not delete objects from S3. Temporary files created during imports, downloads, and merged audio playback also use space inside Docker.
 
 ## Notes for Windows
 

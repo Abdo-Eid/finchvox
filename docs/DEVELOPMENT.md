@@ -118,7 +118,7 @@ uv run --locked --extra livekit --extra dev pytest -q \
   tests/test_duckdb_livekit.py tests/test_config.py
 ```
 
-Setting `FVOX_TEST_S3_ENDPOINT` selects the real-provider path and requires the bucket and credential variables; the region defaults to `us-east-1`. The tests require a bucket that has never had versioning enabled and write under isolated prefixes. Use synthetic audio only. Stop the container with `docker stop finchvox-minio-check` to discard the scratch data. Record the provider, outcome and date in [Developer Notes](DEVELOPER_NOTES.md#recording-storage).
+Setting `FVOX_TEST_S3_ENDPOINT` selects the real-provider path and requires the bucket and credential variables; the region defaults to `us-east-1`. The tests require a bucket that has never had versioning enabled and write under isolated prefixes. Use synthetic audio only. Stop the container with `docker stop finchvox-minio-check` to discard the scratch data. Record the provider version, setup, and outcome in [Developer Notes](DEVELOPER_NOTES.md#recording-storage).
 
 Browser-script tests (Node.js; no npm install required). `uv run pytest` runs these too, through `tests/test_browser_scripts.py`, and skips them when Node.js is not installed:
 

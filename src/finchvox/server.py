@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from threading import Timer
 
+import duckdb
 import grpc
 import uvicorn
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -45,6 +46,8 @@ from finchvox.duckdb_replay import DuckDBReplay
 from finchvox.recording_store import RecordingStore
 from finchvox.server_info import ServerInfo
 from finchvox.ui_routes import register_ui_routes
+
+_DELETE_CLEANUP_WAIT_SECONDS = 0.25
 
 
 class _ManagedHTTPServer(uvicorn.Server):
@@ -108,6 +111,8 @@ class UnifiedServer:
             maintenance=self.config.maintenance,
         )
         self._storage_ready = False
+        self._cleanup_wake: asyncio.Event | None = None
+        self._cleanup_pass: asyncio.Event | None = None
 
         # Server instances
         self.grpc_server = None
@@ -135,28 +140,52 @@ class UnifiedServer:
             await self._prepare_storage()
             async with self.recordings.lifespan(app):
                 stop_cleanup = asyncio.Event()
+                self._cleanup_wake = asyncio.Event()
+                self._cleanup_pass = asyncio.Event()
                 cleanup = asyncio.create_task(self._retry_recording_cleanup(stop_cleanup))
                 try:
                     yield
                 finally:
                     stop_cleanup.set()
+                    self._cleanup_wake.set()
                     await cleanup
+                    self._cleanup_wake = self._cleanup_pass = None
         finally:
             if self.grpc_server is not None:
                 await run_in_threadpool(self.grpc_server.stop(self.config.server.shutdown_grace_seconds).wait)
             self.capture.close()
 
     async def _retry_recording_cleanup(self, stop: asyncio.Event):
-        while not stop.is_set():
+        wake = self._cleanup_wake
+        while True:
             try:
-                await asyncio.wait_for(stop.wait(), timeout=self.config.maintenance.recording_reconcile_interval_seconds)
-                return
+                await asyncio.wait_for(wake.wait(), timeout=self.config.maintenance.recording_reconcile_interval_seconds)
             except TimeoutError:
                 pass
+            if stop.is_set():
+                return
+            wake.clear()
             try:
                 await run_in_threadpool(self.capture.reconcile_recordings)
-            except OSError:
+            except (OSError, duckdb.IOException):
                 logger.exception("Could not retry recording cleanup")
+            finally:
+                self._cleanup_pass.set()
+                self._cleanup_pass = asyncio.Event()
+
+    async def _delete_session(self, session_id: str) -> bool:
+        if self._cleanup_wake is None:
+            return await run_in_threadpool(self.capture.delete, session_id)
+        call_id = await run_in_threadpool(self.capture.hide_session, session_id)
+        if await run_in_threadpool(self.capture.deletion_complete, call_id):
+            return True
+        cleanup_pass = self._cleanup_pass
+        self._cleanup_wake.set()
+        try:
+            await asyncio.wait_for(cleanup_pass.wait(), timeout=_DELETE_CLEANUP_WAIT_SECONDS)
+        except TimeoutError:
+            return False
+        return await run_in_threadpool(self.capture.deletion_complete, call_id)
 
     def _create_app(self) -> FastAPI:
         """
@@ -182,7 +211,7 @@ class UnifiedServer:
         )
         register_ui_routes(
             app, self.data_dir, self.max_upload_bytes, server_info, recordings=self.recordings,
-            repository=self.sessions,
+            repository=self.sessions, delete_session=self._delete_session,
         )
         capture = self.capture
 

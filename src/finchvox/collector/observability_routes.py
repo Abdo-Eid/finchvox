@@ -7,8 +7,10 @@ The ``Authorization`` header LiveKit sends is never read, logged or stored.
 from collections.abc import Callable
 from typing import Annotated
 
+import duckdb
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import JSONResponse, Response
+from loguru import logger
 from starlette.concurrency import run_in_threadpool
 
 from .audio_handler import RecordingTooLargeError
@@ -20,6 +22,7 @@ from .config import (
 )
 from .livekit_recording import (
     LiveKitRecordingReceiver,
+    PendingRecordingConflict,
     PendingRecordingsFull,
     RecordingUploadError,
     UnsupportedRecordingFormat,
@@ -43,6 +46,7 @@ _RECORDING_ERRORS = {
     RecordingUploadError: status.HTTP_400_BAD_REQUEST,
     UnsupportedRecordingFormat: status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
     PendingRecordingsFull: status.HTTP_507_INSUFFICIENT_STORAGE,
+    PendingRecordingConflict: status.HTTP_409_CONFLICT,
     RecordingTooLargeError: status.HTTP_413_CONTENT_TOO_LARGE,
 }
 
@@ -95,6 +99,9 @@ def register_observability_routes(
             raise HTTPException(
                 status_code=_RECORDING_ERRORS[type(e)], detail=str(e)
             ) from e
+        except (OSError, duckdb.IOException) as error:
+            logger.exception("Could not save pending LiveKit recording")
+            raise HTTPException(status_code=503, detail="Recording upload is temporarily unavailable") from error
         return JSONResponse(
             status_code=status.HTTP_202_ACCEPTED,
             content={"status": "accepted"},

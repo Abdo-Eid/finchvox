@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 import aiofiles
+import duckdb
 from fastapi import UploadFile
 from google.protobuf.message import DecodeError
 from livekit.protocol.metrics import MetricsRecordingHeader
@@ -48,6 +49,10 @@ class UnsupportedRecordingFormat(ValueError):
 
 class PendingRecordingsFull(Exception):
     """The pending recording directory has reached its configured limit."""
+
+
+class PendingRecordingConflict(Exception):
+    """A different upload for this job has already been acknowledged."""
 
 
 def _checked_report(report: object) -> dict:
@@ -191,7 +196,9 @@ class LiveKitRecordingReceiver:
         )
         report = report_from_upload(header_bytes, chat_bytes)
         try:
-            report_bytes = json.dumps(report, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+            report_bytes = json.dumps(
+                report, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+            ).encode()
         except (ValueError, RecursionError) as error:
             raise RecordingUploadError("SessionReport cannot be saved as UTF-8 JSON") from error
         if await run_in_threadpool(self._deleted_job, report["job_id"]):
@@ -200,11 +207,6 @@ class LiveKitRecordingReceiver:
         async with self._enqueue_lock:
             await run_in_threadpool(self.pending_dir.mkdir, parents=True, exist_ok=True)
             destination = self.pending_dir / key
-            if destination.exists():
-                return  # A retry must not replace a pending, acknowledged upload.
-            if len(await run_in_threadpool(self._pending)) >= self.maintenance.pending_upload_limit:
-                raise PendingRecordingsFull("Too many LiveKit recordings are awaiting traces")
-
             staging = Path(
                 await run_in_threadpool(
                     tempfile.mkdtemp, prefix=".upload-", dir=self.pending_dir
@@ -225,7 +227,28 @@ class LiveKitRecordingReceiver:
         with session_write_lock(destination):
             if self._deleted_job(job_id):
                 raise RecordingUploadError("Recording belongs to a deleted call")
+            if destination.exists():
+                if not self._same_upload(staging, destination):
+                    raise PendingRecordingConflict("A different recording upload is already pending for this job")
+                return
+            if len(self._pending()) >= self.maintenance.pending_upload_limit:
+                raise PendingRecordingsFull("Too many LiveKit recordings are awaiting traces")
             staging.rename(destination)
+
+    @staticmethod
+    def _same_upload(staging: Path, destination: Path) -> bool:
+        files = sorted(path.name for path in staging.iterdir())
+        if files != sorted(path.name for path in destination.iterdir()):
+            return False
+        for name in files:
+            with (staging / name).open("rb") as incoming, (destination / name).open("rb") as saved:
+                if hashlib.file_digest(incoming, "sha256").digest() != hashlib.file_digest(saved, "sha256").digest():
+                    return False
+        return True
+
+    def _remove_pending(self, path: Path) -> None:
+        with session_write_lock(path), suppress(FileNotFoundError):
+            shutil.rmtree(path)
 
     @staticmethod
     async def _stage_audio(destination: Path, upload: UploadFile) -> None:
@@ -262,7 +285,7 @@ class LiveKitRecordingReceiver:
                         return
                     try:
                         await self._attach(path)
-                    except OSError:
+                    except (OSError, duckdb.IOException):
                         self._failed_attachments.add(path.name)
                         logger.exception(f"Could not attach pending LiveKit recording {path.name}")
             except OSError:
@@ -277,21 +300,18 @@ class LiveKitRecordingReceiver:
         # A missing report means attachment finished before the previous process
         # could remove the spool directory.
         if not report_file.exists():
-            with suppress(FileNotFoundError):
-                await run_in_threadpool(shutil.rmtree, path)
+            await run_in_threadpool(self._remove_pending, path)
             self._failed_attachments.discard(path.name)
             return
         try:
             report = _checked_report(json.loads(await run_in_threadpool(report_file.read_text, encoding="utf-8")))
         except (ValueError, RecursionError):
             logger.exception(f"Discarding invalid pending LiveKit report in {path.name}")
-            with suppress(FileNotFoundError):
-                await run_in_threadpool(shutil.rmtree, path)
+            await run_in_threadpool(self._remove_pending, path)
             self._failed_attachments.discard(path.name)
             return
         if await run_in_threadpool(self._deleted_job, report["job_id"]):
-            with suppress(FileNotFoundError):
-                await run_in_threadpool(shutil.rmtree, path)
+            await run_in_threadpool(self._remove_pending, path)
             self._failed_attachments.discard(path.name)
             return
         trace_id = await run_in_threadpool(self._resolve_trace, report)
@@ -300,11 +320,10 @@ class LiveKitRecordingReceiver:
                 logger.warning(
                     f"Expiring LiveKit recording without a matching trace: {report['job_id']!r}"
                 )
-                await run_in_threadpool(shutil.rmtree, path)
+                await run_in_threadpool(self._remove_pending, path)
                 self._failed_attachments.discard(path.name)
             return
         await run_in_threadpool(self._publish, path, trace_id, report)
         self._failed_attachments.discard(path.name)
         logger.info(f"Attached LiveKit recording to trace {trace_id[:8]}...")
-        with suppress(FileNotFoundError):
-            await run_in_threadpool(shutil.rmtree, path)
+        await run_in_threadpool(self._remove_pending, path)

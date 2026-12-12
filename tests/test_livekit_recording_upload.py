@@ -7,6 +7,7 @@ import json
 import time
 from threading import Event
 
+import duckdb
 import httpx2
 import pytest
 from fastapi.testclient import TestClient
@@ -326,10 +327,39 @@ def test_duplicate_upload_does_not_consume_another_pending_slot(server):
     unified, client = server
     unified.recordings.maintenance = MaintenanceSettings(pending_upload_limit=1)
     assert upload(client).status_code == 202
-    assert upload(client, audio=False).status_code == 202
+    assert upload(client).status_code == 202
+    assert upload(client, audio=False).status_code == 409
     assert upload(client, header_bytes=header("AJ_second")).status_code == 507
     write_span(unified)
     wait_for_report(client)
+    assert client.get(audio_url()).content == AUDIO
+
+
+def test_adding_audio_to_a_pending_report_is_a_conflict(server):
+    unified, client = server
+    assert upload(client, audio=False).status_code == 202
+    assert upload(client).status_code == 409
+    write_span(unified)
+    wait_for_report(client)
+    assert client.get(audio_url()).status_code == 404
+
+
+def test_a_duckdb_read_error_does_not_stop_the_attachment_worker(server, monkeypatch):
+    unified, client = server
+    resolve = unified.recordings._resolve_trace
+    failed = Event()
+
+    def unavailable_once(report):
+        if not failed.is_set():
+            failed.set()
+            raise duckdb.IOException("simulated read failure")
+        return resolve(report)
+
+    monkeypatch.setattr(unified.recordings, "_resolve_trace", unavailable_once)
+    write_span(unified)
+    assert upload(client).status_code == 202
+    assert failed.wait(5)
+    assert wait_for_report(client)["job_id"] == JOB_ID
     assert client.get(audio_url()).content == AUDIO
 
 

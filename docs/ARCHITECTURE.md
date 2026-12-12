@@ -23,11 +23,11 @@ The Python integration can send a local copy without replacing Cloud uploads. [`
 
 ## Match and store the evidence
 
-The trace ID identifies the group of timed steps. [DuckDB capture](../src/finchvox/duckdb_capture.py) stores trace membership, spans, logs, reports, environment snapshots, recording references, and upload receipts in `<data-dir>/evidence.duckdb`. Recording bytes go through [the recording store](../src/finchvox/recording_store.py), which uses obstore against local disk or S3-compatible storage, and are keyed by trace and content digest. [The replay repository](../src/finchvox/duckdb_replay.py) keeps existing session links and reads the same committed evidence for the UI and ZIP exports. [The delivery module](../src/finchvox/recording_response.py) serves audio ranges for both backends.
+The trace ID identifies the group of timed steps. [DuckDB capture](../src/finchvox/duckdb_capture.py) stores trace membership, spans, logs, reports, environment snapshots, recording references, and upload receipts in `<data-dir>/evidence.duckdb`. Recording bytes go through [the recording store](../src/finchvox/recording_store.py), which uses obstore against local disk or S3-compatible storage. Recording keys use a filesystem-safe encoding of the trace ID and a digest of the contents. [The replay repository](../src/finchvox/duckdb_replay.py) keeps existing session links and reads the same committed evidence for the UI and ZIP exports. [The delivery module](../src/finchvox/recording_response.py) serves audio ranges for both backends.
 
 See [Recording storage in Developer Notes](DEVELOPER_NOTES.md#recording-storage) for backend decisions and verification.
 
-The LiveKit job ID identifies the agent job, not the trace. The collector uses accepted spans to establish matching claims before committing links and evidence together. In the SDK upload path, the [recording receiver](../src/finchvox/collector/livekit_recording.py) saves the upload and waits for a unique call trace with that job ID, ignoring shutdown-only spans when matching. `202 Accepted` means it was saved, not that it is attached. A malformed report is rejected, and a bad saved upload does not stop attachment for other calls.
+The LiveKit job ID identifies the agent job, not the trace. The collector uses accepted spans to establish matching claims before committing links and evidence together. A saved trace without job evidence can later join a uniquely matched call without changing its replay address. In the SDK upload path, the [recording receiver](../src/finchvox/collector/livekit_recording.py) saves the upload and waits for a unique conversation trace with that job ID. `202 Accepted` means it was saved, not that it is attached. A malformed report is rejected, and a bad saved upload does not stop attachment for other calls.
 
 The Python auto-report endpoint requires a unique LiveKit job. With no reliable match it returns `404` instead of queuing the report. Supplying a trace ID directly bypasses job matching. A recording saved before the trace remains private; replay resolves audio through a published trace.
 
@@ -53,7 +53,7 @@ The [versioned API](../src/finchvox/analysis_routes.py) asks the [SQL reader](..
 
 ## Import and export sessions
 
-ZIP upload validates the archive in a temporary directory, then publishes it in DuckDB. ZIP export reads a saved trace and its artifacts. Startup opens the configured store directly; it does not import loose archives. See [data and privacy](../docs-site/src/content/docs/reference/data-and-privacy.md) for the data directory and backup layout.
+ZIP upload validates the archive in a temporary directory, then publishes it in DuckDB. ZIP export reads a saved trace and its artifacts. Startup checks the database version and table layout before binding to storage or running recovery. Earlier development stores move through explicit ZIP exports. See [data and privacy](../docs-site/src/content/docs/reference/data-and-privacy.md) for the data directory and backup layout.
 
 ## Adding a storage backend
 

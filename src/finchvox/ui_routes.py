@@ -1,3 +1,4 @@
+from collections.abc import Awaitable, Callable
 from functools import wraps
 from pathlib import Path
 from typing import Annotated
@@ -344,6 +345,7 @@ def register_ui_routes(
     *,
     recordings: LiveKitRecordingReceiver | None = None,
     repository: ReplayRepository,
+    delete_session: Callable[[str], Awaitable[bool]] | None = None,
 ):
     if data_dir is None:
         data_dir = get_default_data_dir()
@@ -390,9 +392,12 @@ def register_ui_routes(
         "/api/sessions/{session_id}", status_code=204, response_class=Response,
         responses={202: {"description": "Session hidden; recording cleanup is pending"}},
     )
-    def delete_session(session_id: str) -> Response:
+    async def delete_session_route(session_id: str) -> Response:
         try:
-            complete = repository.delete(session_id)
+            if delete_session is None:
+                complete = await run_in_threadpool(repository.delete, session_id)
+            else:
+                complete = await delete_session(session_id)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         except FileNotFoundError as e:

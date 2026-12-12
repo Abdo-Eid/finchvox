@@ -51,10 +51,6 @@ FINALIZED_AUDIO_EXTENSIONS = (".opus", ".wav", ".mp3", ".ogg", ".flac", ".webm",
 # Formats whose audio is already compressed, so zipping them again only costs time.
 ALREADY_COMPRESSED_AUDIO = {".opus", ".ogg", ".mp3", ".webm", ".m4a", ".flac"}
 
-MAX_LOG_BATCH_SIZE = 100
-LOG_FLUSH_INTERVAL = 5.0
-
-
 def get_default_data_dir() -> Path:
     return ServerSettings().data_dir
 

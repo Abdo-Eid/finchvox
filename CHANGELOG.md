@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A slow upload keeps the playback start saved when it began writing the recording. Retrying an earlier redirected upload no longer replaces a report from a ZIP import, and case-distinct imported traces no longer share recording files.
+- LiveKit job metadata can attach an earlier unclassified trace to its call without changing the replay URL. Transient database I/O errors no longer stop redirected recording attachment.
+- Finchvox checks the complete database layout at startup, and deletion can report pending cleanup while the recording store is still busy.
 - Rejected spans cannot change LiveKit job matching. A malformed redirected recording report is rejected without stopping attachment for other calls.
 - Recordings uploaded ahead of a trace stay unavailable in replay until the trace is published.
 - Replay uses a log's observed time when the event time is absent, including when the request limits the number of logs.

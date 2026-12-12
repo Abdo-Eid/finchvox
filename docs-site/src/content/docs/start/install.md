@@ -31,4 +31,6 @@ Keep the Git URL: installing `finchvox` by name from PyPI gets the upstream pack
 
 ## Before connecting the agent
 
+If you used an earlier development build, [start with a clean data directory](../../reference/data-and-privacy/#start-with-a-clean-data-directory).
+
 If you already have a room-based LiveKit agent (Agents 1.8.9+), continue to [Connect a LiveKit agent](../connect/). If a different app answers on port `3000`, check [Troubleshooting](../../guides/troubleshooting/).

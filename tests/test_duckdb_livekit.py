@@ -41,7 +41,7 @@ from finchvox.collector.otlp_records import log_record, span_record
 from finchvox.config import FinchvoxConfig, MaintenanceSettings, ServerSettings
 from finchvox.duckdb_capture import DuckDBCapture
 from finchvox.livekit import upload_session_artifacts
-from finchvox.recording_store import RecordingStoreMismatch
+from finchvox.recording_store import BINDING_FILE, OWNER_KEY, RecordingStoreMismatch
 from finchvox.server import UnifiedServer
 from finchvox.session import Session
 from tests import test_pipecat_session as saved_pipecat
@@ -272,10 +272,10 @@ def _capture_until_killed(data_dir, stage, pipe, s3=None):
                 put(*args)
                 reached()
 
-            def pause_publication(*args):
-                size = stage_recording(*args)
+            def pause_publication(*args, **kwargs):
+                staged = stage_recording(*args, **kwargs)
                 reached()
-                return size
+                return staged
 
             if stage in {"journaled", "stored"}:
                 server.capture.store.put = pause_put
@@ -297,7 +297,7 @@ def _capture_until_killed(data_dir, stage, pipe, s3=None):
         if stage == "queued":
             assert upload_recording(client, recording()).status_code == 202
         elif stage == "hidden":
-            def before_purge(call_id):
+            def before_purge(call_id=None):
                 pipe.send(stage)
                 pipe.recv()
 
@@ -449,6 +449,42 @@ def test_start_rejects_a_recording_without_a_write_journal_entry(tmp_path, has_j
         assert connection.execute("SELECT artifact FROM recording_refs").fetchone() == ("original.wav",)
 
 
+def test_start_rejects_an_unversioned_analysis_schema(tmp_path):
+    with duckdb.connect(tmp_path / "evidence.duckdb") as connection:
+        connection.execute("CREATE TABLE sessions (session_id VARCHAR PRIMARY KEY, start_time BIGINT)")
+    with pytest.raises(RecordingStoreMismatch, match="Start with a clean data directory"):
+        UnifiedServer(data_dir=tmp_path)
+    assert not (tmp_path / "recording-store.json").exists()
+
+
+def test_start_rejects_a_versioned_database_with_missing_columns(tmp_path):
+    DuckDBCapture(tmp_path).close()
+    with duckdb.connect(tmp_path / "evidence.duckdb") as connection:
+        connection.execute("ALTER TABLE sessions DROP COLUMN max_reply_latency_ms")
+    with pytest.raises(RecordingStoreMismatch, match="Start with a clean data directory"):
+        UnifiedServer(data_dir=tmp_path)
+
+
+def test_offline_capture_does_not_create_a_store_at_a_mistyped_path(tmp_path):
+    missing = tmp_path / "typo"
+    with pytest.raises(FileNotFoundError, match="evidence.duckdb"):
+        DuckDBCapture(missing, existing_only=True)
+    assert not missing.exists()
+
+
+def test_offline_capture_cannot_claim_a_new_store_for_an_existing_database(tmp_path):
+    DuckDBCapture(tmp_path).close()
+    binding = tmp_path / BINDING_FILE
+    marker = tmp_path / "recordings" / OWNER_KEY
+    binding.unlink()
+    marker.unlink()
+
+    with pytest.raises(RecordingStoreMismatch, match=BINDING_FILE):
+        DuckDBCapture(tmp_path, existing_only=True)
+    assert not binding.exists()
+    assert not marker.exists()
+
+
 @pytest.mark.parametrize("backend", ["s3"])
 def test_the_same_call_replays_from_s3_storage(tmp_path, store_factory):
     store = store_factory()
@@ -535,15 +571,16 @@ def test_delete_wins_over_a_replacement_in_flight(tmp_path, store_factory, monke
             removal = pool.submit(client.delete, SESSION)
             assert hidden.wait(10)
             assert client.get(f"{SESSION}/audio").status_code == 404
+            assert removal.result(timeout=2).status_code == 202
         finally:
             proceed.set()
         assert upload.result(timeout=10).status_code == 404
-        assert removal.result(timeout=10).status_code == 204
+        assert client.delete(SESSION).status_code == 204
         assert not store.list(f"{TRACE.hex()}/")
 
 
-@pytest.mark.parametrize("redirected", [False, True])
-def test_old_upload_cannot_replace_audio_imported_from_zip(tmp_path, store_factory, monkeypatch, redirected):
+@pytest.mark.parametrize("upload_kind", ["explicit", "redirected", "report_only"])
+def test_old_upload_cannot_replace_evidence_imported_from_zip(tmp_path, store_factory, monkeypatch, upload_kind):
     store = store_factory()
     server = UnifiedServer(data_dir=tmp_path, store=store)
     path = f"/collector/livekit/{TRACE.hex()}/audio"
@@ -560,26 +597,64 @@ def test_old_upload_cannot_replace_audio_imported_from_zip(tmp_path, store_facto
     monkeypatch.setattr(server.recordings, "_attach", signal_attachment)
     with TestClient(server.app) as client:
         def send_old():
-            if redirected:
-                assert upload_recording(client, old).status_code == 202
+            if upload_kind == "explicit":
+                assert client.post(path, files={"audio": ("call.wav", old)}).status_code == 201
+            else:
+                if upload_kind == "report_only":
+                    header = MetricsRecordingHeader(job_id=JOB, session_summary=json.dumps(report()))
+                    response = client.post("/observability/recordings/v0", files={"header": ("header", header.SerializeToString())})
+                else:
+                    response = upload_recording(client, old)
+                assert response.status_code == 202
                 assert attached.wait(10)
                 attached.clear()
-            else:
-                assert client.post(path, files={"audio": ("call.wav", old)}).status_code == 201
 
-        send(client, "traces", traces())
+        send(client, "traces", traces(span_measurement=False))
         send_old()
         exported = client.get(f"{SESSION}/download")
         destination = io.BytesIO()
         with ZipFile(io.BytesIO(exported.content)) as source, ZipFile(destination, "w") as archive:
             for name in source.namelist():
-                archive.writestr(name, replacement if name.endswith("/audio.wav") else source.read(name))
+                if name.endswith("/audio.wav"):
+                    continue
+                content = source.read(name)
+                if name.endswith("/livekit_report.json"):
+                    summary = json.loads(content)
+                    summary["chat_history"]["items"][0]["metrics"]["e2e_latency"] = 3.5
+                    content = json.dumps(summary)
+                archive.writestr(name, content)
+            archive.writestr(f"{TRACE.hex()}/audio.wav", replacement)
         assert client.post("/api/sessions/upload", files={"file": ("replacement.zip", destination.getvalue())}).status_code == 200
         server.capture.reconcile_recordings()
         assert len(store.list(f"{TRACE.hex()}/")) == 1
         send_old()
         assert len(store.list(f"{TRACE.hex()}/")) == 1
         assert client.get(f"{SESSION}/audio").content == replacement
+        if upload_kind != "explicit":
+            assert analysis(client, "replies").json()["rows"][0]["reply_latency_ms"] == 3500
+
+
+def test_case_distinct_zip_traces_have_separate_recordings(tmp_path, store_factory):
+    server = UnifiedServer(data_dir=tmp_path, store=store_factory())
+    audio = recording()
+    with TestClient(server.app) as client:
+        for trace_id, alias in (("Demo", "first"), ("demo", "second")):
+            span = {
+                "trace_id_hex": trace_id, "span_id_hex": ROOT.hex(), "name": "test",
+                "start_time_unix_nano": START, "end_time_unix_nano": START + 1,
+            }
+            bundle = io.BytesIO()
+            with ZipFile(bundle, "w") as archive:
+                archive.writestr(f"{alias}/trace_{alias}.jsonl", json.dumps(span))
+                archive.writestr(f"{alias}/audio.wav", audio)
+            response = client.post("/api/sessions/upload", files={"file": ("session.zip", bundle.getvalue())})
+            assert response.status_code == 200, response.text
+            assert client.get(f"/api/sessions/{alias}/audio").content == audio
+
+        keys = [item["path"].casefold() for item in server.capture.store.list() if item["path"].endswith(".wav")]
+        assert len(set(keys)) == 2
+        assert client.delete("/api/sessions/first").status_code == 204
+        assert client.get("/api/sessions/second/audio").content == audio
 
 
 @pytest.mark.parametrize("backend", ["s3"])
@@ -852,6 +927,33 @@ def test_recording_replacement_preserves_previous_bytes_and_timing_until_commit(
         assert client.get(f"{SESSION}/audio").content == new_audio
 
 
+def test_slow_audio_uses_the_report_start_at_journaling(tmp_path, monkeypatch):
+    server = UnifiedServer(data_dir=tmp_path)
+    uploading, resume = Event(), Event()
+    put = server.capture.store.put
+
+    def paused_put(*args):
+        uploading.set()
+        assert resume.wait(10)
+        put(*args)
+
+    monkeypatch.setattr(server.capture.store, "put", paused_put)
+    with TestClient(server.app) as client, ThreadPoolExecutor(max_workers=1) as pool:
+        send(client, "traces", traces())
+        summary = report()
+        assert client.post("/collector/livekit/report", json=summary).status_code == 201
+        route = f"/collector/livekit/{TRACE.hex()}/audio"
+        request = pool.submit(client.post, route, files={"audio": ("call.wav", recording())})
+        try:
+            assert uploading.wait(10)
+            summary["audio_recording_started_at"] = 1796893203
+            assert client.post("/collector/livekit/report", json=summary).status_code == 201
+        finally:
+            resume.set()
+        assert request.result(timeout=10).status_code == 201
+        assert client.get(f"{SESSION}/trace").json()["audio_start_time_unix_nano"] == 1796893200500000000
+
+
 def test_session_zips_round_trip_on_a_fresh_server(tmp_path):
     original = tmp_path / "sources" / "archive-booking"
     original.mkdir(parents=True)
@@ -944,6 +1046,59 @@ def test_early_related_trace_and_report_measurement_are_published_with_the_call(
         assert client.delete(SESSION).status_code == 204
         assert client.get(related_path).status_code == 404
         assert analysis(client, "replies").json()["total_count"] == 0
+
+
+@pytest.mark.parametrize("anchor_order", ["before_late_job", "after_late_job", "already_deleted", "conflicting_jobs"])
+def test_late_job_metadata_classifies_a_provisional_trace(tmp_path, anchor_order):
+    related_id = b"\x22" * 16
+    related_path = f"/api/sessions/{related_id.hex()}/trace"
+    request = ExportTraceServiceRequest()
+    spans = request.resource_spans.add().scope_spans.add().spans
+    spans.add(trace_id=related_id, span_id=ROOT, name="job_shutdown",
+              start_time_unix_nano=START, end_time_unix_nano=START + 2)
+    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+        if anchor_order in ("before_late_job", "already_deleted"):
+            send(client, "traces", traces())
+        send(client, "traces", request.SerializeToString())
+        assert client.get(related_path).status_code == 200
+        if anchor_order == "already_deleted":
+            assert client.delete(SESSION).status_code == 204
+
+        del spans[:]
+        spans.add(trace_id=related_id, span_id=TURN, name="late_job_metadata",
+                  start_time_unix_nano=START + 2, end_time_unix_nano=START + 3,
+                  attributes=[KeyValue(key="lk.job_id", value=AnyValue(string_value=JOB))])
+        result = ExportTraceServiceResponse.FromString(send(client, "traces", request.SerializeToString()).content)
+        assert result.partial_success.rejected_spans == int(anchor_order == "already_deleted")
+
+        if anchor_order == "conflicting_jobs":
+            spans[0].span_id = MODEL
+            spans[0].attributes[0].value.string_value = "AJ_other"
+            assert not send(client, "traces", request.SerializeToString()).content
+            send(client, "traces", traces())
+            assert client.delete(SESSION).status_code == 204
+            assert client.get(related_path).status_code == 200
+            return
+
+        if anchor_order != "already_deleted":
+            if anchor_order == "after_late_job":
+                send(client, "traces", traces())
+            assert [span["name"] for span in client.get(related_path).json()["spans"]] == [
+                "job_shutdown", "late_job_metadata",
+            ]
+            assert client.delete(SESSION).status_code == 204
+        assert client.get(related_path).status_code == 404
+
+
+@pytest.mark.parametrize("span_measurement", [False, True])
+def test_report_without_changed_analysis_keeps_cursor_valid(tmp_path, span_measurement):
+    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+        send(client, "traces", traces(span_measurement=span_measurement))
+        before = analysis(client, "spans", limit=1).json()
+        summary = report()
+        summary.pop("chat_history")
+        assert client.post("/collector/livekit/report", json=summary).status_code == 201
+        assert analysis(client, "spans", limit=1, cursor=before["next_cursor"]).status_code == 200
 
 
 @asynccontextmanager
