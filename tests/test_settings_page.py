@@ -12,6 +12,7 @@ from finchvox.cli import main
 from finchvox.collector.config import BYTES_PER_MB
 from finchvox.server import UnifiedServer
 from finchvox.server_info import ServerInfo
+from tests.auth_helpers import client_for
 from tests.file_session_fixtures import register_file_fixture_routes
 
 
@@ -47,7 +48,6 @@ def test_server_information_without_the_unified_server(client, tmp_path):
         "data_dir": str(tmp_path),
         "host": None,
         "http_port": None,
-        "grpc_port": None,
         "max_upload_mb": 256,
         "in_container": server_info_module.running_in_container(),
     }
@@ -65,14 +65,15 @@ def test_container_is_detected_from_the_engine_marker_file(tmp_path, monkeypatch
 
 def test_unified_server_reports_its_startup_settings(tmp_path):
     server = UnifiedServer(
-        port=3333, grpc_port=4444, host="127.0.0.1", data_dir=tmp_path,
+        port=3333, host="127.0.0.1", data_dir=tmp_path,
         max_upload_bytes=2048 * BYTES_PER_MB,
     )
 
-    info = TestClient(server.app).get("/api/settings/server").json()
+    with client_for(server) as client:
+        info = client.get("/api/settings/server").json()
 
     assert info["http_port"] == 3333
-    assert info["grpc_port"] == 4444
+    assert "grpc_port" not in info
     assert info["host"] == "127.0.0.1"
     assert info["max_upload_mb"] == 2048
     assert info["data_dir"] == str(tmp_path)

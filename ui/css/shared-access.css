@@ -1,0 +1,83 @@
+/* Account pages (sign-in, setup, invites, Team, timing access, connect).
+   They reuse the app's header, hero and settings card from app.css; this file
+   only adds the form layout and the copy-ready settings blocks. */
+
+.account-main { width: min(460px, calc(100% - 48px)); margin: 0 auto; padding: 42px 0 72px; }
+.account-main-wide { width: min(720px, calc(100% - 48px)); }
+.account-main .sessions-hero { margin-bottom: 20px; }
+.account-main .sessions-hero p code,
+.account-card code { font: calc(12px * var(--text-scale)) ui-monospace, SFMono-Regular, Menlo, monospace; color: rgba(255,255,255,.7); }
+.account-card { padding: 8px 20px 18px; }
+.account-card p { color: rgba(255,255,255,.62); font-size: calc(14px * var(--text-scale)); line-height: 1.55; margin: 14px 0; }
+.account-card h2 { margin: 20px 0 8px; }
+.account-card a { color: var(--accent-label); }
+
+.account-card label { display: flex; flex-direction: column; gap: 6px; margin: 14px 0; color: rgba(255,255,255,.78); font-size: calc(13px * var(--text-scale)); }
+.account-card input {
+    box-sizing: border-box; width: 100%; min-height: 36px; padding: 6px 10px; border-radius: 5px;
+    border: 1px solid rgba(255,255,255,.09); background: var(--bg-elevated); color: rgba(255,255,255,.88);
+    font-family: inherit; font-size: calc(14px * var(--text-scale));
+}
+.account-card input:focus-visible { outline: none; border-color: rgba(var(--accent-rgb),.65); box-shadow: 0 0 0 1px rgba(var(--accent-rgb),.35); }
+/* Same type as .chrome-button, so a row of actions reads as one set. */
+.account-card .sessions-primary-button { font: 500 calc(13px * var(--text-scale)) ui-monospace, SFMono-Regular, Menlo, monospace; }
+.account-card form > .sessions-primary-button { width: 100%; height: 38px; margin-top: 6px; }
+.account-hint { margin: -6px 0 14px; color: rgba(255,255,255,.4); font-size: calc(12px * var(--text-scale)); }
+.account-card p.account-hint { margin: 10px 0; color: rgba(255,255,255,.4); font-size: calc(12px * var(--text-scale)); }
+.account-card p.account-error { padding: 10px 12px; border: 1px solid rgba(255,137,153,.3); border-radius: 6px; background: rgba(255,137,153,.07); color: var(--danger); }
+.account-notice { margin: 14px 0 6px; padding: 4px 14px; border: 1px solid rgba(var(--accent-2-rgb),.25); border-radius: 7px; background: rgba(var(--accent-2-rgb),.05); }
+p.account-notice { padding: 10px 14px; color: var(--primary-button-ink); }
+
+.account-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.account-actions .sessions-primary-button { height: 30px; }
+
+/* Team lists: plain rows (not boxes, so they don't read as inputs), each with its own actions. */
+.account-list { list-style: none; margin: 0 0 4px; padding: 0; }
+.account-list li {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 44px; padding: 6px 2px;
+    border-bottom: 1px solid rgba(255,255,255,.06); color: rgba(255,255,255,.86); font-size: calc(14px * var(--text-scale));
+}
+.account-name { font-weight: 500; overflow-wrap: anywhere; }
+.account-state {
+    padding: 1px 7px; border-radius: 4px; background: rgba(255,255,255,.05); color: rgba(255,255,255,.5);
+    font: calc(11px * var(--text-scale)) ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.account-row-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.account-row-actions form { margin: 0; }
+.account-list .account-empty { color: rgba(255,255,255,.34); }
+
+/* "Invite someone" / "Add a deployment": the only text boxes, for names not listed yet. */
+.account-add { margin: 14px 0 6px; }
+.account-card .account-add label { margin: 0 0 6px; }
+.account-add-row { display: flex; gap: 8px; }
+.account-add-row input { flex: 1; min-width: 0; }
+.account-add-row .sessions-primary-button { flex: none; height: 36px; }
+
+/* Copy-ready lines: credentials, links and environment settings */
+.account-card h3 { margin: 16px 0 6px; color: rgba(255,255,255,.7); font-size: calc(13px * var(--text-scale)); font-weight: 600; }
+.connect-line { display: flex; gap: 8px; align-items: stretch; margin: 8px 0; }
+.connect-line code {
+    flex: 1; min-width: 0; padding: 8px 10px; border-radius: 5px; overflow-wrap: anywhere;
+    border: 1px solid rgba(255,255,255,.07); background: var(--bg-elevated); color: var(--code-ink);
+}
+.connect-line .chrome-button { flex: none; }
+.connect-more { margin: 14px 0 4px; }
+.connect-more summary { display: inline-flex; gap: 6px; align-items: center; list-style: none; cursor: pointer; color: rgba(255,255,255,.55); font-size: calc(13px * var(--text-scale)); }
+.connect-more summary:hover { color: rgba(255,255,255,.82); }
+.connect-more summary::-webkit-details-marker { display: none; }
+.connect-more summary .icon { transition: transform .15s; }
+.connect-more[open] summary .icon { transform: rotate(90deg); }
+
+.account-card p.connect-waiting { display: flex; align-items: center; gap: 10px; margin-top: 18px; padding-top: 14px; border-top: 1px solid rgba(255,255,255,.05); color: rgba(255,255,255,.5); }
+.connect-pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--cyan); animation: connect-pulse 1.6s ease-in-out infinite; }
+.connect-waiting.arrived { color: var(--primary-button-ink); }
+.connect-waiting.arrived .connect-pulse { animation: none; background: var(--primary-button-ink); }
+@keyframes connect-pulse { 50% { opacity: .25; } }
+@media (prefers-reduced-motion: reduce) { .connect-pulse { animation: none; } }
+
+@media (max-width: 700px) {
+    .account-main, .account-main-wide { width: min(100% - 28px, 720px); padding-top: 28px; }
+    .account-card { padding: 4px 14px 14px; }
+    .connect-line, .account-add-row { flex-direction: column; }
+    .account-row-actions { margin-left: 0; width: 100%; }
+}

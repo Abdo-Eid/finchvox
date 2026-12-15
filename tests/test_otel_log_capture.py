@@ -8,28 +8,36 @@ from opentelemetry.instrumentation.logging.handler import LoggingHandler
 from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 
-import finchvox
+import finchvox.livekit as livekit_helpers
+from finchvox.client import Connection
+
+CONNECTION = Connection("http://finchvox:3000", "fvox_upload_test_token")
 
 
 def otel_handlers(root):
     return [
         handler
         for handler in root.handlers
-        if isinstance(handler, (LoggingHandler, finchvox.TraceContextLoggingHandler))
+        if isinstance(handler, LoggingHandler) or type(handler).__name__ == "TraceContextLoggingHandler"
     ]
 
 
 @pytest.fixture
 def isolated_log_capture(monkeypatch):
-    from opentelemetry.exporter.otlp.proto.grpc import _log_exporter
+    from opentelemetry.exporter.otlp.proto.http import _log_exporter
 
     root = logging.getLogger()
     monkeypatch.setattr(root, "handlers", [])
     monkeypatch.setattr(root, "level", logging.DEBUG)
-    monkeypatch.setattr(finchvox, "_setup_loguru_bridge", lambda: None)
-    monkeypatch.setattr(finchvox, "_get_pipecat_context", get_current)
     exporter = InMemoryLogRecordExporter()
-    monkeypatch.setattr(_log_exporter, "OTLPLogExporter", lambda **kwargs: exporter)
+    exporter_kwargs = []
+
+    def make_exporter(**kwargs):
+        exporter_kwargs.append(kwargs)
+        return exporter
+
+    monkeypatch.setattr(_log_exporter, "OTLPLogExporter", make_exporter)
+    exporter.kwargs = exporter_kwargs
     instrumentor = LoggingInstrumentor()
     already_instrumented = instrumentor.is_instrumented_by_opentelemetry
 
@@ -43,13 +51,23 @@ def isolated_log_capture(monkeypatch):
         handler.close()
 
 
+def pipecat_setup(monkeypatch):
+    pytest.importorskip("pipecat")
+    import finchvox.pipecat as pipecat_helpers
+
+    monkeypatch.setattr(pipecat_helpers, "_setup_loguru_bridge", lambda: None)
+    monkeypatch.setattr(pipecat_helpers, "_get_pipecat_context", get_current)
+    return pipecat_helpers
+
+
 @pytest.mark.parametrize("platform", ["livekit", "pipecat"])
-def test_explicit_log_handler_preserves_context_and_source(isolated_log_capture, platform):
+def test_explicit_log_handler_preserves_context_and_source(isolated_log_capture, monkeypatch, platform):
     root, exporter = isolated_log_capture
     if platform == "livekit":
-        provider = finchvox._setup_livekit_log_export("agent", "localhost:4317", True)
+        provider = livekit_helpers._setup_log_export("agent", CONNECTION)
     else:
-        finchvox._setup_log_capture("agent", "localhost:4317", True)
+        pipecat_helpers = pipecat_setup(monkeypatch)
+        pipecat_helpers._setup_log_capture("agent", CONNECTION)
         provider = otel_handlers(root)[0]._otel_handler._logger_provider
         assert len(otel_handlers(root)) == 1  # No automatic second OTel handler.
 
@@ -79,20 +97,34 @@ def test_explicit_log_handler_preserves_context_and_source(isolated_log_capture,
     assert message.attributes["code.line.number"] == 42
 
 
+def test_logs_are_exported_over_http_with_the_upload_credential(isolated_log_capture):
+    _, exporter = isolated_log_capture
+
+    livekit_helpers._setup_log_export("agent", CONNECTION)
+
+    assert exporter.kwargs == [
+        {
+            "endpoint": "http://finchvox:3000/ingest/otlp/v1/logs",
+            "headers": {"Authorization": "Bearer fvox_upload_test_token"},
+            "timeout": livekit_helpers._OTLP_TIMEOUT_SECONDS,
+        }
+    ]
+
+
 def test_livekit_log_setup_does_not_add_duplicate_handlers(isolated_log_capture):
     root, _ = isolated_log_capture
-    first = finchvox._setup_livekit_log_export("agent", "localhost:4317", True)
-    second = finchvox._setup_livekit_log_export("agent", "localhost:4317", True)
+    first = livekit_helpers._setup_log_export("agent", CONNECTION)
+    second = livekit_helpers._setup_log_export("agent", CONNECTION)
 
     assert second is first
     assert len(otel_handlers(root)) == 1
 
 
-def test_livekit_does_not_export_otlp_failures_to_the_same_collector(isolated_log_capture):
+def test_livekit_does_not_export_otlp_failures_to_the_same_finchvox(isolated_log_capture):
     _, exporter = isolated_log_capture
-    provider = finchvox._setup_livekit_log_export("agent", "localhost:4317", True)
+    provider = livekit_helpers._setup_log_export("agent", CONNECTION)
 
-    logging.getLogger("opentelemetry.exporter.otlp.proto.grpc.exporter").error("Export failed")
+    logging.getLogger("opentelemetry.exporter.otlp.proto.http.trace_exporter").error("Export failed")
     logging.getLogger("livekit.agents").warning("Application message")
     assert provider.force_flush()
 

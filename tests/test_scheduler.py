@@ -180,7 +180,7 @@ async def test_server_starts_compression_immediately_and_stops_its_scheduler(tmp
     monkeypatch.setattr("finchvox.server.AsyncIOScheduler", iter(schedulers).__next__)
     monkeypatch.setattr("finchvox.server.compress_pending_sessions", compress)
     for server in servers:
-        monkeypatch.setattr(server, "start_grpc", AsyncMock())
+        monkeypatch.setattr(server, "_prepare_storage", AsyncMock())
         monkeypatch.setattr(server, "start_http", serve)
 
     await asyncio.gather(*(server.start() for server in servers))

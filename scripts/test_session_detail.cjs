@@ -6,6 +6,8 @@ const vm = require('node:vm');
 
 const source = readFileSync(join(__dirname, '../ui/js/session_detail.js'), 'utf8');
 const logsSource = readFileSync(join(__dirname, '../ui/js/logs_view.js'), 'utf8');
+const audioSource = readFileSync(join(__dirname, '../ui/js/audio_player.js'), 'utf8');
+const traceSource = readFileSync(join(__dirname, '../ui/js/trace_view.js'), 'utf8');
 
 function setup({ response = { ok: true } } = {}) {
     const calls = [];
@@ -14,7 +16,7 @@ function setup({ response = { ok: true } } = {}) {
         location: { replace(path) { calls.push(['navigate', path]); } },
     };
     const mixin = () => ({});
-    const app = vm.runInNewContext(`${logsSource}\n${source}\nsessionDetailApp()`, {
+    const app = vm.runInNewContext(`${logsSource}\n${audioSource}\n${traceSource}\n${source}\nsessionDetailApp()`, {
         window,
         URLSearchParams,
         document: { activeElement: null, querySelector: () => null },

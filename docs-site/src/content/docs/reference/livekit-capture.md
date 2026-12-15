@@ -1,22 +1,47 @@
 ---
 title: LiveKit capture and uploads
-description: Look up the collector endpoints, how reports and recordings attach to calls, and what Finchvox displays.
+description: Look up the upload routes, how reports and recordings attach to calls, and what Finchvox displays.
 ---
 
 Finchvox supports LiveKit Agents for Python 1.8.9 and newer. The repository lockfile uses LiveKit Agents 1.9.1, which requires LiveKit API and Protocol 2.x. Choose [redirected SDK uploads](../../start/connect/) for an existing room agent or the [Python integration](../../guides/python-integration/) to send Finchvox a separate copy. Don't use both: the same trace steps can arrive twice.
 
+## Send calls to Finchvox
+
+Every upload goes to the one Finchvox listener (`http://127.0.0.1:3000` by default) under `/ingest`. There is no separate gRPC port, and the older `/collector/*` and bare `/observability/*` routes are gone. Each request needs an upload credential for a deployment; [issue one in Settings → Team](../settings/#let-a-deployment-send-calls). Finchvox takes the deployment from the credential, so two deployments that send the same trace or job IDs stay separate. A missing or wrong credential gets `401` before the body is read.
+
+| Route | What it carries |
+|---|---|
+| `POST /ingest/otlp/v1/traces`, `/logs`, `/metrics` | Standard OTLP/HTTP in protobuf, optionally gzip. Send `Authorization: Bearer <token>`. Metrics are accepted but raw data points are not stored. |
+| `PUT /ingest/v1/calls/{trace_id}/environment` | The Environment tab's JSON (OS, Python and package versions). |
+| `PUT /ingest/v1/calls/{trace_id}/recording` | A whole finished recording. |
+| `PUT /ingest/v1/calls/{trace_id}/recording/parts/{n}` | One numbered WAV part, sent during the call. |
+| `POST /ingest/v1/calls/{trace_id}/recording/complete` | Finish the parts now, instead of waiting for the idle timer. |
+| `GET /ingest/v1/whoami` | Returns the deployment name for the credential, so a worker can check it at startup. |
+| `POST /ingest/livekit/session-report` | A LiveKit `SessionReport` (JSON) and its recording from the Python integration. |
+| `/ingest/livekit/<token>/observability/...` | The LiveKit SDK's own uploads (below). |
+
+For example, any OpenTelemetry exporter works with three variables. The token is invented here:
+
+```dotenv
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:3000/ingest/otlp
+OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20k3J9xQ2mT7vB1nZ8aWc4RfUe6HyLd0SpGoXiA5tNjMs
+```
+
 ## Redirected SDK uploads
 
-Set `LIVEKIT_OBSERVABILITY_URL` to the Finchvox HTTP address, `http://localhost:3000` by default. This redirects the SDK's observability uploads, not its media or model requests. There is no need to open the separate gRPC port for this route.
+Set `LIVEKIT_OBSERVABILITY_URL` to `<origin>/ingest/livekit/<token>`, for example `http://127.0.0.1:3000/ingest/livekit/k3J9xQ2mT7vB1nZ8aWc4RfUe6HyLd0SpGoXiA5tNjMs` (invented token). This redirects the SDK's observability uploads, not its media or model requests. The SDK appends `/observability/...` to that base URL:
 
-| SDK upload | HTTP POST path | What Finchvox does |
+| SDK upload | HTTP POST path the SDK calls | What Finchvox does |
 |---|---|---|
-| Traces | `/observability/traces/otlp/v0` | Stores the steps LiveKit records for each call (spans). |
-| Logs | `/observability/logs/otlp/v0` | Associates logs with a call by trace ID or LiveKit job ID when available. |
-| Session report and recording | `/observability/recordings/v0` | Reads the summary, conversation history, and any audio; saves them for attachment to the call. |
-| Metrics | `/observability/metrics/otlp/v0` | Reports that raw data points were not stored. Replay metrics come from spans and the session report. |
+| Traces | `/ingest/livekit/<token>/observability/traces/otlp/v0` | Stores the steps LiveKit records for each call (spans). |
+| Logs | `.../observability/logs/otlp/v0` | Associates logs with a call by trace ID or LiveKit job ID when available. |
+| Session report and recording | `.../observability/recordings/v0` | Reads the summary, conversation history, and any audio; queues them for attachment to the call. |
+| Metrics | `.../observability/metrics/otlp/v0` | Reports that raw data points were not stored. Replay metrics come from spans and the session report. |
 
-Finchvox does not check or store the authorization token LiveKit sends. The token is not access control for Finchvox. Keep the collector on a trusted interface; see [Data and privacy](../data-and-privacy/).
+The LiveKit SDK cannot send a Finchvox header, so Finchvox reads the credential from the path. It ignores the LiveKit token the SDK sends in its `Authorization` header. Finchvox removes the token from the path before routing and before access logging, and it redacts a malformed path credential from the access log. Treat the URL as a secret anyway: do not paste it into tickets or screenshots. No relay or reverse proxy is needed to add the credential.
+
+Use one credential per deployment. Issuing a replacement or revoking it invalidates the old credential on later requests, and evidence already accepted stays with that deployment. Verify traces, logs, transcript, and playable audio from a completed synthetic call. A recording response of `202` confirms queuing; check the replay to confirm it attached. Try an outage and retry before switching real calls; restoring the previous worker environment and restarting rolls back redirection.
 
 ### How recordings match calls
 
@@ -50,19 +75,20 @@ Terminal recording uses two switches: `lk agent console --record` writes a local
 
 ## Python exporter and session uploads
 
-`init_livekit()` sends traces and, by default, Python logs to `localhost:4317` using OpenTelemetry's gRPC protocol. The session-end hook builds a `SessionReport` with LiveKit's final conversation, events, usage, and recording metadata. It sends queued traces and logs before uploading the report and finished audio over HTTP, then schedules one more send for spans that end during shutdown. Errors are logged without interrupting shutdown.
+`finchvox.livekit.init()` sends traces and, by default, Python logs to `<FINCHVOX_URL>/ingest/otlp/v1/traces` and `/logs` over OTLP/HTTP, with the credential in `FINCHVOX_UPLOAD_TOKEN`. The session-end hook builds a `SessionReport` with LiveKit's final conversation, events, usage, and recording metadata. It sends queued traces and logs before uploading the report and finished audio, then schedules one more send for spans that end during shutdown. Errors are logged without interrupting shutdown. At startup the client also checks the credential in the background (`GET /ingest/v1/whoami`) and logs whether Finchvox accepted it.
 
-For report and recording uploads, the Python integration waits up to three seconds to connect and five seconds for a response once the request has been sent. These limits apply to each HTTP attempt and allow a large recording more time to upload. LiveKit's Finchvox trace and log exporters use a separate one-second gRPC deadline per batch. Export errors can still appear in local agent logs, but are not sent back to Finchvox by its own log exporter.
+The report and recording go in one request:
 
-| Artifact | HTTP POST path |
+| Artifact | HTTP path |
 |---|---|
-| Report matched by a unique LiveKit job ID | `/collector/livekit/report` |
-| Report for a known trace | `/collector/livekit/{trace_id}/report` |
-| Final recording for a known trace | `/collector/livekit/{trace_id}/audio` |
+| Report and recording | `POST /ingest/livekit/session-report` (multipart: `report` as JSON, optional `audio`) |
+| Environment tab data | `PUT /ingest/v1/calls/{trace_id}/environment` |
 
-The HTTP address defaults to port `3000` on the same host as the gRPC address. A custom `http_endpoint=` also controls where the Environment tab's data is sent. `finalize_session()` returns the resolved trace ID or `None` on failure; `upload_session_artifacts()` can send a custom report or attach audio to a known trace. Finchvox looks up the job in its saved call catalog. If a report cannot be matched, [flush and retry with a trace ID](../../guides/troubleshooting/#the-python-report-upload-returns-404).
+For the report upload, the Python integration waits up to three seconds to connect and five seconds for a response once the request has been sent. These limits apply to each attempt and allow a large recording more time to upload. The trace and log exporters use a separate one-second deadline per batch. Export errors can still appear in local agent logs, but are not sent back to Finchvox by its own log exporter.
 
-Audio is separate from a trace. A successful upload to the trace-ID audio endpoint confirms that the recording was saved to the [configured store](../settings/#where-recordings-are-stored). Replay can serve it once the trace is visible. The callback uploads the file named by `audio_recording_path` when it exists. To attach your own recording, pass `audio_path=` to `finalize_session()`. For a different file, the SDK's recording start does not apply, so replay falls back to the start of the trace. If you replace a recording using separate uploads, send the new report before uploading the new audio. Finchvox reads the current report before writing the recording to storage. A later report does not change that recording's playback start. Supported formats: WAV, MP3, OGG, FLAC, Opus, WebM, and M4A.
+Finchvox queues the report and recording until the job's traces arrive, exactly like the SDK's own upload, and matches them by LiveKit job ID within the credential's deployment. The request returns `202` once the upload is saved, never `404` for a missing trace, and takes no trace ID. See [how recordings match calls](#how-recordings-match-calls). `finalize_session(ctx)` returns `True` when Finchvox accepted the upload and `False` otherwise; `upload_session_artifacts(report, audio_path=..., url=..., token=...)` sends a custom report or recording and returns nothing.
+
+Audio is separate from a trace. The callback uploads the file named by `audio_recording_path` when it exists. To attach your own recording, pass `audio_path=` to `finalize_session()`. For a different file, the SDK's recording start does not apply, so replay falls back to the start of the trace. Finchvox reads the current report before writing the recording to the [configured store](../settings/#where-recordings-are-stored). A later report does not change that recording's playback start. Supported formats: WAV, MP3, OGG, FLAC, Opus, WebM, and M4A.
 
 For application messages to appear in a replay with the Python exporter, emit them through Python's `logging` module rather than `print()`. Logs emitted while a LiveKit span is active carry its identifiers; without a usable identifier, a log may not be assignable to a session. If you're inspecting an OpenTelemetry export response, check its partial-success fields for rejected records, even when the request succeeded.
 

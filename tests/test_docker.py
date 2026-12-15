@@ -25,6 +25,8 @@ from urllib.error import HTTPError
 import pytest
 import yaml
 
+from tests.auth_helpers import issued
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -33,12 +35,12 @@ def _compose() -> dict:
 
 
 class TestConfiguration:
-    def test_published_ports_stay_on_this_machine(self):
-        """Finchvox has no login, so its ports must not reach the network."""
+    def test_published_port_stays_on_this_machine(self):
+        """Plain HTTP carries passwords and call data, so it must not reach the network."""
         ports = _compose()["services"]["finchvox"]["ports"]
 
-        assert len(ports) == 2
-        assert all(port.startswith("127.0.0.1:") for port in ports)
+        assert ports == ["127.0.0.1:${FINCHVOX_HTTP_PORT:-3000}:3000"]
+        assert "EXPOSE 3000\n" in (ROOT / "Dockerfile").read_text()
 
     def test_server_accepts_traffic_from_outside_the_container(self):
         dockerfile = (ROOT / "Dockerfile").read_text()
@@ -114,11 +116,10 @@ class TestContainerSmoke:
     @pytest.fixture
     def stack(self):
         project = f"finchvox-test-{uuid.uuid4().hex[:8]}"
-        http_port, grpc_port = _free_port(), _free_port()
+        http_port = _free_port()
         env = {
             **os.environ,
             "FINCHVOX_HTTP_PORT": str(http_port),
-            "FINCHVOX_GRPC_PORT": str(grpc_port),
             "FINCHVOX_COLLECTOR__MAX_UPLOAD_MB": "128",
         }
         base = ["docker", "compose", "-p", project, "-f", str(ROOT / "compose.yaml")]
@@ -134,7 +135,7 @@ class TestContainerSmoke:
         else:
             compose("up", "-d", "--build")
         try:
-            yield compose, f"http://127.0.0.1:{http_port}", grpc_port
+            yield compose, f"http://127.0.0.1:{http_port}"
         finally:
             compose("down", "-v", check=False)
 
@@ -152,95 +153,99 @@ class TestContainerSmoke:
             time.sleep(1)
         pytest.fail(f"container did not become healthy; logs:\n{compose('logs').stdout}")
 
-    def _send_span(self, grpc_port):
-        from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
+    @staticmethod
+    def _sign_in(compose, base_url):
+        """Claim the first admin with the code the container printed, then sign in."""
+        import httpx2
+
+        logs = compose("logs", "finchvox").stdout
+        code = logs.split("First-admin setup code (valid for one hour): ", 1)[1].split()[0]
+        client = httpx2.Client(base_url=base_url, headers={"Origin": base_url}, timeout=30)
+        details = {"username": "operator", "password": "docker smoke test password"}
+        # Setup signs the new admin in.
+        assert client.post("/auth/setup", data={**details, "code": code}).status_code == 303
+        assert client.get("/api/sessions").status_code == 200
+        return client
+
+    def _send_span(self, base_url, token):
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
             OTLPSpanExporter,
         )
         from opentelemetry.sdk.trace import TracerProvider
         from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 
         provider = TracerProvider()
-        provider.add_span_processor(
-            SimpleSpanProcessor(
-                OTLPSpanExporter(endpoint=f"http://127.0.0.1:{grpc_port}", insecure=True)
-            )
-        )
+        provider.add_span_processor(SimpleSpanProcessor(OTLPSpanExporter(
+            endpoint=f"{base_url}/ingest/otlp/v1/traces", headers={"Authorization": f"Bearer {token}"},
+        )))
         with provider.get_tracer("docker-smoke").start_as_current_span("agent_session") as span:
             trace_id = format(span.get_span_context().trace_id, "032x")
         provider.shutdown()
         return trace_id
 
     @staticmethod
-    def _sessions(base_url):
-        with urllib.request.urlopen(f"{base_url}/api/sessions", timeout=10) as response:
-            return {s["session_id"] for s in json.load(response)["sessions"]}
-
-    @staticmethod
-    def _upload_recording(base_url, trace_id, data: bytes) -> int:
-        boundary = "finchvoxsmoke"
-        body = (
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"audio\"; "
-            f"filename=\"call.ogg\"\r\nContent-Type: audio/ogg\r\n\r\n"
-        ).encode() + data + f"\r\n--{boundary}--\r\n".encode()
-        request = urllib.request.Request(
-            f"{base_url}/collector/livekit/{trace_id}/audio",
-            data=body,
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-        )
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return response.status
+    def _sessions(client):
+        return {s["session_id"] for s in client.get("/api/sessions").json()["sessions"]}
 
     def test_container_end_to_end(self, stack, tmp_path):
-        compose, base_url, grpc_port = stack
-        self._wait_until_healthy(compose)
+        from finchvox.call_catalog import deployment_storage_id
 
-        with urllib.request.urlopen(f"{base_url}/api/settings/server", timeout=10) as response:
-            settings = json.load(response)
+        compose, base_url = stack
+        self._wait_until_healthy(compose)
+        with urllib.request.urlopen(f"{base_url}/health", timeout=10) as response:
+            assert json.load(response)["status"] == "healthy"
+        with pytest.raises(HTTPError) as anonymous:
+            urllib.request.urlopen(f"{base_url}/api/sessions", timeout=10)
+        assert anonymous.value.code == 401
+        client = self._sign_in(compose, base_url)
+
+        settings = client.get("/api/settings/server").json()
         assert settings["max_upload_mb"] == 128
         assert settings["data_dir"] == "/data"
 
         # The UI and its assets are served from the installed package.
         for path in ("/", "/js/session_detail.js"):
-            with urllib.request.urlopen(f"{base_url}{path}", timeout=10) as response:
-                assert response.status == 200
+            assert client.get(path).status_code == 200
         # ...and they are this checkout's files, not a cached earlier build.
-        with urllib.request.urlopen(f"{base_url}/css/app.css", timeout=10) as response:
-            assert response.read() == (ROOT / "ui" / "css" / "app.css").read_bytes()
+        assert client.get("/css/app.css").content == (ROOT / "ui" / "css" / "app.css").read_bytes()
+
+        team = client.post("/settings/team", data={"action": "issue-uploader", "username": "docker"}).text
+        token = issued(team, "FINCHVOX_UPLOAD_TOKEN=")
+        upload = {"Authorization": f"Bearer {token}"}
+        timing_page = client.post("/settings/timing", data={"action": "issue"}).text
+        timing = {"Authorization": "Bearer " + issued(timing_page)}
 
         # A span sent from this machine becomes a session.
-        trace_id = self._send_span(grpc_port)
+        trace_id = self._send_span(base_url, token)
+        session_id = deployment_storage_id("upload:docker", trace_id)
         deadline = time.monotonic() + 15
-        while trace_id not in self._sessions(base_url) and time.monotonic() < deadline:
+        while session_id not in self._sessions(client) and time.monotonic() < deadline:
             time.sleep(0.5)
-        assert trace_id in self._sessions(base_url)
+        assert session_id in self._sessions(client)
 
         # The base image can index saved LiveKit spans without the optional SDK.
-        analysis_spans = f"{base_url}/api/v1/sessions/{trace_id}/spans"
         deadline = time.monotonic() + 15
         while True:
-            try:
-                with urllib.request.urlopen(analysis_spans, timeout=10) as response:
-                    assert [span["name"] for span in json.load(response)["spans"]] == ["agent_session"]
+            response = client.get(f"/api/v1/sessions/{session_id}/spans", headers=timing)
+            if response.status_code == 200:
+                assert [span["name"] for span in response.json()["spans"]] == ["agent_session"]
                 break
-            except HTTPError as error:
-                if error.code not in (404, 503) or time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.25)
+            assert response.status_code in (404, 503) and time.monotonic() < deadline, response.text
+            time.sleep(0.25)
 
         # A recording uploads, and the session downloads with it.
         recording = os.urandom(50_000)
-        assert self._upload_recording(base_url, trace_id, recording) == 201
-        with urllib.request.urlopen(
-            f"{base_url}/api/sessions/{trace_id}/download", timeout=30
-        ) as response:
-            downloaded = response.read()
+        uploaded = client.put(f"/ingest/v1/calls/{trace_id}/recording", headers=upload,
+                              files={"audio": ("call.ogg", recording, "audio/ogg")})
+        assert uploaded.status_code == 204, uploaded.text
+        downloaded = client.get(f"/api/sessions/{session_id}/download").content
         with zipfile.ZipFile(io.BytesIO(downloaded)) as zf:
-            assert zf.read(f"{trace_id}/audio.ogg") == recording
+            assert zf.read(f"{session_id}/audio.ogg") == recording
 
         # Use the installed SDK's actual redirected upload path against the image.
         # The uploader has only a job ID for the recording, so this also checks
         # collector matching after the SDK flushes its traces.
-        before = self._sessions(base_url)
+        before = self._sessions(client)
         audio_path = tmp_path / "sdk.ogg"
         audio_path.write_bytes(b"OggS" + recording)
         result = subprocess.run(
@@ -248,7 +253,8 @@ class TestContainerSmoke:
              "AJ_docker_smoke", str(audio_path)],
             env={
                 **os.environ,
-                "LIVEKIT_OBSERVABILITY_URL": base_url,
+                # The unmodified SDK, with the credential in the path it builds on.
+                "LIVEKIT_OBSERVABILITY_URL": f"{base_url}/ingest/livekit/{token}",
                 "OTEL_BSP_SCHEDULE_DELAY": "60000",
                 "LIVEKIT_API_KEY": "compat-key",
                 "LIVEKIT_API_SECRET": "compat-secret-compat-secret-compat-secret",
@@ -259,21 +265,17 @@ class TestContainerSmoke:
             check=False,
         )
         assert result.returncode == 0, result.stderr
-        new_sessions = self._sessions(base_url) - before
+        new_sessions = self._sessions(client) - before
         assert len(new_sessions) == 1
         sdk_trace = new_sessions.pop()
         deadline = time.monotonic() + 10
         while True:
-            with urllib.request.urlopen(
-                f"{base_url}/api/sessions/{sdk_trace}/conversation", timeout=5
-            ) as response:
-                conversation = json.load(response)
+            conversation = client.get(f"/api/sessions/{sdk_trace}/conversation").json()
             if conversation["source"] == "livekit_session_report":
                 break
             assert time.monotonic() < deadline, "SDK recording did not attach"
             time.sleep(0.2)
-        with urllib.request.urlopen(f"{base_url}/api/sessions/{sdk_trace}/audio", timeout=5) as response:
-            assert response.read() == audio_path.read_bytes()
+        assert client.get(f"/api/sessions/{sdk_trace}/audio").content == audio_path.read_bytes()
 
         # The server runs as a non-root user.
         user_id = compose("exec", "-T", "finchvox", "id", "-u").stdout.strip()
@@ -301,4 +303,4 @@ class TestContainerSmoke:
         # Sessions survive a restart.
         compose("start", "finchvox")
         self._wait_until_healthy(compose)
-        assert trace_id in self._sessions(base_url)
+        assert session_id in self._sessions(client)

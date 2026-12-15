@@ -30,12 +30,13 @@ from pipecat.transports.daily.transport import DailyParams
 from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
 from pipecat.workers.runner import WorkerRunner
 
-import finchvox
-from finchvox import FinchvoxProcessor
+import finchvox.pipecat
+from finchvox.pipecat import FinchvoxProcessor
 
 load_dotenv(override=True)
 
-finchvox.init(service_name="pipecat-demo")
+# Reads FINCHVOX_URL and FINCHVOX_UPLOAD_TOKEN (Finchvox: Settings -> Team).
+finchvox.pipecat.init(service_name="pipecat-demo")
 
 
 async def add_item_to_order(params: FunctionCallParams):

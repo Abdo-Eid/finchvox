@@ -1,9 +1,8 @@
 """What the settings page shows about the running server.
 
 These values are fixed when Finchvox resolves its startup configuration,
-so the settings page only displays them. They are deliberately not editable
-from the browser: Finchvox has no login, so a write endpoint could be called by
-any website the user visits.
+so the settings page only displays them. The server requires operator access
+to this summary in shared mode.
 """
 
 from dataclasses import asdict, dataclass
@@ -37,7 +36,6 @@ class ServerInfo:
     data_dir: str
     host: str | None
     http_port: int | None
-    grpc_port: int | None
     max_upload_mb: int
     in_container: bool
 
@@ -49,11 +47,10 @@ class ServerInfo:
         max_upload_bytes: int,
         host: str | None = None,
         http_port: int | None = None,
-        grpc_port: int | None = None,
     ) -> "ServerInfo":
         """Snapshot the server's startup settings.
 
-        ``host`` and the ports are unknown when the UI routes are mounted without
+        ``host`` and the port are unknown when the UI routes are mounted without
         the unified server, as in tests; they are then reported as ``None``.
         """
         return cls(
@@ -61,7 +58,6 @@ class ServerInfo:
             data_dir=str(data_dir),
             host=host,
             http_port=http_port,
-            grpc_port=grpc_port,
             max_upload_mb=max_upload_bytes // BYTES_PER_MB,
             in_container=running_in_container(),
         )

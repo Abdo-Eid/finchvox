@@ -3,12 +3,12 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from fastapi.testclient import TestClient
 
 from finchvox.cli import main
 from finchvox.config import ConfigurationError, resolve_config
 from finchvox.recording_store import RecordingStoreMismatch
 from finchvox.server import UnifiedServer
+from tests.auth_helpers import client_for
 
 
 def test_empty_and_partial_configs_inherit_defaults(tmp_path):
@@ -24,7 +24,7 @@ def test_empty_and_partial_configs_inherit_defaults(tmp_path):
     assert partial.server.data_dir == defaults.server.data_dir
     assert partial.collector == defaults.collector
     assert sources["server.http_port"] == "yaml"
-    assert sources["server.grpc_port"] == "default"
+    assert sources["server.host"] == "default"
 
 
 def test_precedence_includes_false_and_resolves_paths_from_their_source(tmp_path, monkeypatch):
@@ -59,9 +59,12 @@ def test_precedence_includes_false_and_resolves_paths_from_their_source(tmp_path
     ("server: {port: 8080}", "server.port"),
     ("server: {http_port: '8080'}", "server.http_port"),
     ("server: {http_port: 0}", "server.http_port"),
-    ("server: {http_port: 4317}", "http_port and grpc_port must be different"),
+    ("server: {grpc_port: 4317}", "grpc_port was removed"),
     ("server: {host: 'http://localhost'}", "server.host"),
-    ("collector: {max_workers: 999}", "collector.max_workers"),
+    ("collector: {max_workers: 10}", "collector.max_workers"),
+    ("server: {host: 0.0.0.0}", "access.origin is required"),
+    ("access: {origin: 'http://192.168.1.20:3000'}", "must use a loopback host"),
+    ("shared: {origin: 'https://127.0.0.1:3443'}", "shared section was renamed to access"),
     ("collector: {max_upload_mb: 4097}", "collector.max_upload_mb"),
     ("version: 2", "version"),
     ("version: true", "version"),
@@ -117,6 +120,12 @@ def test_cli_error_does_not_echo_endpoint_credentials(tmp_path, capsys):
     assert not capsys.readouterr().out
 
 
+def test_old_shared_environment_variables_name_their_replacement(monkeypatch):
+    monkeypatch.setenv("FINCHVOX_SHARED__ORIGIN", "https://127.0.0.1:3443")
+    with pytest.raises(ConfigurationError, match="renamed to FINCHVOX_ACCESS__ORIGIN"):
+        resolve_config()
+
+
 def test_s3_endpoint_cannot_be_overridden_by_obstore_environment(tmp_path, monkeypatch):
     path = tmp_path / "finchvox.yaml"
     path.write_text("recording_store: {backend: s3, s3: {bucket: my-bucket, prefix: finchvox}}", encoding="utf-8")
@@ -144,6 +153,13 @@ def test_start_uses_configuration_and_no_longer_accepts_storage_flags(tmp_path, 
         def run(self):
             calls.append("started")
 
+    class Accounts:
+        @staticmethod
+        def setup_code():
+            return None
+
+    Server.origin = "http://127.0.0.1:8080"
+    Server.accounts = Accounts()
     monkeypatch.setattr("finchvox.cli.UnifiedServer", Server)
     main(["start", "--data-dir", str(tmp_path), "--port", "8080"])
     assert calls == [expected, "started"]
@@ -167,7 +183,7 @@ def test_configured_s3_backend_preserves_binding_and_hides_settings(tmp_path, mo
     config, _ = resolve_config(path)
     server = UnifiedServer(config=config)
     try:
-        with TestClient(server.app) as client:
+        with client_for(server) as client:
             response = client.get("/api/settings/server")
             assert response.is_success
             assert prefix not in response.text

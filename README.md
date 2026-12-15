@@ -2,7 +2,7 @@
 
 Finchvox helps you answer **“What happened in this voice-agent call, and why?”** Replay the audio and see the transcript, trace steps, logs, tool calls, handoffs, errors, and latency on the same timeline.
 
-Finchvox runs the collector, storage, and dashboard on your machine. It sees what your agent sends, not the LiveKit server's media traffic. Use replay to debug one call, or [local analysis](docs-site/src/content/docs/reference/analysis.md#find-and-cite-a-slow-reply) to find evidence across saved LiveKit sessions.
+Finchvox runs the upload endpoint, storage, and dashboard on your machine. It sees what your agent sends, not the LiveKit server's media traffic. Use replay to debug one call, or [local analysis](docs-site/src/content/docs/reference/analysis.md#find-and-cite-a-slow-reply) to find evidence across saved LiveKit sessions.
 
 **[Start with the Finchvox quickstart](https://abdo-eid.github.io/finchvox/start/overview/)** · [Documentation source](docs-site/) · [Runnable LiveKit example](examples/livekit/)
 
@@ -28,9 +28,9 @@ With Docker running, use this from the repository root:
 docker compose up -d --build
 ```
 
-Open <http://localhost:3000>, then [connect your LiveKit agent](https://abdo-eid.github.io/finchvox/start/connect/), finish a call, and open it in **Sessions**. For other setups, see [Install without Docker](docs-site/src/content/docs/start/install.md#without-docker) and [Docker Compose and networking](docs-site/src/content/docs/examples/docker.md).
+Open the one-time setup link printed in `docker compose logs finchvox` and create the first admin. Finchvox then shows **Connect your first agent**: create a credential, [connect your LiveKit agent](https://abdo-eid.github.io/finchvox/start/connect/), finish a call, and open it from the link that appears. For other setups, see [Install without Docker](docs-site/src/content/docs/start/install.md#without-docker) and [Docker Compose and networking](docs-site/src/content/docs/examples/docker.md).
 
-Finchvox has no login, listens only on your machine by default, and doesn't send product usage reports. Your LiveKit media and models may still run elsewhere. See [Data and privacy](https://abdo-eid.github.io/finchvox/reference/data-and-privacy/) before capturing real calls or making Finchvox reachable from another machine.
+Finchvox always uses accounts, listens only on your machine by default, and doesn't send product usage reports. For one internal team, use [HTTPS access](docs-site/src/content/docs/reference/settings.md#accounts-and-https-access). Your LiveKit media and models may still run elsewhere. See [Data and privacy](https://abdo-eid.github.io/finchvox/reference/data-and-privacy/) before capturing real calls.
 
 ## Development
 

@@ -1,0 +1,25 @@
+{#- Sign in, create the first admin, accept an invitation, or reset a password. -#}
+{% extends "base.html" %}
+{% from "parts.html" import error as show_error %}
+{% block intro %}
+{%- if purpose == "setup" %}<p>This account manages Finchvox and invites your teammates. The setup code is printed where Finchvox started.</p>
+{%- elif purpose == "invite" %}<p>Choose a password to join your team's Finchvox.</p>
+{%- elif purpose == "reset" %}<p>Choose a new password. Your other signed-in browsers and the CLI will be signed out.</p>
+{%- endif %}
+{% endblock %}
+{% block body %}
+{% if error %}{{ show_error(error) }}{% endif %}
+<form method="post" action="/auth/{{ purpose }}">
+{% if purpose in ("setup", "sign-in") %}<label>Account name<input name="username" autocomplete="username" required></label>{% endif %}
+{% if purpose == "sign-in" -%}
+<label>Password<input type="password" name="password" autocomplete="current-password" required></label>
+{%- else -%}
+<label>Password<input type="password" name="password" autocomplete="new-password" minlength="15" maxlength="128" required></label>
+<p class="account-hint">At least 15 characters.</p>
+{%- endif %}
+{#- The setup link printed by `finchvox start` fills the code in. #}
+{% if purpose == "setup" %}<label>Setup code<input name="code" value="{{ code }}" required></label>
+{%- else %}<input type="hidden" name="code" value="{{ code }}">{% endif %}
+<input type="hidden" name="next" value="{{ target }}">
+<button class="sessions-primary-button">{{ title }}</button></form>
+{% endblock %}

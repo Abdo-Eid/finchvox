@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 from typing import Annotated
 
-from fastapi import APIRouter, FastAPI, HTTPException, Path, Query
+from fastapi import APIRouter, FastAPI, HTTPException, Path, Query, Request
 
 from finchvox.analysis_types import (
     API_PREFIX,
@@ -49,7 +49,7 @@ def register_analysis_routes(app: FastAPI, reader: AnalysisReader) -> None:
         return reader.catalog()
 
     @router.post("/query", responses=_INDEX_RESPONSES, max_body_size=32 * 1024)
-    def analysis_query(request: QueryRequest) -> QueryResult:
+    def analysis_query(request: QueryRequest, http: Request) -> QueryResult:
         """Read rows or counts for a UTC window from the saved LiveKit archive.
 
         POST carries a structured, read-only query. Discover allowed fields and
@@ -58,19 +58,25 @@ def register_analysis_routes(app: FastAPI, reader: AnalysisReader) -> None:
         page. Counts and rows use the same index revision.
         """
         with _analysis_errors():
+            if scope := getattr(http.state, "analysis_scope", ""):
+                return reader.query(request, scope=scope)
             return reader.query(request)
 
     @router.get("/sessions/{session_id}/spans", responses={
         **_INDEX_RESPONSES, 404: {"description": "No indexed LiveKit session with this ID."},
     })
     def analysis_spans(
+        http: Request,
         session_id: SessionId,
         limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = 50,
         cursor: Annotated[str | None, Query(pattern=CURSOR_PATTERN)] = None,
     ) -> SpanPage:
         """Read a page of timing-only spans, including hidden wrappers and untimed spans."""
         with _analysis_errors():
-            page = reader.list_spans(session_id, limit, cursor)
+            scope = getattr(http.state, "analysis_scope", "")
+            page = reader.list_spans(session_id, limit, cursor, scope=scope) if scope else reader.list_spans(
+                session_id, limit, cursor,
+            )
         if page is None:
             raise HTTPException(404, "Indexed LiveKit session not found.")
         return page

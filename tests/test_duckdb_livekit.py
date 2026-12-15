@@ -18,41 +18,70 @@ from threading import Event
 from zipfile import ZipFile
 
 import duckdb
-import grpc
-import httpx2
 import pytest
 import uvicorn
-from fastapi.testclient import TestClient
 from livekit.protocol.metrics import MetricsRecordingHeader
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceRequest,
+    ExportLogsServiceResponse,
 )
-from opentelemetry.proto.collector.logs.v1.logs_service_pb2_grpc import LogsServiceStub
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
     ExportTraceServiceResponse,
 )
-from opentelemetry.proto.collector.trace.v1.trace_service_pb2_grpc import (
-    TraceServiceStub,
-)
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
 
+from finchvox.call_catalog import deployment_storage_id
+from finchvox.collector import ingest_routes
 from finchvox.collector.otlp_records import log_record, span_record
 from finchvox.config import FinchvoxConfig, MaintenanceSettings, ServerSettings
 from finchvox.duckdb_capture import DuckDBCapture
 from finchvox.livekit import upload_session_artifacts
-from finchvox.recording_store import BINDING_FILE, OWNER_KEY, RecordingStoreMismatch
+from finchvox.recording_store import (
+    BINDING_FILE,
+    OWNER_KEY,
+    RecordingStoreMismatch,
+    recording_namespace,
+)
 from finchvox.server import UnifiedServer
 from finchvox.session import Session
 from tests import test_pipecat_session as saved_pipecat
+from tests.auth_helpers import (
+    async_http_client,
+    client_for,
+    http_client,
+    livekit_url,
+    upload_token,
+)
 
 START = 1796893200123456789
 TRACE = b"\x11" * 16
 ROOT = b"\x01" * 8
 TURN = b"\x02" * 8
 MODEL = b"\x03" * 8
+# Span IDs in a separate trace of the same call. The SDK's IDs are random, so they never repeat the call's.
+SHUTDOWN = b"\x04" * 8
+LATE = b"\x05" * 8
 JOB = "AJ_duckdb_trial"
-SESSION = f"/api/sessions/{TRACE.hex()}"
+# Every upload below comes from the default test credential, so calls are stored
+# under this deployment and their IDs are namespaced by it.
+DEPLOYMENT = "upload:test-worker"
+PROTOBUF = {"Content-Type": "application/x-protobuf"}
+
+
+def stored(trace_id: str) -> str:
+    """The session ID Finchvox shows for a trace ID the agent sent."""
+    return deployment_storage_id(DEPLOYMENT, trace_id)
+
+
+def namespace(trace_id: str) -> str:
+    """The recording store folder for a trace ID the agent sent."""
+    return recording_namespace(stored(trace_id))
+
+
+SESSION_ID = stored(TRACE.hex())
+SESSION = f"/api/sessions/{SESSION_ID}"
+RECORDING_ROUTE = f"/ingest/v1/calls/{TRACE.hex()}/recording"
 WINDOW = {"from": "2026-12-10T09:00:00Z", "to": "2026-12-10T09:00:10Z"}
 
 
@@ -109,21 +138,70 @@ def upload_recording(client, audio):
     summary = report()
     transcript = summary.pop("chat_history")
     header = MetricsRecordingHeader(job_id=JOB, room_id="RM_test", session_summary=json.dumps(summary))
-    return client.post("/observability/recordings/v0", files={
+    return client.post("/ingest/livekit/observability/recordings/v0", files={
         "header": ("header", header.SerializeToString()),
         "chat_history": ("chat.json", json.dumps(transcript)),
         "audio": ("recording.wav", audio, "audio/wav"),
-    })
+    }, headers=client.upload)
+
+
+def upload_report(client, summary, audio=None):
+    """The Python integration's session-end upload: the report, then optionally the recording."""
+    files = {"report": ("report.json", json.dumps(summary), "application/json")}
+    if audio is not None:
+        files["audio"] = ("call.wav", audio, "audio/wav")
+    return client.post("/ingest/livekit/session-report", files=files, headers=client.upload)
+
+
+def put_recording(client, audio, trace_id=None, filename="call.wav"):
+    trace_id = trace_id or TRACE.hex()
+    return client.put(
+        f"/ingest/v1/calls/{trace_id}/recording", files={"audio": (filename, audio)},
+    )
 
 
 def send(client, signal, payload):
-    response = client.post(f"/observability/{signal}/otlp/v0", content=payload)
+    """Upload the way LIVEKIT_OBSERVABILITY_URL sends it."""
+    response = client.post(
+        f"/ingest/livekit/observability/{signal}/otlp/v0", content=payload, headers=client.upload,
+    )
     assert response.status_code == 200, response.text
     return response
 
 
+def send_otlp(client, signal, payload):
+    """Upload to the standard OTLP/HTTP endpoint any exporter can use."""
+    response = client.post(f"/ingest/otlp/v1/{signal}", content=payload, headers={**client.upload, **PROTOBUF})
+    assert response.status_code == 200, response.text
+    return response
+
+
+def wait_for_report(client, session_id=SESSION_ID, *, start=None):
+    """A session report is attached in the background once its job's traces are stored."""
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        response = client.get(f"/api/sessions/{session_id}/raw")
+        saved = response.json().get("livekit_session_report") if response.status_code == 200 else None
+        if saved is not None and (start is None or saved.get("audio_recording_started_at") == start):
+            return saved
+        time.sleep(0.02)
+    pytest.fail("Session report was not attached")
+
+
+def wait_for_audio(client, session_id=SESSION_ID):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        response = client.get(f"/api/sessions/{session_id}/audio")
+        if response.status_code == 200:
+            return response.content
+        time.sleep(0.02)
+    pytest.fail("Recording was not attached")
+
+
 def analysis(client, dataset, **options):
-    return client.post("/api/v1/query", json={"dataset": dataset, **WINDOW, **options})
+    return client.post(
+        "/api/v1/query", json={"dataset": dataset, **WINDOW, **options}, headers=client.timing,
+    )
 
 
 def wait_for_call(client):
@@ -139,7 +217,7 @@ def wait_for_call(client):
 
 
 def evidence(client, session_id=None):
-    session_id = session_id or TRACE.hex()
+    session_id = session_id or SESSION_ID
     session = f"/api/sessions/{session_id}"
     result = {}
     for path in ("trace", "conversation", "logs"):
@@ -151,7 +229,9 @@ def evidence(client, session_id=None):
         assert response.status_code == 200, response.text
         payload = response.json()
         result[dataset] = (payload["total_count"], payload["rows"])
-    detail = client.get(f"/api/v1/sessions/{session_id}/spans/{TURN.hex()}")
+    detail = client.get(
+        f"/api/v1/sessions/{session_id}/spans/{TURN.hex()}", headers=client.timing,
+    )
     assert detail.status_code == 200, detail.text
     result["turn"] = detail.json()["turn"]
     audio = client.get(f"{session}/audio", headers={"Range": "bytes=0-63"})
@@ -169,35 +249,37 @@ def test_a_rejected_span_cannot_establish_a_livekit_job_match(tmp_path):
     del conflicting_spans[1:]
     conflicting_spans[0].span_id = MODEL
 
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+    server = UnifiedServer(data_dir=tmp_path)
+    with client_for(server) as client:
         send(client, "traces", original.SerializeToString())
         before = client.get(f"{SESSION}/raw").json()["traces"]
         assert [span["name"] for span in before] == ["llm_request"]
         response = send(client, "traces", conflict.SerializeToString())
         assert ExportTraceServiceResponse.FromString(response.content).partial_success.rejected_spans == 1
         assert client.get(f"{SESSION}/raw").json()["traces"] == before
-        assert client.post("/collector/livekit/report", json=report()).status_code == 404
+        # The report is queued, but the rejected span gave its job no call to attach to.
+        assert upload_report(client, report()).status_code == 202
+        assert server.capture.resolve_recording(report(), DEPLOYMENT) is None
+        assert "livekit_session_report" not in client.get(f"{SESSION}/raw").json()
 
         send(client, "traces", traces())
-        matched = client.post("/collector/livekit/report", json=report())
-        assert matched.status_code == 201
-        assert matched.json()["trace_id"] == TRACE.hex()
+        assert server.capture.resolve_recording(report(), DEPLOYMENT) == SESSION_ID
+        assert wait_for_report(client)["job_id"] == JOB
 
 
 def test_early_python_audio_stays_private_until_its_trace_is_published(tmp_path):
     audio = recording()
-    upload = f"/collector/livekit/{TRACE.hex()}"
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
-        assert client.post(f"{upload}/report", json=report()).status_code == 201
-        assert client.post(f"{upload}/audio", files={"audio": ("call.wav", audio)}).status_code == 201
+    with client_for(UnifiedServer(data_dir=tmp_path)) as client:
+        assert upload_report(client, report(), audio).status_code == 202
         assert client.get(f"{SESSION}/trace").status_code == 404
         assert client.get(f"{SESSION}/audio").status_code == 404
         assert not client.get(f"{SESSION}/audio/status").json()["finalized"]
 
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+    # The queued upload survives a restart and attaches once the trace arrives.
+    with client_for(UnifiedServer(data_dir=tmp_path)) as client:
         assert client.get(f"{SESSION}/audio").status_code == 404
         send(client, "traces", traces())
-        assert client.get(f"{SESSION}/audio").content == audio
+        assert wait_for_audio(client) == audio
         assert client.get(f"{SESSION}/trace").json()["audio_start_time_unix_nano"] == 1796893200500000000
 
 
@@ -207,7 +289,7 @@ def test_log_limit_uses_observed_time_when_event_time_is_missing(tmp_path):
     records.add(trace_id=TRACE, time_unix_nano=START + 1, body=AnyValue(string_value="earlier event"))
     records.add(trace_id=TRACE, observed_time_unix_nano=START + 2, body=AnyValue(string_value="later observation"))
 
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+    with client_for(UnifiedServer(data_dir=tmp_path)) as client:
         send(client, "traces", traces())
         send(client, "logs", request.SerializeToString())
         result = client.get(f"{SESSION}/logs", params={"limit": 1}).json()
@@ -218,7 +300,7 @@ def test_log_limit_uses_observed_time_when_event_time_is_missing(tmp_path):
 def test_duckdb_replays_the_same_call_after_retry_and_restart(tmp_path):
     audio = recording()
     candidate = tmp_path / "candidate"
-    with TestClient(UnifiedServer(data_dir=candidate).app) as client:
+    with client_for(UnifiedServer(data_dir=candidate)) as client:
         assert upload_recording(client, audio).status_code == 202
         assert client.get(f"{SESSION}/trace").status_code == 404
         send(client, "traces", traces())
@@ -228,7 +310,7 @@ def test_duckdb_replays_the_same_call_after_retry_and_restart(tmp_path):
         expected = evidence(client)
 
     assert not (candidate / "sessions").exists()
-    with TestClient(UnifiedServer(data_dir=candidate).app) as client:
+    with client_for(UnifiedServer(data_dir=candidate)) as client:
         assert upload_recording(client, audio).status_code == 202
         send(client, "traces", traces())
         send(client, "logs", logs())
@@ -237,7 +319,7 @@ def test_duckdb_replays_the_same_call_after_retry_and_restart(tmp_path):
         assert client.get(f"{SESSION}/audio").content == audio
         assert expected["logs"]["total_count"] == 2
         assert expected["trace"]["audio_start_time_unix_nano"] == 1796893200500000000
-        assert expected["spans"][1][1]["trace_url"] == f"/sessions/{TRACE.hex()}#trace?span={TURN.hex()}"
+        assert expected["spans"][1][1]["trace_url"] == f"/sessions/{SESSION_ID}#trace?span={TURN.hex()}"
 
         assert client.delete(SESSION).status_code == 204
         assert client.get(f"{SESSION}/audio").status_code == 404
@@ -253,10 +335,10 @@ def _capture_until_killed(data_dir, stage, pipe, s3=None):
     if s3:
         from finchvox.recording_store import RecordingStore
 
-        server = UnifiedServer(data_dir=data_dir, grpc_port=0, store=RecordingStore.s3(**s3))
+        server = UnifiedServer(data_dir=data_dir, store=RecordingStore.s3(**s3))
     else:
-        server = UnifiedServer(data_dir=data_dir, grpc_port=0)
-    with pipe, TestClient(server.app) as client:
+        server = UnifiedServer(data_dir=data_dir)
+    with pipe, client_for(server) as client:
         def reached():
             pipe.send(stage)
             pipe.recv()
@@ -283,16 +365,17 @@ def _capture_until_killed(data_dir, stage, pipe, s3=None):
                 server.capture._stage_recording = pause_publication
             else:
                 # Pause the route after the reference commits but before its HTTP response.
-                write = server.capture.store_recording
+                # The route holds the capture's method, so pause where it leaves staging.
+                stage_upload = ingest_routes.stage_final_recording
 
-                def pause_reply(*args):
-                    write(*args)
+                @asynccontextmanager
+                async def pause_reply(*args, **kwargs):
+                    async with stage_upload(*args, **kwargs) as staged:
+                        yield staged
                     reached()
 
-                server.capture.store_recording = pause_reply
-            assert client.post(f"/collector/livekit/{TRACE.hex()}/audio", files={
-                "audio": ("call.wav", recording()),
-            }).status_code == 201
+                ingest_routes.stage_final_recording = pause_reply
+            assert put_recording(client, recording()).status_code == 204
             return
         if stage == "queued":
             assert upload_recording(client, recording()).status_code == 202
@@ -305,14 +388,12 @@ def _capture_until_killed(data_dir, stage, pipe, s3=None):
             client.delete(SESSION)
             return
         else:
-            asyncio.run(server.start_grpc())
-            with grpc.insecure_channel(f"127.0.0.1:{server.grpc_port}") as channel:
-                assert not TraceServiceStub(channel).Export(
-                    ExportTraceServiceRequest.FromString(traces()), timeout=5,
-                ).HasField("partial_success")
-                assert not LogsServiceStub(channel).Export(
-                    ExportLogsServiceRequest.FromString(logs()), timeout=5,
-                ).HasField("partial_success")
+            assert not ExportTraceServiceResponse.FromString(
+                send_otlp(client, "traces", traces()).content,
+            ).HasField("partial_success")
+            assert not ExportLogsServiceResponse.FromString(
+                send_otlp(client, "logs", logs()).content,
+            ).HasField("partial_success")
             wait_for_call(client)
         pipe.send(stage)
         pipe.recv()
@@ -339,7 +420,7 @@ def test_duckdb_http_capture_survives_process_kills_and_isolated_restore(tmp_pat
     source = tmp_path / "capture"
     _kill_at(source, "queued")
     _kill_at(source, "committed")
-    with TestClient(UnifiedServer(data_dir=source).app) as client:
+    with client_for(UnifiedServer(data_dir=source)) as client:
         wait_for_call(client)
         expected = evidence(client)
         assert expected["logs"]["total_count"] == 2
@@ -355,7 +436,7 @@ def test_duckdb_http_capture_survives_process_kills_and_isolated_restore(tmp_pat
     shutil.copyfile(source / "evidence.duckdb", restored / "evidence.duckdb")
     shutil.copyfile(source / "recording-store.json", restored / "recording-store.json")
     source.rename(tmp_path / "capture-offline")
-    with TestClient(UnifiedServer(data_dir=restored).app) as client:
+    with client_for(UnifiedServer(data_dir=restored)) as client:
         assert evidence(client) == expected
         assert client.get(f"{SESSION}/audio").content == recording()
 
@@ -365,7 +446,7 @@ def _run_shutdown_probe(data_dir, pipe, blocked):
         server=ServerSettings(data_dir=data_dir, shutdown_grace_seconds=1),
         maintenance=MaintenanceSettings(recording_reconcile_interval_seconds=1),
     )
-    server = UnifiedServer(config=config, port=0, grpc_port=0)
+    server = UnifiedServer(config=config, port=0)
     reconcile = server.capture.reconcile_recordings
     startup = True
 
@@ -489,35 +570,35 @@ def test_offline_capture_cannot_claim_a_new_store_for_an_existing_database(tmp_p
 def test_the_same_call_replays_from_s3_storage(tmp_path, store_factory):
     store = store_factory()
     data_dir = tmp_path / "live"
-    with TestClient(UnifiedServer(data_dir=data_dir, store=store).app) as client:
+    with client_for(UnifiedServer(data_dir=data_dir, store=store)) as client:
         assert upload_recording(client, recording()).status_code == 202
         send(client, "traces", traces())
         send(client, "logs", logs())
         wait_for_call(client)
         expected = evidence(client)
-        assert len(store.list(f"{TRACE.hex()}/")) == 1
+        assert len(store.list(f"{namespace(TRACE.hex())}/")) == 1
         assert client.get(f"{SESSION}/audio").content == recording()
         archive = client.get(f"{SESSION}/download")
         assert archive.status_code == 200
         with ZipFile(io.BytesIO(archive.content)) as zipped:
-            assert zipped.read(f"{TRACE.hex()}/audio.wav") == recording()
+            assert zipped.read(f"{SESSION_ID}/audio.wav") == recording()
 
-    with TestClient(UnifiedServer(data_dir=tmp_path / "import", store=store_factory("import")).app) as client:
+    with client_for(UnifiedServer(data_dir=tmp_path / "import", store=store_factory("import"))) as client:
         imported = client.post("/api/sessions/upload", files={"file": ("session.zip", archive.content)})
         assert imported.status_code == 200, imported.text
         assert client.get(f"{SESSION}/audio").content == recording()
 
-    with TestClient(UnifiedServer(data_dir=data_dir, store=store).app) as client:
+    with client_for(UnifiedServer(data_dir=data_dir, store=store)) as client:
         assert evidence(client) == expected
 
-    with TestClient(UnifiedServer(data_dir=data_dir, store=store).app) as client:
+    with client_for(UnifiedServer(data_dir=data_dir, store=store)) as client:
         assert client.delete(SESSION).status_code == 204
         assert client.get(f"{SESSION}/trace").status_code == 404
         assert client.get(f"{SESSION}/audio").status_code == 404
 
-    with TestClient(UnifiedServer(data_dir=data_dir, store=store).app) as client:
+    with client_for(UnifiedServer(data_dir=data_dir, store=store)) as client:
         assert client.get(f"{SESSION}/trace").status_code == 404
-    assert store.list(f"{TRACE.hex()}/") == []
+    assert store.list(f"{namespace(TRACE.hex())}/") == []
 
 
 @pytest.mark.parametrize("backend", ["s3"])
@@ -526,17 +607,16 @@ def test_s3_recording_publication_survives_process_kill(tmp_path, stage, store_f
     store = store_factory()
     s3 = {**s3_environment, "bucket": store.identity["bucket"], "prefix": store.identity["prefix"]}
     data_dir = tmp_path / "capture"
-    prefix = f"{TRACE.hex()}/"
-    route = f"/collector/livekit/{TRACE.hex()}/audio"
+    prefix = f"{namespace(TRACE.hex())}/"
     _kill_at(data_dir, stage, s3)
     assert len(store.list(prefix)) == (0 if stage == "journaled" else 1)
-    with TestClient(UnifiedServer(data_dir=data_dir, store=store).app) as client:
+    with client_for(UnifiedServer(data_dir=data_dir, store=store)) as client:
         if stage == "published":
             assert client.get(f"{SESSION}/audio").content == recording()
         else:
             assert client.get(f"{SESSION}/audio").status_code == 404
             assert store.list(prefix) == []
-        assert client.post(route, files={"audio": ("call.wav", recording())}).status_code == 201
+        assert put_recording(client, recording()).status_code == 204
         assert client.get(f"{SESSION}/audio").content == recording()
         assert len(store.list(prefix)) == 1
 
@@ -544,12 +624,11 @@ def test_s3_recording_publication_survives_process_kill(tmp_path, stage, store_f
 def test_delete_wins_over_a_replacement_in_flight(tmp_path, store_factory, monkeypatch):
     store = store_factory()
     server = UnifiedServer(data_dir=tmp_path, store=store)
-    route = f"/collector/livekit/{TRACE.hex()}/audio"
     old = recording()
     replacement = old[:-2] + b"\x01\x00"
-    with TestClient(server.app) as client, ThreadPoolExecutor(max_workers=2) as pool:
+    with client_for(server) as client, ThreadPoolExecutor(max_workers=2) as pool:
         send(client, "traces", traces())
-        assert client.post(route, files={"audio": ("call.wav", old)}).status_code == 201
+        assert put_recording(client, old).status_code == 204
         replacing, hidden, proceed = Event(), Event(), Event()
         put = store.put
         purge = server.capture.purge_deleted
@@ -565,7 +644,7 @@ def test_delete_wins_over_a_replacement_in_flight(tmp_path, store_factory, monke
 
         monkeypatch.setattr(store, "put", pause_put)
         monkeypatch.setattr(server.capture, "purge_deleted", signal_hidden)
-        upload = pool.submit(client.post, route, files={"audio": ("call.wav", replacement)})
+        upload = pool.submit(put_recording, client, replacement)
         try:
             assert replacing.wait(10)
             removal = pool.submit(client.delete, SESSION)
@@ -576,14 +655,13 @@ def test_delete_wins_over_a_replacement_in_flight(tmp_path, store_factory, monke
             proceed.set()
         assert upload.result(timeout=10).status_code == 404
         assert client.delete(SESSION).status_code == 204
-        assert not store.list(f"{TRACE.hex()}/")
+        assert not store.list(f"{namespace(TRACE.hex())}/")
 
 
 @pytest.mark.parametrize("upload_kind", ["explicit", "redirected", "report_only"])
 def test_old_upload_cannot_replace_evidence_imported_from_zip(tmp_path, store_factory, monkeypatch, upload_kind):
     store = store_factory()
     server = UnifiedServer(data_dir=tmp_path, store=store)
-    path = f"/collector/livekit/{TRACE.hex()}/audio"
     old = recording()
     replacement = old[:-2] + b"\x01\x00"
     attached = Event()
@@ -595,14 +673,17 @@ def test_old_upload_cannot_replace_evidence_imported_from_zip(tmp_path, store_fa
             attached.set()
 
     monkeypatch.setattr(server.recordings, "_attach", signal_attachment)
-    with TestClient(server.app) as client:
+    with client_for(server) as client:
         def send_old():
             if upload_kind == "explicit":
-                assert client.post(path, files={"audio": ("call.wav", old)}).status_code == 201
+                assert put_recording(client, old).status_code == 204
             else:
                 if upload_kind == "report_only":
                     header = MetricsRecordingHeader(job_id=JOB, session_summary=json.dumps(report()))
-                    response = client.post("/observability/recordings/v0", files={"header": ("header", header.SerializeToString())})
+                    response = client.post(
+                        "/ingest/livekit/observability/recordings/v0",
+                        files={"header": ("header", header.SerializeToString())}, headers=client.upload,
+                    )
                 else:
                     response = upload_recording(client, old)
                 assert response.status_code == 202
@@ -623,12 +704,12 @@ def test_old_upload_cannot_replace_evidence_imported_from_zip(tmp_path, store_fa
                     summary["chat_history"]["items"][0]["metrics"]["e2e_latency"] = 3.5
                     content = json.dumps(summary)
                 archive.writestr(name, content)
-            archive.writestr(f"{TRACE.hex()}/audio.wav", replacement)
+            archive.writestr(f"{SESSION_ID}/audio.wav", replacement)
         assert client.post("/api/sessions/upload", files={"file": ("replacement.zip", destination.getvalue())}).status_code == 200
         server.capture.reconcile_recordings()
-        assert len(store.list(f"{TRACE.hex()}/")) == 1
+        assert len(store.list(f"{namespace(TRACE.hex())}/")) == 1
         send_old()
-        assert len(store.list(f"{TRACE.hex()}/")) == 1
+        assert len(store.list(f"{namespace(TRACE.hex())}/")) == 1
         assert client.get(f"{SESSION}/audio").content == replacement
         if upload_kind != "explicit":
             assert analysis(client, "replies").json()["rows"][0]["reply_latency_ms"] == 3500
@@ -637,7 +718,7 @@ def test_old_upload_cannot_replace_evidence_imported_from_zip(tmp_path, store_fa
 def test_case_distinct_zip_traces_have_separate_recordings(tmp_path, store_factory):
     server = UnifiedServer(data_dir=tmp_path, store=store_factory())
     audio = recording()
-    with TestClient(server.app) as client:
+    with client_for(server) as client:
         for trace_id, alias in (("Demo", "first"), ("demo", "second")):
             span = {
                 "trace_id_hex": trace_id, "span_id_hex": ROOT.hex(), "name": "test",
@@ -663,48 +744,46 @@ def test_late_s3_put_is_reconciled_while_deleted_call_stays_hidden(tmp_path, sto
     server = UnifiedServer(data_dir=tmp_path, store=store)
     path = tmp_path / "audio.wav"
     path.write_bytes(recording())
-    trace_id = TRACE.hex()
-    key = f"{trace_id}/{server.capture._artifact_name(path)}"
-    route = f"/collector/livekit/{trace_id}/audio"
-    with TestClient(server.app, raise_server_exceptions=False) as client:
+    prefix = f"{namespace(TRACE.hex())}/"
+    key = f"{prefix}{server.capture._artifact_name(path)}"
+    with client_for(server, raise_server_exceptions=False) as client:
         send(client, "traces", traces())
         with monkeypatch.context() as patch:
             def timeout(*args):
                 raise TimeoutError("response lost")
 
             patch.setattr(store, "put", timeout)
-            assert client.post(route, files={"audio": ("call.wav", recording())}).status_code == 500
+            assert put_recording(client, recording()).status_code == 500
         deletion = client.delete(SESSION)
         assert deletion.status_code == 202
         assert deletion.json() == {"status": "cleanup_pending"}
-        assert store.list(f"{trace_id}/") == []
+        assert store.list(prefix) == []
 
         store.put(key, path)  # The provider finishes the earlier write after deletion.
         server.capture.reconcile_recordings()
-        assert store.list(f"{trace_id}/") == []
+        assert store.list(prefix) == []
         assert client.get(f"{SESSION}/audio").status_code == 404
         assert client.delete(SESSION).status_code == 202
         with server.capture.read() as db:
-            assert db.execute("SELECT purged FROM deleted_traces WHERE trace_id = ?", [trace_id]).fetchone() == (False,)
+            assert db.execute("SELECT purged FROM deleted_traces WHERE trace_id = ?", [SESSION_ID]).fetchone() == (False,)
     capture = DuckDBCapture(tmp_path, store)
     try:
         with pytest.raises(FileNotFoundError):
             capture.confirm_deleted_recording_writes_settled("unknown")
         # The test controls the provider outcome: the simulated late write is finished.
-        assert capture.confirm_deleted_recording_writes_settled(trace_id)
+        assert capture.confirm_deleted_recording_writes_settled(SESSION_ID)
     finally:
         capture.close()
-    with TestClient(UnifiedServer(data_dir=tmp_path, store=store).app) as client:
+    with client_for(UnifiedServer(data_dir=tmp_path, store=store)) as client:
         assert client.delete(SESSION).status_code == 204
-        assert store.list(f"{trace_id}/") == []
+        assert store.list(prefix) == []
 
 
 def test_delete_retries_until_storage_cleanup_succeeds(tmp_path, monkeypatch):
     server = UnifiedServer(data_dir=tmp_path)
-    route = f"/collector/livekit/{TRACE.hex()}/audio"
-    with TestClient(server.app) as client:
+    with client_for(server) as client:
         send(client, "traces", traces())
-        assert client.post(route, files={"audio": ("call.wav", recording())}).status_code == 201
+        assert put_recording(client, recording()).status_code == 204
         with monkeypatch.context() as patch:
             def unavailable(*args):
                 raise OSError("storage unavailable")
@@ -714,7 +793,7 @@ def test_delete_retries_until_storage_cleanup_succeeds(tmp_path, monkeypatch):
             assert client.get(f"{SESSION}/audio").status_code == 404
         assert client.delete(SESSION).status_code == 204
         assert client.delete(SESSION).status_code == 204
-        assert not server.capture.store.list(f"{TRACE.hex()}/")
+        assert not server.capture.store.list(f"{namespace(TRACE.hex())}/")
 
 
 @pytest.mark.parametrize("backend", ["s3"])
@@ -722,20 +801,18 @@ def test_older_s3_database_cannot_open_live_prefix(tmp_path, store_factory):
     live_dir = tmp_path / "live"
     store = store_factory()
     kept_trace = b"\x33" * 16
-    kept_route = f"/api/sessions/{kept_trace.hex()}"
-    kept_upload = f"/collector/livekit/{kept_trace.hex()}/audio"
-    removed_upload = f"/collector/livekit/{TRACE.hex()}/audio"
+    kept_route = f"/api/sessions/{stored(kept_trace.hex())}"
     before = recording()
     after = before[:-2] + b"\x01\x00"
-    with TestClient(UnifiedServer(data_dir=live_dir, store=store).app) as client:
+    with client_for(UnifiedServer(data_dir=live_dir, store=store)) as client:
         send(client, "traces", traces())
         request = ExportTraceServiceRequest.FromString(traces())
         for span in request.resource_spans[0].scope_spans[0].spans:
             span.trace_id = kept_trace
         request.resource_spans[0].scope_spans[0].spans[0].attributes[0].value.string_value = "AJ_kept"
         send(client, "traces", request.SerializeToString())
-        for route in (kept_upload, removed_upload):
-            assert client.post(route, files={"audio": ("call.wav", before)}).status_code == 201
+        for trace_id in (kept_trace, TRACE):
+            assert put_recording(client, before, trace_id.hex()).status_code == 204
     backup = tmp_path / "backup"
     shutil.copytree(live_dir, backup)
     isolated_store = store_factory("isolated")
@@ -747,8 +824,8 @@ def test_older_s3_database_cannot_open_live_prefix(tmp_path, store_factory):
 
     server = UnifiedServer(data_dir=live_dir, store=store)
     ledger = tmp_path / "current-deletions.json"
-    with TestClient(server.app) as client:
-        assert client.post(kept_upload, files={"audio": ("call.wav", after)}).status_code == 201
+    with client_for(server) as client:
+        assert put_recording(client, after, kept_trace.hex()).status_code == 204
         assert client.delete(SESSION).status_code == 204
         server.capture.write_deletion_ledger(ledger)
         with pytest.raises(RecordingStoreMismatch, match="snapshot"):
@@ -763,15 +840,17 @@ def test_older_s3_database_cannot_open_live_prefix(tmp_path, store_factory):
         restored.apply_deletion_ledger(ledger)
     finally:
         restored.close()
-    with TestClient(UnifiedServer(data_dir=backup, store=isolated_store).app) as client:
+    with client_for(UnifiedServer(data_dir=backup, store=isolated_store)) as client:
         assert client.get(f"{SESSION}/trace").status_code == 404
         assert client.get(f"{SESSION}/audio").status_code == 404
         assert client.get(f"{kept_route}/audio").content == before
-        assert client.get(f"/api/v1/sessions/{kept_trace.hex()}/spans/{TURN.hex()}").status_code == 200
+        assert client.get(
+            f"/api/v1/sessions/{stored(kept_trace.hex())}/spans/{TURN.hex()}", headers=client.timing,
+        ).status_code == 200
         assert analysis(client, "spans").json()["total_count"] == 3
-        assert client.post(removed_upload, files={"audio": ("call.wav", before)}).status_code == 404
-    assert isolated_store.list(f"{TRACE.hex()}/") == []
-    with TestClient(UnifiedServer(data_dir=live_dir, store=store).app) as client:
+        assert put_recording(client, before).status_code == 404
+    assert isolated_store.list(f"{namespace(TRACE.hex())}/") == []
+    with client_for(UnifiedServer(data_dir=live_dir, store=store)) as client:
         assert client.get(f"{kept_route}/audio").content == after
 
 
@@ -831,7 +910,7 @@ def test_failed_commit_cleanup_can_race_a_retry_without_removing_published_bytes
 
 def test_restore_before_deletion_applies_later_ledger_before_serving(tmp_path):
     source = tmp_path / "live"
-    with TestClient(UnifiedServer(data_dir=source).app) as client:
+    with client_for(UnifiedServer(data_dir=source)) as client:
         assert upload_recording(client, recording()).status_code == 202
         send(client, "traces", traces())
         send(client, "logs", logs())
@@ -851,19 +930,17 @@ def test_restore_before_deletion_applies_later_ledger_before_serving(tmp_path):
             if span.name == "agent_session":
                 span.attributes[0].value.string_value = "AJ_other"
         send(client, "traces", request.SerializeToString())
-        assert (client.post(f"/collector/livekit/{other_trace.hex()}/audio", files={
-            "audio": ("other.wav", recording()),
-        })).status_code == 201
+        assert put_recording(client, recording(), other_trace.hex()).status_code == 204
 
     restored = tmp_path / "restored"
     shutil.copytree(source / "recordings", restored / "recordings")
     shutil.copyfile(source / "evidence.duckdb", restored / "evidence.duckdb")
     shutil.copyfile(source / "recording-store.json", restored / "recording-store.json")
     _kill_at(source, "hidden")
-    assert list((source / "recordings" / TRACE.hex()).iterdir())
-    with TestClient(UnifiedServer(data_dir=source).app) as client:
+    assert list((source / "recordings" / namespace(TRACE.hex())).iterdir())
+    with client_for(UnifiedServer(data_dir=source)) as client:
         assert client.get(f"{SESSION}/audio").status_code == 404
-        assert not (source / "recordings" / TRACE.hex()).exists()
+        assert not (source / "recordings" / namespace(TRACE.hex())).exists()
 
     ledger = tmp_path / "later-deletions.json"
     capture = DuckDBCapture(source)
@@ -878,15 +955,15 @@ def test_restore_before_deletion_applies_later_ledger_before_serving(tmp_path):
         capture.apply_deletion_ledger(ledger)
     finally:
         capture.close()
-    with TestClient(UnifiedServer(data_dir=restored).app) as client:
+    with client_for(UnifiedServer(data_dir=restored)) as client:
         for removed in (TRACE, related_id):
-            assert client.get(f"/api/sessions/{removed.hex()}/trace").status_code == 404
-            assert not (restored / "recordings" / removed.hex()).exists()
+            assert client.get(f"/api/sessions/{stored(removed.hex())}/trace").status_code == 404
+            assert not (restored / "recordings" / namespace(removed.hex())).exists()
         assert client.get(f"{SESSION}/audio").status_code == 404
-        assert client.get(f"/api/sessions/{other_trace.hex()}/audio").content == recording()
+        assert client.get(f"/api/sessions/{stored(other_trace.hex())}/audio").content == recording()
         rows = analysis(client, "spans").json()["rows"]
         assert len(rows) == 3
-        assert all(row["session_id"] == other_trace.hex() for row in rows)
+        assert all(row["session_id"] == stored(other_trace.hex()) for row in rows)
         assert upload_recording(client, recording()).status_code == 400
         send(client, "traces", traces())
         send(client, "logs", logs())
@@ -897,32 +974,33 @@ def test_recording_replacement_preserves_previous_bytes_and_timing_until_commit(
     server = UnifiedServer(data_dir=tmp_path)
     old_audio = recording()
     new_audio = old_audio[:-2] + b"\x01\x00"
-    route = f"/collector/livekit/{TRACE.hex()}/audio"
-    with TestClient(server.app, raise_server_exceptions=False) as client:
+    with client_for(server, raise_server_exceptions=False) as client:
         send(client, "traces", traces())
         summary = report()
-        assert client.post("/collector/livekit/report", json=summary).status_code == 201
-        assert client.post(route, files={"audio": ("call.wav", old_audio)}).status_code == 201
+        assert upload_report(client, summary).status_code == 202
+        wait_for_report(client)
+        assert put_recording(client, old_audio).status_code == 204
         replacement_start = 1796893200750000123
         summary["audio_recording_started_at"] = replacement_start
-        assert client.post("/collector/livekit/report", json=summary).status_code == 201
+        assert upload_report(client, summary).status_code == 202
+        wait_for_report(client, start=replacement_start)
 
         def fail_copy(*args):
             raise OSError("simulated recording copy failure")
 
         with monkeypatch.context() as patch:
             patch.setattr(server.capture.store, "put", fail_copy)
-            assert client.post(route, files={"audio": ("call.wav", new_audio)}).status_code == 500
+            assert put_recording(client, new_audio).status_code == 500
         assert client.get(f"{SESSION}/audio").content == old_audio
         assert client.get(f"{SESSION}/trace").json()["audio_start_time_unix_nano"] == 1796893200500000000
-        assert client.post(route, files={"audio": ("call.wav", new_audio)}).status_code == 201
-        assert client.post(route, files={"audio": ("call.wav", old_audio)}).status_code == 201
+        assert put_recording(client, new_audio).status_code == 204
+        assert put_recording(client, old_audio).status_code == 204
         assert client.get(f"{SESSION}/audio").content == new_audio
         assert client.get(f"{SESSION}/trace").json()["audio_start_time_unix_nano"] == replacement_start
 
-    recordings = tmp_path / "recordings" / TRACE.hex()
+    recordings = tmp_path / "recordings" / namespace(TRACE.hex())
     assert len(list(recordings.iterdir())) == 2
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+    with client_for(UnifiedServer(data_dir=tmp_path)) as client:
         assert [path.read_bytes() for path in recordings.iterdir()] == [new_audio]
         assert client.get(f"{SESSION}/audio").content == new_audio
 
@@ -938,19 +1016,23 @@ def test_slow_audio_uses_the_report_start_at_journaling(tmp_path, monkeypatch):
         put(*args)
 
     monkeypatch.setattr(server.capture.store, "put", paused_put)
-    with TestClient(server.app) as client, ThreadPoolExecutor(max_workers=1) as pool:
+    with client_for(server) as client, ThreadPoolExecutor(max_workers=1) as pool:
         send(client, "traces", traces())
         summary = report()
-        assert client.post("/collector/livekit/report", json=summary).status_code == 201
-        route = f"/collector/livekit/{TRACE.hex()}/audio"
-        request = pool.submit(client.post, route, files={"audio": ("call.wav", recording())})
+        assert upload_report(client, summary).status_code == 202
+        wait_for_report(client)
+        request = pool.submit(put_recording, client, recording())
         try:
             assert uploading.wait(10)
+            # The replacement report is queued while the recording write is paused.
             summary["audio_recording_started_at"] = 1796893203
-            assert client.post("/collector/livekit/report", json=summary).status_code == 201
+            assert upload_report(client, summary).status_code == 202
         finally:
             resume.set()
-        assert request.result(timeout=10).status_code == 201
+        assert request.result(timeout=10).status_code == 204
+        assert client.get(f"{SESSION}/trace").json()["audio_start_time_unix_nano"] == 1796893200500000000
+        # The queued report then attaches without moving the published recording's start.
+        wait_for_report(client, start=1796893203)
         assert client.get(f"{SESSION}/trace").json()["audio_start_time_unix_nano"] == 1796893200500000000
 
 
@@ -992,7 +1074,7 @@ def test_session_zips_round_trip_on_a_fresh_server(tmp_path):
         with Session(folder).to_zip() as archive:
             sources[folder.name] = archive.read()
     original.parent.rename(tmp_path / "sources-offline")
-    with TestClient(UnifiedServer(data_dir=tmp_path / "first").app) as client:
+    with client_for(UnifiedServer(data_dir=tmp_path / "first")) as client:
         for session_id in (alias, saved_pipecat.SESSION_ID, alias):
             response = client.post("/api/sessions/upload", files={"file": ("session.zip", sources[session_id])})
             assert response.status_code == 200, response.text
@@ -1005,7 +1087,7 @@ def test_session_zips_round_trip_on_a_fresh_server(tmp_path):
         assert f"/sessions/{alias}#trace?span={TURN.hex()}" in json.dumps(expected["spans"])
         downloads = {path: client.get(f"{path}/download").content for path in (backup_view, pipecat_view)}
 
-    with TestClient(UnifiedServer(data_dir=tmp_path / "round-trip").app) as client:
+    with client_for(UnifiedServer(data_dir=tmp_path / "round-trip")) as client:
         for path, archive_bytes in downloads.items():
             response = client.post("/api/sessions/upload", files={"file": ("session.zip", archive_bytes)})
             assert response.status_code == 200, response.text
@@ -1021,14 +1103,14 @@ def test_session_zips_round_trip_on_a_fresh_server(tmp_path):
 
 def test_early_related_trace_and_report_measurement_are_published_with_the_call(tmp_path):
     related_id = b"\x22" * 16
-    related_path = f"/api/sessions/{related_id.hex()}/trace"
+    related_path = f"/api/sessions/{stored(related_id.hex())}/trace"
     request = ExportTraceServiceRequest()
     request.resource_spans.add().scope_spans.add().spans.add(
         trace_id=related_id, span_id=ROOT, name="job_shutdown",
         start_time_unix_nano=START, end_time_unix_nano=START + 2,
         attributes=[KeyValue(key="lk.job_id", value=AnyValue(string_value=JOB))],
     )
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+    with client_for(UnifiedServer(data_dir=tmp_path)) as client:
         send(client, "traces", request.SerializeToString())
         assert client.get(related_path).status_code == 404
         assert upload_recording(client, recording()).status_code == 202
@@ -1048,15 +1130,54 @@ def test_early_related_trace_and_report_measurement_are_published_with_the_call(
         assert analysis(client, "replies").json()["total_count"] == 0
 
 
+def test_a_separate_shutdown_trace_appears_inside_its_call(tmp_path):
+    # LiveKit Agents 1.9 starts job_shutdown in a new trace that carries the call's job ID.
+    related_id = b"\x22" * 16
+    request = ExportTraceServiceRequest()
+    request.resource_spans.add().scope_spans.add().spans.add(
+        trace_id=related_id, span_id=SHUTDOWN, name="job_shutdown",
+        start_time_unix_nano=START + 4_000_000_000, end_time_unix_nano=START + 4_064_000_000,
+        attributes=[KeyValue(key="lk.job_id", value=AnyValue(string_value=JOB))],
+    )
+    shutdown_logs = ExportLogsServiceRequest()
+    shutdown_logs.resource_logs.add().scope_logs.add().log_records.add(
+        trace_id=related_id, span_id=SHUTDOWN, time_unix_nano=START + 4_000_000_001,
+        body=AnyValue(string_value="Synthetic job closed"),
+    )
+    with client_for(UnifiedServer(data_dir=tmp_path)) as client:
+        send(client, "traces", traces())
+        send(client, "logs", logs())
+        send(client, "traces", request.SerializeToString())
+        send(client, "logs", shutdown_logs.SerializeToString())
+
+        listed = client.get("/api/sessions").json()
+        assert [row["session_id"] for row in listed["sessions"]] == [SESSION_ID]
+        assert listed["sessions"][0]["log_count"] == 3
+
+        replay = client.get(f"{SESSION}/trace").json()
+        assert [span["name"] for span in replay["spans"]] == [
+            "agent_session", "agent_turn", "llm_request", "job_shutdown",
+        ]
+        last_log = client.get(f"{SESSION}/logs").json()["logs"][-1]
+        assert last_log["body"] == {"string_value": "Synthetic job closed"}
+        # An address saved before the fix opens the whole call.
+        assert client.get(f"/api/sessions/{stored(related_id.hex())}/trace").json() == replay
+
+        # The ZIP keeps the conversation trace alone, so it can be imported again.
+        with ZipFile(io.BytesIO(client.get(f"{SESSION}/download").content)) as archive:
+            saved = archive.read(f"{SESSION_ID}/trace_{SESSION_ID}.jsonl").decode()
+        assert "job_shutdown" not in saved
+
+
 @pytest.mark.parametrize("anchor_order", ["before_late_job", "after_late_job", "already_deleted", "conflicting_jobs"])
 def test_late_job_metadata_classifies_a_provisional_trace(tmp_path, anchor_order):
     related_id = b"\x22" * 16
-    related_path = f"/api/sessions/{related_id.hex()}/trace"
+    related_path = f"/api/sessions/{stored(related_id.hex())}/trace"
     request = ExportTraceServiceRequest()
     spans = request.resource_spans.add().scope_spans.add().spans
-    spans.add(trace_id=related_id, span_id=ROOT, name="job_shutdown",
+    spans.add(trace_id=related_id, span_id=SHUTDOWN, name="job_shutdown",
               start_time_unix_nano=START, end_time_unix_nano=START + 2)
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+    with client_for(UnifiedServer(data_dir=tmp_path)) as client:
         if anchor_order in ("before_late_job", "already_deleted"):
             send(client, "traces", traces())
         send(client, "traces", request.SerializeToString())
@@ -1065,7 +1186,7 @@ def test_late_job_metadata_classifies_a_provisional_trace(tmp_path, anchor_order
             assert client.delete(SESSION).status_code == 204
 
         del spans[:]
-        spans.add(trace_id=related_id, span_id=TURN, name="late_job_metadata",
+        spans.add(trace_id=related_id, span_id=LATE, name="late_job_metadata",
                   start_time_unix_nano=START + 2, end_time_unix_nano=START + 3,
                   attributes=[KeyValue(key="lk.job_id", value=AnyValue(string_value=JOB))])
         result = ExportTraceServiceResponse.FromString(send(client, "traces", request.SerializeToString()).content)
@@ -1083,8 +1204,9 @@ def test_late_job_metadata_classifies_a_provisional_trace(tmp_path, anchor_order
         if anchor_order != "already_deleted":
             if anchor_order == "after_late_job":
                 send(client, "traces", traces())
+            # Once linked by job ID, the trace's own address opens the whole call.
             assert [span["name"] for span in client.get(related_path).json()["spans"]] == [
-                "job_shutdown", "late_job_metadata",
+                "agent_session", "agent_turn", "llm_request", "job_shutdown", "late_job_metadata",
             ]
             assert client.delete(SESSION).status_code == 204
         assert client.get(related_path).status_code == 404
@@ -1092,23 +1214,29 @@ def test_late_job_metadata_classifies_a_provisional_trace(tmp_path, anchor_order
 
 @pytest.mark.parametrize("span_measurement", [False, True])
 def test_report_without_changed_analysis_keeps_cursor_valid(tmp_path, span_measurement):
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+    with client_for(UnifiedServer(data_dir=tmp_path)) as client:
         send(client, "traces", traces(span_measurement=span_measurement))
         before = analysis(client, "spans", limit=1).json()
         summary = report()
         summary.pop("chat_history")
-        assert client.post("/collector/livekit/report", json=summary).status_code == 201
+        assert upload_report(client, summary).status_code == 202
+        wait_for_report(client)
         assert analysis(client, "spans", limit=1, cursor=before["next_cursor"]).status_code == 200
 
 
 @asynccontextmanager
-async def serve(server):
-    """Use real loopback HTTP and gRPC with ephemeral ports."""
+async def serve(make_server):
+    """Use real loopback HTTP on an ephemeral port.
+
+    The port is chosen first so the server's origin, which access checks
+    compare against, is the address the test client actually uses.
+    """
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
-        url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        port = sock.getsockname()[1]
+        server = make_server(port)
+        url = f"http://127.0.0.1:{port}"
         http = uvicorn.Server(uvicorn.Config(server.app, log_level="warning", access_log=False))
-        await server.start_grpc()
         task = asyncio.create_task(http.serve(sockets=[sock]))
         try:
             async with asyncio.timeout(10):
@@ -1117,119 +1245,138 @@ async def serve(server):
                         await task
                         pytest.fail("Finchvox exited before starting HTTP")
                     await asyncio.sleep(0.01)
-            yield url
+            yield server, url
         finally:
             http.should_exit = True
-            try:
-                await asyncio.wait_for(task, 10)
-            finally:
-                await asyncio.to_thread(server.grpc_server.stop(0).wait)
+            await asyncio.wait_for(task, 10)
 
 
 @pytest.mark.asyncio
-async def test_python_grpc_and_http_use_the_same_catalog_and_replay_as_redirected_http(tmp_path):
+async def test_python_otlp_and_redirected_uploads_use_the_same_catalog_and_replay(tmp_path):
     pytest.importorskip("livekit.agents")
     audio = tmp_path / "call.wav"
     audio.write_bytes(recording())
+
+    async def export(client, signal, payload, response_type):
+        """Standard OTLP/HTTP, as any exporter sends it; nothing may be rejected."""
+        response = await client.post(f"/ingest/otlp/v1/{signal}", content=payload, headers=PROTOBUF)
+        assert response.status_code == 200, response.text
+        assert not response_type.FromString(response.content).HasField("partial_success")
+
     for mode in ("redirected", "python"):
-        server = UnifiedServer(data_dir=tmp_path / mode, grpc_port=0)
-        async with serve(server) as url, httpx2.AsyncClient(base_url=url) as client:
-            with grpc.insecure_channel(f"127.0.0.1:{server.grpc_port}") as channel:
-                trace_client, log_client = TraceServiceStub(channel), LogsServiceStub(channel)
-                request = ExportTraceServiceRequest.FromString(traces())
-                if mode == "redirected":
-                    assert (await client.post("/observability/traces/otlp/v0", content=traces())).content == b""
-                    assert (await client.post("/observability/logs/otlp/v0", content=logs())).content == b""
-                    def upload_redirected_audio():
-                        with httpx2.Client(base_url=url) as sync_client:
-                            assert upload_recording(sync_client, recording()).status_code == 202
+        def make_server(port, mode=mode):
+            return UnifiedServer(data_dir=tmp_path / mode, port=port)
 
-                    await asyncio.to_thread(upload_redirected_audio)
-                else:
-                    assert not trace_client.Export(request, timeout=5).HasField("partial_success")
-                    assert not log_client.Export(ExportLogsServiceRequest.FromString(logs()), timeout=5).HasField(
-                        "partial_success",
-                    )
-                    assert await upload_session_artifacts(report=report(), audio_path=audio, endpoint=url) == TRACE.hex()
-                assert (await client.post(f"/collector/environment/{TRACE.hex()}", json={"runtime": "test"})).is_success
-                assert (await client.get(f"{SESSION}/environment")).json() == {"runtime": "test"}
-                async with asyncio.timeout(8):
-                    while (await client.get(f"{SESSION}/audio")).status_code == 404:
-                        await asyncio.sleep(0.02)
+        async with (
+            serve(make_server) as (server, url),
+            await async_http_client(server, base_url=url) as client,
+        ):
+            request = ExportTraceServiceRequest.FromString(traces())
+            token = upload_token(server)
+            if mode == "redirected":
+                observability = "/ingest/livekit/observability"
+                assert (await client.post(f"{observability}/traces/otlp/v0", content=traces())).content == b""
+                assert (await client.post(f"{observability}/logs/otlp/v0", content=logs())).content == b""
+                def upload_redirected_audio():
+                    with http_client(server, base_url=url) as sync_client:
+                        assert upload_recording(sync_client, recording()).status_code == 202
 
-                def read_evidence():
-                    with httpx2.Client(base_url=url) as sync_client:
-                        return evidence(sync_client)
+                await asyncio.to_thread(upload_redirected_audio)
+            else:
+                await export(client, "traces", traces(), ExportTraceServiceResponse)
+                await export(client, "logs", logs(), ExportLogsServiceResponse)
+                await upload_session_artifacts(report(), audio_path=audio, url=url, token=token)
+            environment = await client.put(f"/ingest/v1/calls/{TRACE.hex()}/environment", json={"runtime": "test"})
+            assert environment.status_code == 204
+            assert (await client.get(f"{SESSION}/environment")).json() == {"runtime": "test"}
+            async with asyncio.timeout(8):
+                while (await client.get(f"{SESSION}/audio")).status_code == 404:
+                    await asyncio.sleep(0.02)
 
-                observed = await asyncio.to_thread(read_evidence)
-                if mode == "redirected":
-                    expected = observed
-                    continue
-                assert observed == expected
-                assert await upload_session_artifacts(report=report(), audio_path=audio, endpoint=url) == TRACE.hex()
-                assert not trace_client.Export(request, timeout=5).HasField("partial_success")
-                assert not log_client.Export(ExportLogsServiceRequest.FromString(logs()), timeout=5).HasField(
-                    "partial_success",
-                )
-                assert await asyncio.to_thread(read_evidence) == expected
+            def read_evidence():
+                with http_client(server, base_url=url) as sync_client:
+                    return evidence(sync_client)
 
-                # LiveKit may send a job-only log or a redirected recording before the gRPC anchor.
-                other_trace = b"\x33" * 16
-                other_job = "AJ_same_room"
-                early = ExportLogsServiceRequest()
-                early.resource_logs.add().scope_logs.add().log_records.add(
-                    time_unix_nano=START, body=AnyValue(string_value="Second job only"),
-                    attributes=[KeyValue(key="lk.job_id", value=AnyValue(string_value=other_job))],
-                )
-                assert not log_client.Export(early, timeout=5).HasField("partial_success")
-                header = MetricsRecordingHeader(job_id=other_job, session_summary=json.dumps(report(other_job)))
-                other_audio = recording()[:-2] + b"\x01\x00"
-                response = await client.post("/observability/recordings/v0", files={
-                    "header": ("header", header.SerializeToString()),
-                    "audio": ("other.wav", other_audio),
-                })
-                assert response.status_code == 202
-                other = f"/api/sessions/{other_trace.hex()}"
-                assert (await client.get(f"{other}/audio")).status_code == 404
-                for span in request.resource_spans[0].scope_spans[0].spans:
-                    span.trace_id = other_trace
-                    if span.name == "agent_session":
-                        span.attributes[0].value.string_value = other_job
-                assert not trace_client.Export(request, timeout=5).HasField("partial_success")
-                async with asyncio.timeout(8):
-                    while (stored := await client.get(f"{other}/audio")).status_code == 404:
-                        await asyncio.sleep(0.02)
-                assert stored.content == other_audio
-                assert (await client.get(f"{other}/logs")).json()["total_count"] == 1
-                assert (await client.get(f"{SESSION}/audio")).content == recording()
-                assert (await client.delete(SESSION)).status_code == 204
-                assert (await client.post(f"/collector/livekit/{TRACE.hex()}/report", json=report())).status_code == 404
-                assert (await client.get(f"{other}/audio")).content == other_audio
+            observed = await asyncio.to_thread(read_evidence)
+            if mode == "redirected":
+                expected = observed
+                continue
+            assert observed == expected
+            # Sending the same call again is a retry and changes nothing.
+            await upload_session_artifacts(report(), audio_path=audio, url=url, token=token)
+            await export(client, "traces", traces(), ExportTraceServiceResponse)
+            await export(client, "logs", logs(), ExportLogsServiceResponse)
+            assert await asyncio.to_thread(read_evidence) == expected
 
-                # Use Finchvox's real Python SDK configuration and exporters in an isolated process.
-                sdk = await asyncio.to_thread(
-                    subprocess.run,
-                    [sys.executable, "-c", """
+            # LiveKit may send a job-only log or a redirected recording before the trace anchor.
+            other_trace = b"\x33" * 16
+            other_job = "AJ_same_room"
+            early = ExportLogsServiceRequest()
+            early.resource_logs.add().scope_logs.add().log_records.add(
+                time_unix_nano=START, body=AnyValue(string_value="Second job only"),
+                attributes=[KeyValue(key="lk.job_id", value=AnyValue(string_value=other_job))],
+            )
+            await export(client, "logs", early.SerializeToString(), ExportLogsServiceResponse)
+            header = MetricsRecordingHeader(job_id=other_job, session_summary=json.dumps(report(other_job)))
+            other_audio = recording()[:-2] + b"\x01\x00"
+            response = await client.post("/ingest/livekit/observability/recordings/v0", files={
+                "header": ("header", header.SerializeToString()),
+                "audio": ("other.wav", other_audio),
+            })
+            assert response.status_code == 202
+            other = f"/api/sessions/{stored(other_trace.hex())}"
+            assert (await client.get(f"{other}/audio")).status_code == 404
+            for span in request.resource_spans[0].scope_spans[0].spans:
+                span.trace_id = other_trace
+                if span.name == "agent_session":
+                    span.attributes[0].value.string_value = other_job
+            await export(client, "traces", request.SerializeToString(), ExportTraceServiceResponse)
+            async with asyncio.timeout(8):
+                while (attached := await client.get(f"{other}/audio")).status_code == 404:
+                    await asyncio.sleep(0.02)
+            assert attached.content == other_audio
+            assert (await client.get(f"{other}/logs")).json()["total_count"] == 1
+            assert (await client.get(f"{SESSION}/audio")).content == recording()
+            assert (await client.delete(SESSION)).status_code == 204
+            # A deleted call's job is retired, so its report is refused rather than queued.
+            retired = await client.post("/ingest/livekit/session-report", files={
+                "report": ("report.json", json.dumps(report()), "application/json"),
+            })
+            assert retired.status_code == 400
+            assert (await client.get(f"{other}/audio")).content == other_audio
+
+            # Use Finchvox's real Python SDK configuration and exporters in an isolated process.
+            sdk = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, "-c", """
 import asyncio, logging, sys
-from finchvox import flush_livekit, init_livekit
-from finchvox.livekit import upload_session_artifacts
-provider = init_livekit(endpoint=sys.argv[1], http_endpoint=sys.argv[2])
-with provider.get_tracer("synthetic").start_as_current_span("agent_session", attributes={"job_id": "AJ_sdk"}):
+import finchvox.livekit as finchvox_livekit
+# The URL comes from the arguments and the credential from FINCHVOX_UPLOAD_TOKEN.
+provider = finchvox_livekit.init(url=sys.argv[1])
+tracer = provider.get_tracer("synthetic")
+with tracer.start_as_current_span("agent_session", attributes={"job_id": "AJ_sdk"}) as span:
+    trace_id = format(span.get_span_context().trace_id, "032x")
     logging.getLogger("synthetic").warning("Python SDK log")
-assert flush_livekit(provider)
-trace_id = asyncio.run(upload_session_artifacts(
-    report={"job_id": "AJ_sdk", "room_id": "RM_test", "audio_recording_started_at": 1796893200.5},
-    audio_path=sys.argv[3], endpoint=sys.argv[2],
+assert finchvox_livekit.flush(provider)
+asyncio.run(finchvox_livekit.upload_session_artifacts(
+    {"job_id": "AJ_sdk", "room_id": "RM_test", "audio_recording_started_at": 1796893200.5},
+    audio_path=sys.argv[2], url=sys.argv[1],
 ))
 print(trace_id)
-""", f"http://127.0.0.1:{server.grpc_port}", url, str(audio)],
-                    env={key: value for key, value in os.environ.items() if key != "LIVEKIT_OBSERVABILITY_URL"},
-                    capture_output=True, text=True, timeout=30, check=False,
-                )
-                assert sdk.returncode == 0, sdk.stderr
-                sdk_session = f"/api/sessions/{sdk.stdout.strip()}"
-                assert (await client.get(f"{sdk_session}/audio")).content == recording()
-                assert "Python SDK log" in (await client.get(f"{sdk_session}/logs")).text
+""", url, str(audio)],
+                env={
+                    key: value for key, value in os.environ.items()
+                    if key != "LIVEKIT_OBSERVABILITY_URL"
+                } | {"FINCHVOX_UPLOAD_TOKEN": token},
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            assert sdk.returncode == 0, sdk.stderr
+            sdk_session = f"/api/sessions/{stored(sdk.stdout.strip().splitlines()[-1])}"
+            async with asyncio.timeout(8):
+                while (sdk_audio := await client.get(f"{sdk_session}/audio")).status_code == 404:
+                    await asyncio.sleep(0.02)
+            assert sdk_audio.content == recording()
+            assert "Python SDK log" in (await client.get(f"{sdk_session}/logs")).text
 
 
 @pytest.mark.asyncio
@@ -1239,16 +1386,21 @@ async def test_duckdb_accepts_the_installed_livekit_sdks_redirected_uploads(tmp_
 
     audio_path = tmp_path / "call.wav"
     audio_path.write_bytes(recording())
-    server = UnifiedServer(data_dir=tmp_path / "capture", grpc_port=0)
-    async with serve(server) as url, httpx2.AsyncClient(base_url=url) as client:
-        await asyncio.to_thread(upload_with_livekit_sdk, url, audio_path)
-        [session] = (await client.get("/api/sessions")).json()["sessions"]
-        path = f"/api/sessions/{session['session_id']}"
-        async with asyncio.timeout(8):
-            while (audio := await client.get(f"{path}/audio")).status_code == 404:
-                await asyncio.sleep(0.02)
-        assert audio.content == recording()
-        assert "مرحبا" in (await client.get(f"{path}/conversation")).text
-        log_results = (await client.get(f"{path}/logs")).text
-        assert "hello from the agent" in log_results
-        assert "outside an active span" in log_results
+    async with serve(
+        lambda port: UnifiedServer(data_dir=tmp_path / "capture", port=port)
+    ) as (server, url):
+        # The credential travels in the path, as LIVEKIT_OBSERVABILITY_URL carries it.
+        await asyncio.to_thread(
+            upload_with_livekit_sdk, livekit_url(server, "compat", origin=url), audio_path,
+        )
+        async with await async_http_client(server, base_url=url) as client:
+            [session] = (await client.get("/api/sessions")).json()["sessions"]
+            path = f"/api/sessions/{session['session_id']}"
+            async with asyncio.timeout(8):
+                while (audio := await client.get(f"{path}/audio")).status_code == 404:
+                    await asyncio.sleep(0.02)
+            assert audio.content == recording()
+            assert "مرحبا" in (await client.get(f"{path}/conversation")).text
+            log_results = (await client.get(f"{path}/logs")).text
+            assert "hello from the agent" in log_results
+            assert "outside an active span" in log_results

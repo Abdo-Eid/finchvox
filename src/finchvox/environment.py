@@ -1,12 +1,18 @@
+from __future__ import annotations
+
 import asyncio
 import platform
 import sys
 import threading
 from datetime import UTC
+from typing import TYPE_CHECKING
 
 import aiohttp
 from loguru import logger
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
+
+if TYPE_CHECKING:
+    from finchvox.client import Connection
 
 _captured_environment: dict | None = None
 _environment_sent_traces: set[str] = set()
@@ -68,8 +74,10 @@ def get_captured_environment() -> dict | None:
 
 
 class EnvironmentSpanProcessor(SpanProcessor):
-    def __init__(self, endpoint: str):
-        self._endpoint = endpoint
+    """Send the captured environment once for each trace this process starts."""
+
+    def __init__(self, connection: Connection):
+        self._connection = connection
 
     def on_start(self, span, parent_context):
         pass
@@ -100,11 +108,12 @@ class EnvironmentSpanProcessor(SpanProcessor):
 
     async def _send_environment(self, trace_id: str, env: dict):
         try:
-            url = f"{self._endpoint}/collector/environment/{trace_id}"
-            async with aiohttp.ClientSession() as session, session.post(
+            url = self._connection.call_url(trace_id, "environment")
+            async with aiohttp.ClientSession(headers=self._connection.headers) as session, session.put(
                 url, json=env, timeout=aiohttp.ClientTimeout(total=5)
-            ):
-                pass
+            ) as response:
+                if response.status >= 400:
+                    logger.debug(f"Finchvox did not save the environment: HTTP {response.status}")
         except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as e:
             logger.debug(f"Could not upload environment: {e}")
 

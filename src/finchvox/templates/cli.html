@@ -1,0 +1,6 @@
+{#- `finchvox login` opens this page to ask for timing access. -#}
+{% extends "base.html" %}
+{% block intro %}<p>The <code>finchvox</code> command on this computer asks to read timings and trace steps as you. It cannot read transcripts, recordings or logs. Allow it only if you just ran <code>finchvox login</code>.</p>{% endblock %}
+{% block body %}
+<form method="post" action="/auth/cli"><input type="hidden" name="port" value="{{ port }}"><input type="hidden" name="state" value="{{ state }}"><input type="hidden" name="challenge" value="{{ challenge }}"><button class="sessions-primary-button">Allow timing access</button></form>
+{% endblock %}

@@ -7,7 +7,23 @@ description: Know what is stored locally, what may still go to LiveKit Cloud, an
 
 A session can contain audio, transcripts, tool inputs and results, traces, and Python logs. Treat the data directory, recording store, and downloaded ZIPs as sensitive. By default the data directory is `~/.finchvox`; Compose uses a [named volume](../../examples/docker/#back-up-or-move-sessions). Finchvox does not send product usage reports.
 
-Finchvox has no built-in login or per-user permissions and binds to `127.0.0.1` by default. Keep it on your machine. Before making it reachable from another machine, put authentication and TLS (encrypted transport) in front of the dashboard, HTTP API, and any collector ports you expose.
+Finchvox always uses accounts. By default it binds to `127.0.0.1` over plain HTTP, and a signed-out browser sees only the sign-in page. For network access, use [HTTPS with a stated origin](../settings/#accounts-and-https-access). Finchvox manages team accounts and scopes analysis and upload credentials. Every upload goes through `/ingest` with a per-deployment upload credential; there is no unauthenticated collector and no gRPC port.
+
+### How long data is kept
+
+Finchvox never deletes a saved call on its own, so calls build up until you delete them. Stopping and restarting Finchvox keeps everything in the data directory: saved calls and audio, accounts, and upload credentials. A worker's upload address keeps working across restarts.
+
+Only short-lived items expire:
+
+| Item | Removed after |
+| --- | --- |
+| Uploads still waiting for a matching call, for example after Finchvox stopped mid-call | 24 hours ([`pending_upload_max_age_seconds`](../settings/)) |
+| Password-reset links / invite links | 30 minutes / 24 hours |
+| Browser sign-in | 30 days |
+| Upload credentials | 365 days |
+| Audit files | 30 days, or sooner at the disk limit |
+
+Each `--data-dir` is a separate store with its own calls and accounts. If you pass a new folder on every run, for example a timestamped one for a demo, each run starts empty and the old folders stay on disk until you remove them. For day-to-day development, keep one data directory (the default `~/.finchvox` works). To start completely fresh, stop Finchvox and delete the data directory.
 
 ### Where call data goes
 
@@ -17,13 +33,15 @@ Browser <-> Finchvox
               `-- Finished audio: local files OR S3-compatible objects
 ```
 
-Finchvox looks up the saved call and streams the audio from the selected store. The browser uses Finchvox for playback with either backend. The database, pending uploads, and Pipecat audio chunks stay on disk. See [how to configure the recording store](../settings/#where-recordings-are-stored).
+Finchvox looks up the saved call and streams the audio from the selected store. The browser uses Finchvox for playback with either backend. The database, pending uploads, and Pipecat audio parts stay on disk. See [how to configure the recording store](../settings/#where-recordings-are-stored).
 
 ## API access
 
-The [analysis API and tools](../analysis/) return selected fields such as timing, tool names, service labels, and replay links. They leave out transcripts, audio, and tool inputs and results. A client that can reach the whole server can also request the full trace or use routes that import, replace, and delete sessions. A replay link opens the regular replay page, which loads the full trace.
+The [analysis API and tools](../analysis/) return selected fields such as timing, tool names, service labels, and replay links. They leave out transcripts, audio, and tool inputs and results. Timing credentials grant only those analysis reads. A replay link opens the full trace only with a browser session, and an upload credential can only write evidence for its own deployment.
 
-Use test calls when trying an analyst client locally. The analysis API returns fewer fields; it does not give a client restricted access to the rest of the server. If you expose only selected reads, enforce that restriction outside Finchvox and keep direct access to the server private. A hosted model can receive data from its client even when Finchvox runs on your machine.
+Use test calls when trying an analyst client. A hosted model can receive data from its client even when Finchvox runs on your machine.
+
+The server records sign-in, CLI sign-out, replay opens, reads of a call's content, ZIP downloads, timing queries, denials and administrative changes in `<data-dir>/audit/`. A content read is any request for a call's trace, transcript, logs, exceptions, raw data or audio, so an agent reading a call through the API is recorded as well as a person opening it in the browser. To keep the log readable, Finchvox writes one `content_read` per account and call every 15 minutes, and opening the replay page counts as that call's read. These events include the verified account where available, action, call ID when relevant, time and HTTP status. Audit files never include credentials, query bodies, call content or individual audio ranges. Finchvox keeps up to 30 days and drops the oldest files sooner at the configured disk limit (32 MiB by default). Write failures appear in the server log and in **Settings → Team**.
 
 ## What goes to LiveKit Cloud
 
@@ -37,9 +55,9 @@ Do not assume `record=True` is local-only with LiveKit Cloud. Review your LiveKi
 
 Download a saved session from its session page. To load that zip elsewhere, use **Import session** on the destination Finchvox's **Sessions** list. An import with the same session ID replaces the saved copy. An exact retry of an already attached redirected upload leaves the imported report and audio in place. New uploads can still add evidence, so end the call first if you want the archive to be the only evidence in the replacement. Check it for sensitive data before sharing.
 
-Use **Delete session** on the session page. Replay and analysis hide the call together, and later uploads for the deleted trace cannot recreate it. Deletion does not remove copies in LiveKit Cloud, backups, `console-recordings/`, or exported ZIPs.
+Use **Delete session** on the session page. Only the operator can import, replace or delete a session. Replay and analysis hide the call together, and later uploads for the deleted trace cannot recreate it. Deletion does not remove copies in LiveKit Cloud, backups, `console-recordings/`, or exported ZIPs.
 
-If the Sessions page says **Recording cleanup is pending**, Finchvox has hidden the session and will keep retrying cleanup while it runs. `DELETE /api/sessions/{session_id}` can return `202` promptly during a slow upload or storage operation. It returns `204` once cleanup is complete; you can repeat it for the same session. If an S3 upload lost its response, the provider might still finish writing the audio later. Finchvox keeps that cleanup pending even if the object is currently absent. Check with the storage provider before treating those bytes as permanently removed.
+If the Sessions page says **Recording cleanup is pending**, Finchvox has hidden the session and will keep retrying cleanup while it runs. `DELETE /api/sessions/{session_id}` (a signed-in operator) can return `202` promptly during a slow upload or storage operation. It returns `204` once cleanup is complete; you can repeat it for the same session. If an S3 upload lost its response, the provider might still finish writing the audio later. Finchvox keeps that cleanup pending even if the object is currently absent. Check with the storage provider before treating those bytes as permanently removed.
 
 ### Resolve a pending S3 deletion
 
@@ -69,12 +87,14 @@ If you ran an earlier development build, pass a new directory, for example `finc
 
 ## Back up the data directory
 
-The database and the audio it references are backed up together:
+Finchvox does not create scheduled backups. An operator makes a copy of the database and the audio it references together:
 
 ```text
 Finchvox data directory/
 |-- evidence.duckdb        Call data and analysis
 |-- recording-store.json   Which recording store this database owns (no secrets)
+|-- running.json           While Finchvox runs: its process ID and address (no need to back up)
+|-- logs/                  Short-term server log, 3 MB and 24 hours at most (no need to back up)
 |-- recordings/            Finished audio, with local storage (the default)
 `-- ...                    Pending and staging files
 ```
@@ -85,9 +105,13 @@ For a container, see the [Docker volume backup example](../../examples/docker/#b
 
 ## Restore an older backup
 
-An older backup can contain calls deleted since it was made. Restore a copy of the backup into a separate directory and apply the latest deletion records before serving it. Keep those records separately from the older backup and check that they came from the same Finchvox store.
+Use a backup if the latest stored data is lost or unusable, for example after disk failure, accidental volume removal, or database corruption. If Finchvox stopped but its data is intact, restart it with the existing data. Calls made while Finchvox is unreachable may have missing evidence if the uploads never arrive.
 
-For local disk, use this Python example to export deletion records from the current store and apply them to an older backup. Both directories must contain their existing `evidence.duckdb` and `recording-store.json` files, and neither store can be open in a running server. Use a ledger exported by the current Finchvox version; it checks that the ledger belongs to the recording store.
+A backup restores the data it captured. Restore it into a separate directory so you do not overwrite any later calls that still survive. Finchvox does not merge the two stores automatically. Use a newer backup if one exists, or transfer individual saved sessions as ZIPs.
+
+An older backup can contain calls deleted since it was made. Finchvox records deletion identifiers in the live `evidence.duckdb`. The offline export writes them to a JSON file at a path you supply; deleting a call does not automatically create that file. It contains no recording or transcript.
+
+For local disk, use this Python example to export deletion records from the current store and apply them before serving an older backup, so later deletions stay in effect. Both directories must contain their existing `evidence.duckdb` and `recording-store.json` files, and neither store can be open in a running server. Use a ledger exported by the current Finchvox version; it checks that the ledger belongs to the recording store.
 
 ```python
 from pathlib import Path
@@ -108,6 +132,8 @@ finally:
 ```
 
 Check the restored copy on your machine before sharing it. For example, after restoring a backup containing `old-booking`, verify that its trace and audio both return `404` and that it is absent from analysis. Open a call you kept and confirm its recording still plays and an exact trace link opens the expected step. If you cannot recover the latest deletion records, keep the older restore offline.
+
+Before serving an older backup, run `finchvox accounts reset-restored-access --config restored.yaml` while Finchvox is stopped. It clears saved credentials and teammates from the restore and disables the old operator password. Run `finchvox accounts recover-admin <name> --config restored.yaml`, then start the restored instance and use the reset link. Reinvite the currently authorized teammates and issue new upload credentials. Preserve any later audit files separately if you still have them.
 
 ### Restore S3 recordings into a separate prefix
 
@@ -138,4 +164,4 @@ Check the restored copy on your machine before sharing it. For example, after re
        target.close()
    ```
 
-3. Start only the restored copy on loopback with `finchvox start --config restored.yaml`. Verify that a deleted call is absent from replay and analysis, that its objects are gone from the isolated prefix, and that a retained call still plays. Check a retained recording's checksum against the backup before using the restored copy.
+3. Reset access as described above before starting an older copy. Start only the restored copy on loopback with `finchvox start --config restored.yaml`. Verify that a deleted call is absent from replay and analysis, that its objects are gone from the isolated prefix, and that a retained call still plays. Check a retained recording's checksum against the backup before using the restored copy.

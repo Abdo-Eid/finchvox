@@ -1,25 +1,15 @@
 import asyncio
+import json
 
 import aiohttp
 import pytest
-from opentelemetry import trace as otel_trace
-from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
+from aiohttp import web
 
-from finchvox.livekit import current_trace_id, session_report_json
+from finchvox.livekit import session_report_json, upload_session_artifacts
 
-
-def test_current_trace_id_returns_active_otel_trace():
-    trace_id_int = int("0123456789abcdef0123456789abcdef", 16)
-    span_context = SpanContext(
-        trace_id=trace_id_int,
-        span_id=int("0123456789abcdef", 16),
-        is_remote=False,
-        trace_flags=TraceFlags(TraceFlags.SAMPLED),
-        trace_state=otel_trace.DEFAULT_TRACE_STATE,
-    )
-
-    with otel_trace.use_span(NonRecordingSpan(span_context), end_on_exit=False):
-        assert current_trace_id() == "0123456789abcdef0123456789abcdef"
+TOKEN = "fvox_upload_test_token"
+REPORT = {"job_id": "AJ_synthetic", "room_name": "local-room"}
+RECORDING = b"recording bytes " * 1000
 
 
 def test_session_report_json_accepts_dict():
@@ -29,8 +19,6 @@ def test_session_report_json_accepts_dict():
 
 
 def test_session_report_serializer_uses_current_sdk_to_dict_defaults():
-    import json
-
     class Report:
         # SessionReport.to_dict in LiveKit 1.8.9 still includes history/events
         # by default, and converts its Path to a JSON-safe string itself.
@@ -51,36 +39,36 @@ def test_session_report_serializer_uses_current_sdk_to_dict_defaults():
     assert report["chat_history"] == {"items": []}
 
 
-TRACE_ID = "0123456789abcdef0123456789abcdef"
-RECORDING = b"recording bytes " * 1000
-
-
-def _run_upload_against(status, tmp_path):
-    """Serve one response status and observe the recording request."""
-    from aiohttp import web
-
-    import finchvox.livekit as livekit_module
-
+def _run_upload_against(status, **upload_kwargs):
+    """Serve one response status and record what the upload sent."""
     received = []
-    recording = tmp_path / "session.ogg"
-    recording.write_bytes(RECORDING)
 
-    async def audio(request):
+    async def session_report(request):
         form = await request.post()
-        received.append(form["audio"].file.read())
+        received.append(
+            {
+                "authorization": request.headers.get("Authorization"),
+                "path": request.path,
+                "report": json.loads(form["report"].file.read()),
+                "audio": form["audio"].file.read() if "audio" in form else None,
+            }
+        )
         return web.json_response({"status": status}, status=status)
 
     async def run():
         app = web.Application(client_max_size=10 * 1024 * 1024)
-        app.router.add_post(f"/collector/livekit/{TRACE_ID}/audio", audio)
+        app.router.add_post("/ingest/livekit/session-report", session_report)
         runner = web.AppRunner(app)
         await runner.setup()
         site = web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
         port = site._server.sockets[0].getsockname()[1]
         try:
-            await livekit_module.upload_session_artifacts(
-                TRACE_ID, audio_path=recording, endpoint=f"http://127.0.0.1:{port}"
+            await upload_session_artifacts(
+                upload_kwargs.pop("report", REPORT),
+                url=f"http://127.0.0.1:{port}",
+                token=TOKEN,
+                **upload_kwargs,
             )
             return None
         except Exception as error:  # noqa: BLE001 - the test inspects whatever was raised
@@ -91,23 +79,57 @@ def _run_upload_against(status, tmp_path):
     return asyncio.run(run()), received
 
 
-def test_recording_is_uploaded_in_full(tmp_path):
-    error, received = _run_upload_against(201, tmp_path)
+def test_report_and_recording_are_posted_with_the_bearer_credential(tmp_path):
+    recording = tmp_path / "session.ogg"
+    recording.write_bytes(RECORDING)
+
+    error, received = _run_upload_against(202, audio_path=recording)
 
     assert error is None
-    assert received == [RECORDING]
+    assert received == [
+        {
+            "authorization": f"Bearer {TOKEN}",
+            "path": "/ingest/livekit/session-report",
+            "report": REPORT,
+            "audio": RECORDING,
+        }
+    ]
 
 
-@pytest.mark.parametrize("status", [400, 413, 415, 500])
-def test_recording_upload_reports_http_errors(tmp_path, status):
-    error, received = _run_upload_against(status, tmp_path)
+def test_report_without_a_recording_is_still_posted():
+    error, received = _run_upload_against(202)
+
+    assert error is None
+    assert received[0]["report"] == REPORT
+    assert received[0]["audio"] is None
+    assert received[0]["authorization"] == f"Bearer {TOKEN}"
+
+
+def test_recording_defaults_to_the_reports_own_path(tmp_path):
+    recording = tmp_path / "session.ogg"
+    recording.write_bytes(RECORDING)
+
+    error, received = _run_upload_against(
+        202, report={**REPORT, "audio_recording_path": str(recording)}
+    )
+
+    assert error is None
+    assert received[0]["audio"] == RECORDING
+
+
+@pytest.mark.parametrize("status", [400, 401, 413, 415, 500])
+def test_report_upload_reports_http_errors(tmp_path, status):
+    recording = tmp_path / "session.ogg"
+    recording.write_bytes(RECORDING)
+
+    error, received = _run_upload_against(status, audio_path=recording)
 
     assert isinstance(error, aiohttp.ClientResponseError)
     assert error.status == status
     assert len(received) == 1
 
 
-def test_report_upload_times_out_when_collector_never_replies(monkeypatch):
+def test_report_upload_times_out_when_finchvox_never_replies(monkeypatch):
     from finchvox import livekit as livekit_module
 
     monkeypatch.setattr(
@@ -133,24 +155,9 @@ def test_report_upload_times_out_when_collector_never_replies(monkeypatch):
             with pytest.raises(aiohttp.SocketTimeoutError):
                 async with asyncio.timeout(3):
                     await livekit_module.upload_session_artifacts(
-                        report={"job_id": "AJ_synthetic"}, endpoint=f"http://127.0.0.1:{port}"
+                        {"job_id": "AJ_synthetic"}, url=f"http://127.0.0.1:{port}", token=TOKEN
                     )
             assert received.is_set()
             await asyncio.wait_for(closed.wait(), timeout=3)
 
     asyncio.run(run())
-
-
-def test_upload_session_artifacts_requires_report_without_trace_id():
-    import asyncio
-
-    from finchvox.livekit import upload_session_artifacts
-
-    async def run():
-        try:
-            await upload_session_artifacts()
-        except ValueError as exc:
-            return str(exc)
-        raise AssertionError("expected ValueError")
-
-    assert "report is required" in asyncio.run(run())

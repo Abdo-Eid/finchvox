@@ -1,11 +1,13 @@
-"""OpenTelemetry over HTTP, the paths LiveKit uploads to when
+"""OpenTelemetry over HTTP: the standard ``/ingest/otlp/v1`` routes and the
+``/ingest/livekit/observability`` routes LiveKit's SDK uploads to when
 LIVEKIT_OBSERVABILITY_URL points at Finchvox."""
 
 import gzip
+from contextlib import contextmanager
+from urllib.parse import urlsplit
 
 import duckdb
 import pytest
-from fastapi.testclient import TestClient
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceRequest,
     ExportLogsServiceResponse,
@@ -29,22 +31,54 @@ from opentelemetry.proto.metrics.v1.metrics_pb2 import (
 )
 from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span
 
+from finchvox.call_catalog import deployment_storage_id
 from finchvox.server import UnifiedServer
+from tests.auth_helpers import client_for, livekit_url, upload_token
 
 TRACE_ID = bytes.fromhex("0123456789abcdef0123456789abcdef")
-TOKEN = "Bearer eyJhbGciOiJIUzI1NiJ9.do-not-store-me.signature"
+# What the LiveKit SDK sends in Authorization: a LiveKit JWT Finchvox cannot verify.
+SDK_JWT = "Bearer eyJhbGciOiJIUzI1NiJ9.do-not-store-me.signature"
 PROTOBUF = {"Content-Type": "application/x-protobuf"}
+SIGNALS = ("traces", "logs", "metrics")
+STORED_ID = deployment_storage_id("upload:test-worker", TRACE_ID.hex())
+
+ROUTES = {
+    "standard": lambda signal: f"/ingest/otlp/v1/{signal}",
+    "livekit": lambda signal: f"/ingest/livekit/observability/{signal}/otlp/v0",
+}
+
+
+@pytest.fixture(params=sorted(ROUTES))
+def route(request):
+    """Both route families take the same bearer credential and the same bodies."""
+    return ROUTES[request.param]
 
 
 @pytest.fixture
 def server(tmp_path):
     unified = UnifiedServer(data_dir=tmp_path)
-    with TestClient(unified.app) as client:
+    with client_for(unified) as client:
         yield client, unified
 
 
+@contextmanager
+def extra_client(unified, **kwargs):
+    """A signed-in client with no default credential, on a server already running.
+
+    It is not entered as a TestClient, because the fixture's client owns the
+    server's lifespan and it must start only once.
+    """
+    yield client_for(unified, credential=None, **kwargs)
+
+
+def sdk_route(unified, signal, token=None):
+    """What the SDK requests: the credential in the path, ahead of its own paths."""
+    base = urlsplit(livekit_url(unified)).path if token is None else f"/ingest/livekit/{token}"
+    return f"{base}/observability/{signal}/otlp/v0"
+
+
 def replay(client):
-    return client.get(f"/api/sessions/{TRACE_ID.hex()}/raw")
+    return client.get(f"/api/sessions/{STORED_ID}/raw")
 
 
 def span_request(name="agent_session") -> bytes:
@@ -75,6 +109,16 @@ def log_request(trace_id=TRACE_ID) -> bytes:
     return request.SerializeToString()
 
 
+def metric_request() -> bytes:
+    metric = Metric(name="test.gauge", gauge=Gauge(data_points=[NumberDataPoint(as_int=1)]))
+    return ExportMetricsServiceRequest(
+        resource_metrics=[ResourceMetrics(scope_metrics=[ScopeMetrics(metrics=[metric])])]
+    ).SerializeToString()
+
+
+BODIES = {"traces": span_request, "logs": log_request, "metrics": metric_request}
+
+
 def post(client, path, body, *, gzipped=True, headers=None):
     headers = {**PROTOBUF, **(headers or {})}
     if gzipped:
@@ -84,10 +128,10 @@ def post(client, path, body, *, gzipped=True, headers=None):
 
 
 class TestTraces:
-    def test_gzipped_spans_are_stored_like_grpc_spans(self, server):
+    def test_gzipped_spans_are_stored(self, server, route):
         client, _ = server
 
-        response = post(client, "/observability/traces/otlp/v0", span_request())
+        response = post(client, route("traces"), span_request())
 
         assert response.status_code == 200
         assert response.headers["content-type"] == "application/x-protobuf"
@@ -96,21 +140,21 @@ class TestTraces:
         assert stored["name"] == "agent_session"
         assert stored["span_id_hex"] == "1111111111111111"
 
-    def test_uncompressed_spans_are_accepted(self, server):
+    def test_uncompressed_spans_are_accepted(self, server, route):
         client, _ = server
 
-        response = post(client, "/observability/traces/otlp/v0", span_request(), gzipped=False)
+        response = post(client, route("traces"), span_request(), gzipped=False)
 
         assert response.status_code == 200
         assert replay(client).status_code == 200
 
 
 class TestLogs:
-    def test_logs_are_stored_with_their_trace(self, server):
+    def test_logs_are_stored_with_their_trace(self, server, route):
         client, _ = server
 
-        response = post(client, "/observability/logs/otlp/v0", log_request())
-        post(client, "/observability/traces/otlp/v0", span_request())
+        response = post(client, route("logs"), log_request())
+        post(client, route("traces"), span_request())
 
         assert response.status_code == 200
         ExportLogsServiceResponse.FromString(response.content)
@@ -119,14 +163,10 @@ class TestLogs:
 
 
 class TestMetrics:
-    def test_metrics_are_acknowledged_but_not_stored(self, server):
+    def test_metrics_are_acknowledged_but_not_stored(self, server, route):
         client, _ = server
-        metric = Metric(name="test.gauge", gauge=Gauge(data_points=[NumberDataPoint(as_int=1)]))
-        body = ExportMetricsServiceRequest(
-            resource_metrics=[ResourceMetrics(scope_metrics=[ScopeMetrics(metrics=[metric])])]
-        ).SerializeToString()
 
-        response = post(client, "/observability/metrics/otlp/v0", body)
+        response = post(client, route("metrics"), metric_request())
 
         assert response.status_code == 200
         result = ExportMetricsServiceResponse.FromString(response.content)
@@ -136,54 +176,160 @@ class TestMetrics:
 
 
 class TestBadInput:
-    def test_a_body_that_is_not_protobuf_is_rejected(self, server):
+    def test_a_body_that_is_not_protobuf_is_rejected(self, server, route):
         client, _ = server
 
-        response = post(client, "/observability/traces/otlp/v0", b"\xff\xfe not protobuf")
+        response = post(client, route("traces"), b"\xff\xfe not protobuf")
 
         assert response.status_code == 400
 
-    def test_a_broken_gzip_body_is_rejected(self, server):
+    def test_a_broken_gzip_body_is_rejected(self, server, route):
         client, _ = server
 
         response = client.post(
-            "/observability/traces/otlp/v0",
+            route("traces"),
             content=b"not gzip at all",
             headers={**PROTOBUF, "Content-Encoding": "gzip"},
         )
 
         assert response.status_code == 400
 
-    def test_an_unknown_compression_is_rejected(self, server):
+    def test_an_unknown_compression_is_rejected(self, server, route):
         client, _ = server
 
         response = client.post(
-            "/observability/traces/otlp/v0",
+            route("traces"),
             content=span_request(),
             headers={**PROTOBUF, "Content-Encoding": "br"},
         )
 
         assert response.status_code == 415
 
-    def test_a_body_that_unpacks_beyond_the_limit_is_refused(self, server, monkeypatch):
+    def test_a_body_that_unpacks_beyond_the_limit_is_refused(self, server, route, monkeypatch):
         from finchvox.collector import otlp_http
 
         monkeypatch.setattr(otlp_http, "MAX_OTLP_BYTES", 1024)
         client, _ = server
 
-        response = post(client, "/observability/traces/otlp/v0", b"\x00" * 10_000)
+        response = post(client, route("traces"), b"\x00" * 10_000)
 
         assert response.status_code == 413
 
 
-def test_the_upload_token_is_never_stored(tmp_path):
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
-        post(client, "/observability/traces/otlp/v0", span_request(), headers={"Authorization": TOKEN})
-        post(client, "/observability/logs/otlp/v0", log_request(), headers={"Authorization": TOKEN})
+class TestCredential:
+    """Access is decided before any body is read, on both route families."""
+
+    @pytest.mark.parametrize("signal", SIGNALS)
+    def test_the_sdk_path_credential_is_accepted_for_every_signal(self, server, signal):
+        _, unified = server
+        with extra_client(unified) as client:
+            response = post(
+                client, sdk_route(unified, signal), BODIES[signal](),
+                headers={"Authorization": SDK_JWT},
+            )
+
+        assert response.status_code == 200
+
+    def test_a_path_credential_stores_the_call_under_its_deployment(self, server):
+        client, unified = server
+        with extra_client(unified, name="other-worker") as other:
+            post(other, sdk_route(unified, "traces", upload_token(unified, "other-worker")), span_request())
+
+        assert replay(client).status_code == 404
+        other_id = deployment_storage_id("upload:other-worker", TRACE_ID.hex())
+        assert client.get(f"/api/sessions/{other_id}/raw").status_code == 200
+
+    @pytest.mark.parametrize("signal", SIGNALS)
+    @pytest.mark.parametrize("token", ["not-a-credential", ""])
+    def test_a_wrong_or_missing_path_token_is_refused_before_the_body_is_read(
+        self, server, signal, token
+    ):
+        _, unified = server
+        # The body is not even valid gzip, so reading it would be a 400.
+        with extra_client(unified) as client:
+            response = client.post(
+                sdk_route(unified, signal, token), content=b"\xff not gzip",
+                headers={**PROTOBUF, "Content-Encoding": "gzip", "Authorization": SDK_JWT},
+            )
+
+        assert response.status_code == 401
+        assert "Upload credential required" in response.json()["detail"]
+
+    def test_a_wrong_path_token_is_not_rescued_by_a_valid_bearer_header(self, server):
+        client, unified = server
+
+        response = post(client, sdk_route(unified, "traces", "not-a-credential"), span_request())
+
+        assert response.status_code == 401
+
+    @pytest.mark.parametrize("signal", SIGNALS)
+    def test_the_sdks_own_livekit_header_is_not_a_finchvox_credential(self, server, signal):
+        _, unified = server
+        with extra_client(unified) as client:
+            response = client.post(
+                f"/ingest/livekit/observability/{signal}/otlp/v0", content=b"\xff not gzip",
+                headers={**PROTOBUF, "Content-Encoding": "gzip", "Authorization": SDK_JWT},
+            )
+
+        assert response.status_code == 401
+        assert replay(client).status_code == 404
+
+    @pytest.mark.parametrize("header", [{}, {"Authorization": "Bearer not-a-credential"}])
+    def test_standard_routes_need_a_valid_bearer_credential(self, server, route, header):
+        _, unified = server
+        with extra_client(unified) as client:
+            response = client.post(
+                route("traces"), content=b"\xff not gzip",
+                headers={**PROTOBUF, "Content-Encoding": "gzip", **header},
+            )
+
+        assert response.status_code == 401
+
+    def test_a_bearer_header_also_works_on_the_rewritten_sdk_path(self, server):
+        client, _ = server
+
+        response = post(client, route_for("livekit", "traces"), span_request())
+
+        assert response.status_code == 200
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/observability/traces/otlp/v0",
+            "/observability/logs/otlp/v0",
+            "/observability/metrics/otlp/v0",
+            "/observability/recordings/v0",
+            "/collector/livekit/report",
+            "/collector/audio",
+        ],
+    )
+    def test_the_old_bare_upload_routes_are_gone(self, server, path):
+        client, _ = server
+
+        assert post(client, path, span_request()).status_code == 404
+
+
+def route_for(family, signal):
+    return ROUTES[family](signal)
+
+
+@pytest.mark.parametrize("family", sorted(ROUTES))
+def test_neither_the_bearer_token_nor_the_sdks_jwt_is_stored(tmp_path, family):
+    unified = UnifiedServer(data_dir=tmp_path)
+    token = upload_token(unified)
+    with client_for(unified, credential=None) as client:
+        bearer ={"Authorization": f"Bearer {token}"}
+        post(client, route_for(family, "traces"), span_request(), headers=bearer)
+        post(client, route_for(family, "logs"), log_request(), headers=bearer)
+        # The SDK's own request: its JWT in the header, the credential in the path.
+        post(client, sdk_route(unified, "traces"), span_request("agent_turn"), headers={"Authorization": SDK_JWT})
+        post(client, sdk_route(unified, "logs"), log_request(), headers={"Authorization": SDK_JWT})
         assert replay(client).status_code == 200
-        assert "do-not-store-me" not in replay(client).text
+        for secret in (token, "do-not-store-me"):
+            assert secret not in replay(client).text
     for path in tmp_path.glob("evidence.duckdb*"):
-        assert b"do-not-store-me" not in path.read_bytes()
+        for secret in (token, "do-not-store-me"):
+            assert secret.encode() not in path.read_bytes()
 
 
 @pytest.mark.parametrize(
@@ -193,7 +339,7 @@ def test_the_upload_token_is_never_stored(tmp_path):
         ("logs", log_request()),
     ],
 )
-def test_database_write_failure_is_retryable(server, monkeypatch, signal, body):
+def test_database_write_failure_is_retryable(server, route, monkeypatch, signal, body):
     client, unified = server
 
     def fail_write(*args):
@@ -201,13 +347,13 @@ def test_database_write_failure_is_retryable(server, monkeypatch, signal, body):
 
     with monkeypatch.context() as patch:
         patch.setattr(unified.capture, f"_write_{signal}", fail_write)
-        assert post(client, f"/observability/{signal}/otlp/v0", body).status_code == 503
-    assert post(client, f"/observability/{signal}/otlp/v0", body).content == b""
+        assert post(client, route(signal), body).status_code == 503
+    assert post(client, route(signal), body).content == b""
 
 
-def test_logs_without_a_trace_are_not_reported_as_stored(server):
+def test_logs_without_a_trace_are_not_reported_as_stored(server, route):
     client, _ = server
-    response = post(client, "/observability/logs/otlp/v0", log_request(trace_id=b""))
+    response = post(client, route("logs"), log_request(trace_id=b""))
     assert response.status_code == 200
     result = ExportLogsServiceResponse.FromString(response.content)
     assert result.partial_success.rejected_log_records == 1

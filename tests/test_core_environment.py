@@ -6,13 +6,14 @@ from unittest.mock import AsyncMock
 import pytest
 
 from finchvox import environment
+from finchvox.client import Connection
 
 
 @pytest.fixture
 def environment_processor(monkeypatch):
     monkeypatch.setattr(environment, "_captured_environment", {"python": {"version": "test"}})
     monkeypatch.setattr(environment, "_environment_sent_traces", set())
-    processor = environment.EnvironmentSpanProcessor("http://localhost:3000")
+    processor = environment.EnvironmentSpanProcessor(Connection("http://localhost:3000", "synthetic-token"))
     monkeypatch.setattr(processor, "_send_environment", AsyncMock())
     return processor
 

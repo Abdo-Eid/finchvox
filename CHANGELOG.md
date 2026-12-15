@@ -9,17 +9,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A short-term server log: `finchvox start` also writes its messages and request lines to `<data-dir>/logs/finchvox.log`, so the last few hours can be read after the terminal is closed. It keeps INFO and above, at most three files of 1 MB, and nothing older than 24 hours; upload keys and one-time codes are removed as in the terminal. Turn it off with `server.log_file: false`. See [the server log file](docs-site/src/content/docs/reference/settings.md#the-server-log-file).
+- The audit log records reads of a call's content through the API (`/trace`, `/raw`, `/conversation`, `/logs`, `/exceptions`, `/audio`) as `content_read`, so an agent reading a call is recorded like a person opening it. One entry per account and call every 15 minutes; opening the replay page counts as that read.
+- The Team page lists each person and agent as a row with its own buttons (**Reset password**, **Remove**, **New invite link**, **Cancel invite**, **New key**, **Stop accepting calls**), so acting on someone no longer means typing their name. The only text boxes are **Invite someone** and **Add an agent**; adding an existing agent name is refused instead of silently replacing its key, and removing or replacing asks for confirmation. The account pages call an upload credential an agent's *upload key*.
+- Clicking or dragging on the replay waveform scrolls the open tab to that moment and highlights it: the transcript message, the most specific trace step running then, or the last log before it. Clicking a row already moved the playhead; this is the reverse.
+- Finchvox now has its own accounts, with the same permission checks on a laptop and on a team server. The first start prints a one-time code to create the first admin; teammates join with invite links, and the operator recovers accounts without email. Browser replay, the timing API and CLI, uploads, and operator maintenance use separate permissions. See [Server and UI settings](docs-site/src/content/docs/reference/settings.md).
+- One upload address for every framework, under `/ingest` on the main port. Each deployment gets its own upload credential from **Settings → Team**, which shows ready-to-copy settings. Calls from two deployments stay separate even when they send the same trace or job ID. See [Connect an agent](docs-site/src/content/docs/start/connect.md).
+- LiveKit agents need no Finchvox code and no relay: set `LIVEKIT_OBSERVABILITY_URL=<finchvox>/ingest/livekit/<upload credential>`. Finchvox takes the credential out of the address before routing and logging.
+- Any framework that exports OpenTelemetry can send traces, logs, and metrics to `<finchvox>/ingest/otlp` with the standard `OTEL_EXPORTER_OTLP_*` settings.
+- `finchvox.pipecat` and `finchvox.livekit` check the upload credential at startup and log whether Finchvox accepts it.
+- Pipecat audio is sent in numbered parts during the call, so a crash keeps what was already sent. When the pipeline ends, Finchvox finishes the recording right away instead of waiting for the idle timer.
+- `/openapi.json` is available to signed-in users, and the Sessions page links to it again.
+- First run is shorter. `finchvox start` prints a setup link with the code filled in, and opens it when Finchvox runs on this computer's desktop (not in a container, over SSH, or without a terminal). Creating the first admin or accepting an invite signs you in. The admin then lands on **Connect your first agent**, which creates an upload credential with one click, shows the LiveKit setting first, and turns "Waiting for your first call" into a link when a call arrives.
+- Account pages (sign-in, setup, invites, Team, timing access, and CLI approval) use the same header, layout, and buttons as the rest of Finchvox, with copy buttons for links and credentials.
 - Search saved LiveKit sessions, reply timings, and spans across a time window with the [local analysis API or CLI](docs-site/src/content/docs/reference/analysis.md). Results include counts and exact replay links where evidence exists.
 - Read a saved span through `/api/v1/sessions/{session_id}/spans` or its detail route, which also returns the child timings for an agent turn. Use `finchvox catalog`, `finchvox query`, `finchvox spans`, and `finchvox span` from either CLI entry point.
 
 ### Changed
 
+- **Breaking:** sign-in is always required; there is no login-free mode. `finchvox start` still binds to `127.0.0.1` over plain HTTP. Binding to any other address requires `access.origin`, and network access requires HTTPS. A data directory keeps its accounts when you switch between the two.
+- **Breaking:** the `shared` settings section is now `access` (`access.origin`, `access.tls_certificate`, `access.tls_private_key`, `access.audit_max_mb`; environment variables `FINCHVOX_ACCESS__*`), and `finchvox shared …` is now `finchvox accounts …`. An old `shared:` key or `FINCHVOX_SHARED__*` variable fails at startup and names its replacement. The `/api/access` response no longer has a `shared` field, and the sessions list no longer includes the server's `data_dir` (operators still see it in Settings).
+- A second server lifespan on the same `UnifiedServer` now fails at startup with a clear error instead of breaking the first one at shutdown.
+- Browser sign-in lasts 30 days instead of 24 hours. Signing out, a password reset, or removing a teammate still ends it at once.
+- The LOCAL/NETWORK badge on the Sessions page and the `local` field of `/api/access` are removed.
+- `finchvox start` flushes its banner, so the setup code appears in a log or process manager while the server runs.
+- **Breaking:** every upload needs a deployment upload credential. Set `FINCHVOX_UPLOAD_TOKEN` (and `FINCHVOX_URL` if Finchvox is not at `http://127.0.0.1:3000`).
+- **Breaking:** the Python API moved into one module per framework:
+
+  | Before | Now |
+  | --- | --- |
+  | `finchvox.init(...)` | `finchvox.pipecat.init(...)` |
+  | `finchvox.FinchvoxProcessor(endpoint=..., token=...)` | `finchvox.pipecat.FinchvoxProcessor()` (uses `init`'s settings) |
+  | `finchvox.init_livekit(endpoint=..., http_endpoint=...)` | `finchvox.livekit.init(url=..., token=...)` |
+  | `finchvox.flush_livekit()` | `finchvox.livekit.flush()` |
+  | `upload_session_artifacts(trace_id, report=..., endpoint=...)` | `upload_session_artifacts(report, url=..., token=...)`; Finchvox matches the report to its call by LiveKit job ID and returns nothing |
+  | `finalize_session(ctx)` returned a trace ID | returns `True` or `False` |
+
+- **Breaking:** the health check moved from `/collector/health` to `/health`.
+- Python traces and logs use OTLP over HTTP (`opentelemetry-exporter-otlp-proto-http`) instead of gRPC.
+- `finchvox login` and `logout` need the new `cli` extra (`finchvox[cli]`), which installs `keyring` for the OS credential store. The server and its container image no longer include it, which cut the image from 272 MB to 255 MB. Scripts can keep using `FINCHVOX_TIMING_TOKEN` without the extra.
+- An oversized report in a LiveKit session-end upload is refused with `413`, like every other size limit.
 - Configure Finchvox with optional YAML and environment overrides. Use `finchvox config validate` and `finchvox config show` to check settings before startup. See the [configuration reference](docs-site/src/content/docs/reference/settings.md#configuration-reference).
 - Finished recordings can now live in S3-compatible object storage. Configure `recording_store` in YAML or the equivalent environment variables. Local disk stays the default. See [where recordings are stored](docs-site/src/content/docs/reference/settings.md#where-recordings-are-stored).
 - Session deletion now reports when the call is hidden but [recording cleanup is still pending](docs-site/src/content/docs/reference/data-and-privacy.md#move-or-remove-a-session).
 - `finchvox start` honors its shutdown deadline even during blocked recording cleanup. Unfinished cleanup is retried on startup.
 - Finchvox now saves call evidence and search tables in one local DuckDB file. Recording bytes stay outside DuckDB, on disk or in the configured object store. Use a [clean data directory](docs-site/src/content/docs/reference/data-and-privacy.md#start-with-a-clean-data-directory) when switching from an earlier development build.
-- Python report uploads match by unique LiveKit job ID or explicit trace ID. A room alone does not identify a call.
+- Python report uploads match by unique LiveKit job ID. A room alone does not identify a call.
 - Updated the locked FastAPI version from 0.165.0 to 0.166.0.
 - Updated the locked LiveKit Agents SDK to 1.9.1 and its LiveKit API and Protocol dependencies to 2.0.1.
 - The slow-reply and tool-error recipes are in the **Analysis API and CLI** reference. The former guide links redirect to the slow-reply recipe, and **Troubleshooting** explains how to check missing analysis results.
@@ -27,7 +62,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The quickstart puts both server install options on one page and ends at the first replay. The docs clarify when LiveKit Cloud redaction applies and what the separate Finchvox report hook can still collect.
 - The docs homepage shows clickable previews of Sessions, Transcript, and Trace using the same screenshots as the README.
 
+### Removed
+
+- The OTLP/gRPC listener on port 4317, `server.grpc_port`, `--grpc-port`, `collector.max_workers`, and `FINCHVOX_GRPC_PORT` in `compose.yaml`. A config that still sets `grpc_port` fails at startup with a message explaining the change. Everything now arrives on the main port, protected by the same TLS settings and permission checks.
+- The `/collector/*` upload routes and the bare `/observability/*` routes. Use the `/ingest` routes instead.
+- The interactive `/docs` and `/redoc` pages, which load their assets from a CDN. Use `/openapi.json`.
+- `finchvox.livekit.current_trace_id`.
+
 ### Fixed
+
+- Starting Finchvox while it is already running no longer prints a Python traceback. It says whether the data folder or the port is taken, which process holds it and at what address, and how to stop it or run a second Finchvox on its own folder and port. It stops before the banner, so a server that cannot listen never prints a setup code. `finchvox accounts` explains the same way that it needs Finchvox stopped.
+- The Sessions list reports the audio size of deployment-scoped Pipecat calls whose parts have not been compressed yet.
+- An uploader address that does not exist now answers `404` instead of `403`.
+- With LiveKit Agents 1.9, each call no longer leaves an empty session after it in the Sessions list. The SDK records the job shutdown in a separate trace; Finchvox now shows its steps (job shutdown, final upload, room disconnect) and logs at the end of the call's own replay, and an address saved for that trace opens the call. A downloaded ZIP still holds the conversation trace only.
 
 - A slow upload keeps the playback start saved when it began writing the recording. Retrying an earlier redirected upload no longer replaces a report from a ZIP import, and case-distinct imported traces no longer share recording files.
 - LiveKit job metadata can attach an earlier unclassified trace to its call without changing the replay URL. Transient database I/O errors no longer stop redirected recording attachment.

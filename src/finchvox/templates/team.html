@@ -1,0 +1,44 @@
+{#- People and the agents that may send calls. Listed rows carry their own buttons;
+    the only text boxes add someone or something new. -#}
+{% extends "base.html" %}
+{% from "parts.html" import copy_line, connection, row_action, error %}
+{% block intro %}<p>Everyone on the team sees every saved call. Links work without email: copy them to the person.</p>{% endblock %}
+{% block body %}
+{% if audit_failed %}{{ error("Audit writes are failing. Check the server log.") }}{% endif %}
+{% if notice.error %}{{ error(notice.error) }}{% endif %}
+{% if notice.link %}<div class="account-notice"><p>Send this link to {{ notice.name }}. It works once and expires in {{ notice.expires }}.</p>{{ copy_line(notice.link) }}</div>{% endif %}
+{% if notice.settings %}<div class="account-notice">{{ connection(notice.settings) }}</div>{% endif %}
+{% if notice.stopped %}<p class="account-notice">Calls from {{ notice.stopped }} are no longer accepted.</p>{% endif %}
+
+<h2>People</h2><ul class="account-list">
+{% for name, state in people %}
+<li><span class="account-name">{{ name }}</span><span class="account-state">{{ state }}</span><div class="account-row-actions">
+{%- if state == "Operator" %}{{ row_action(name, "reset", "Reset password") }}
+{%- elif state == "Invited" %}{{ row_action(name, "invite", "New invite link") }}{{ row_action(name, "remove", "Cancel invite", "Cancel the invite for " ~ name ~ "? The link stops working.") }}
+{%- else %}{{ row_action(name, "reset", "Reset password") }}{{ row_action(name, "remove", "Remove", "Remove " ~ name ~ "? They are signed out and lose access at once.") }}
+{%- endif %}</div></li>
+{% endfor %}
+</ul>
+<form method="post" action="/settings/team" class="account-add">
+<label for="invite-name">Invite someone</label>
+<div class="account-add-row"><input id="invite-name" name="username" autocomplete="off" placeholder="Account name, e.g. maya" required>
+<button class="sessions-primary-button" name="action" value="invite">Create invite link</button></div>
+</form>
+
+<h2>Agents that send calls</h2><ul class="account-list">
+{% for name in agents %}
+<li><span class="account-name">{{ name }}</span><div class="account-row-actions">
+{{- row_action(name, "issue-uploader", "New key", "Make a new key for " ~ name ~ "? Its current key stops working at once, so the agent needs the new upload address.") -}}
+{{- row_action(name, "revoke-uploader", "Stop accepting calls", "Stop accepting calls from " ~ name ~ "? Its key stops working at once. Calls already saved stay.") -}}
+</div></li>
+{% else %}
+<li class="account-empty">None yet</li>
+{% endfor %}
+</ul>
+<form method="post" action="/settings/team" class="account-add">
+<label for="agent-name">Add an agent</label>
+<div class="account-add-row"><input id="agent-name" name="username" autocomplete="off" placeholder="Name, e.g. production" required>
+<button class="sessions-primary-button" name="action" value="add-uploader">Create key</button></div>
+<p class="account-hint">Each agent gets its own key, which goes at the end of its upload address. Calls from different agents stay separate.</p>
+</form>
+{% endblock %}

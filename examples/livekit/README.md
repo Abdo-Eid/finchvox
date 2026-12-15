@@ -37,9 +37,13 @@ In terminal 1, from `examples/livekit`:
 uv run finchvox start --data-dir ../../.finchvox-data
 ```
 
-Open `http://localhost:3000`.
+Finchvox prints a one-time first-admin setup code. Open `http://127.0.0.1:3000`, create the first admin, then in **Settings → Team → Manage team** issue an upload credential for this example (a deployment name such as `livekit-example`). Add it to `.env`:
 
-The collector listens for OTLP/gRPC traces and logs on `localhost:4317`.
+```bash
+FINCHVOX_UPLOAD_TOKEN=<token shown once by Finchvox>
+```
+
+`FINCHVOX_URL` defaults to `http://127.0.0.1:3000`. Finchvox receives traces, logs and the session report over HTTP under `/ingest`; there is no gRPC port.
 
 ## 4. Start the agent
 
@@ -56,7 +60,7 @@ Join the room with your normal LiveKit client/playground and talk to the agent.
 
 `agent.py` adds two lines to an ordinary LiveKit agent:
 
-1. `finchvox.init_livekit()` before the session starts, which exports OpenTelemetry traces and Python logs to `localhost:4317`; and
+1. `finchvox.livekit.init()` before the session starts, which exports OpenTelemetry traces and Python logs to Finchvox over OTLP/HTTP; and
 2. `on_session_end=on_session_end` on `@server.rtc_session`, which flushes the telemetry and uploads the final `SessionReport` (plus a local recording when the report names one) to Finchvox when the session ends.
 
 The session then appears in the Finchvox UI with synchronized **Transcript**, **Trace**, **Logs**, and **Metrics** views.
@@ -83,4 +87,4 @@ docker build -f examples/livekit/Dockerfile -t finchvox-livekit-agent .
 
 The image installs the root lockfile's LiveKit extra with `uv` and starts the agent using the current module-based CLI. Pass credentials at runtime rather than copying `.env` into the image. Image builds and model downloads require network access.
 
-If the agent runs in a container and Finchvox runs elsewhere, `localhost:4317` points at the agent container and is usually wrong. Point `init_livekit(endpoint=...)` at the Finchvox container/service name, for example `http://finchvox:4317`; `on_session_end` then uploads to port 3000 on the same host.
+If the agent runs in a container and Finchvox runs elsewhere, `127.0.0.1` points at the agent container and is usually wrong. Set `FINCHVOX_URL` to the address Finchvox is configured with (its `access.origin`). Finchvox rejects any other scheme or host, and a plain-HTTP origin must be loopback, so a container reaching Finchvox needs an HTTPS origin; see [accounts and HTTPS access](../../docs-site/src/content/docs/reference/settings.md#accounts-and-https-access).

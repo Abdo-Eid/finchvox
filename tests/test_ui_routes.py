@@ -79,7 +79,7 @@ class TestListSessionsEndpoint:
         assert data["page_size"] == 50
         assert data["has_previous_page"] is False
         assert data["has_next_page"] is False
-        assert "data_dir" in data
+        assert "data_dir" not in data
 
     def test_returns_sessions_with_all_pagination_fields(self, client, temp_data_dir):
         session_id = "testsession123"

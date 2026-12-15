@@ -1,17 +1,39 @@
 ---
 title: Troubleshooting
-description: Diagnose missing sessions, audio, transcripts, analysis results, and duplicate spans.
+description: Diagnose a server that won't start, missing sessions, audio, transcripts, analysis results, and duplicate spans.
 ---
+
+## Finchvox won't start because it's already running
+
+`finchvox start` stops before printing its banner, and before any setup code, if something else holds what it needs. It tells you which case it is:
+
+```text
+Finchvox is already running with this data folder.
+  Folder:  D:\projects\finchvox\.finchvox-data
+  Process: 23404
+  Open:    http://127.0.0.1:3000
+
+Stop it with Ctrl+C in the terminal where it runs, or run: Stop-Process -Id 23404
+To run a second Finchvox at the same time, give it its own --data-dir and --port.
+```
+
+- **Already running with this data folder:** only one Finchvox can open a data folder's database at a time. Use the running one at the address shown, or stop it first. The `finchvox accounts` commands need it stopped too.
+- **Another Finchvox is already running at… with a different data folder,** or **Port 3000 is already in use by another program:** the folder is free but the port isn't. Stop whatever holds the port, or start on another one, for example `finchvox start --port 3001`. Agents send calls to an address that includes the port, so update their upload address too.
+
+Two Finchvox servers can run side by side when each has its own data folder and port, for example `finchvox start --data-dir D:\demo-data --port 3001`. They share nothing: separate calls, accounts and agent keys. While it runs, Finchvox keeps its process ID and address in `running.json` in its data folder, so a second start can point to it. The file is removed when Finchvox stops.
 
 ## A different app opens on port 3000
 
-The [collector health endpoint](http://127.0.0.1:3000/collector/health) should return `"service":"finchvox-collector"`. Docker publishes `127.0.0.1` (IPv4) by default, so if another app is answering `localhost` over IPv6, open `127.0.0.1` explicitly. If the host port is already in use, [change the Compose port](../../examples/docker/#compose-settings) or run a local Finchvox install with `finchvox start --port 3100`. Point the agent at the new port too.
+The [health endpoint](http://127.0.0.1:3000/health) should return `"service":"finchvox"`. Docker publishes `127.0.0.1` (IPv4) by default, so if another app is answering `localhost` over IPv6, open `127.0.0.1` explicitly. If the host port is already in use, [change the Compose port](../../examples/docker/#compose-settings) or run a local Finchvox install with `finchvox start --port 3100`. Point the agent at the new port too.
 
 ## No session appears
 
-1. Open [the collector health endpoint](http://localhost:3000/collector/health) from the machine running Finchvox. Look for `finchvox-collector` in the response.
-2. Check the address from the **agent's** environment too. [Docker networking](../../examples/docker/#connect-your-agent) changes what `localhost` means.
-3. For [redirected uploads](../../start/connect/), restart the agent after setting the environment variable. Check that recording and traces are enabled. For [Python hooks](../python-integration/), call `init_livekit()` before the session and confirm the session-end callback runs.
+1. Open [the health endpoint](http://127.0.0.1:3000/health) from the machine running Finchvox. Look for `finchvox` in the response.
+2. Check the address from the **agent's** environment too. [Docker networking](../../examples/docker/#connect-your-agent) changes what `127.0.0.1` means, and Finchvox answers `400` ("Use the configured origin") when the scheme or host differs from its origin.
+3. Check the upload credential. A `401` ("Upload credential required") means the token is missing, wrong, or revoked. [Issue a new one](../../start/connect/#create-the-first-admin-and-a-key). The Python integration logs whether Finchvox accepted its credential at startup.
+4. For [redirected uploads](../../start/connect/), restart the agent after setting the environment variable. Check that recording and traces are enabled. For [Python hooks](../python-integration/), call `finchvox.livekit.init()` before the session and confirm the session-end callback runs.
+5. Sign in to the Finchvox browser. A signed-out browser sees only the sign-in page.
+6. Look at what Finchvox received. The terminal shows each upload request and its status, and the same lines are kept for 24 hours in `<data-dir>/logs/finchvox.log` (see [the server log file](../../reference/settings/#the-server-log-file)). A `401` there means the key is wrong; no line at all means the agent never reached Finchvox.
 
 ## The trace appears, but there's no playback
 
@@ -27,16 +49,16 @@ For redirected room uploads, keep traces enabled. Finchvox matches a recording t
 
 ## Replay works, but analysis results are missing
 
-Search results are saved when traces and reports are published. Check that the query window covers the [timestamp used by that dataset](../../reference/analysis/#how-to-read-results). The [analysis catalog](http://127.0.0.1:3000/api/v1/catalog) counts records with no timestamp. Those records cannot match a time window.
+Search results are saved when traces and reports are published. Check that the query window covers the [timestamp used by that dataset](../../reference/analysis/#how-to-read-results). The analysis catalog (`finchvox catalog`) counts records with no timestamp. Those records cannot match a time window.
 
 Keep `evidence.duckdb`: it contains the saved calls as well as the search tables.
 
 ## Every span appears twice
 
-Check whether both `LIVEKIT_OBSERVABILITY_URL` and `init_livekit()` are active. Pick one [integration](../../start/connect/#set-the-upload-url), restart the agent, and make a fresh test call.
+Check whether both `LIVEKIT_OBSERVABILITY_URL` and `finchvox.livekit.init()` are active. Pick one [integration](../../start/connect/#send-your-first-call), restart the agent, and make a fresh test call.
 
-## The Python report upload returns 404
+## The Python report never attaches
 
-When the report has a LiveKit job ID, Finchvox needs a unique saved trace with that job ID. An earlier call in the same room does not count. The built-in session-end hook tries to send queued traces before uploading the report. If you send reports yourself, call `finchvox.flush_livekit()` before the upload. If a report still cannot be matched, pass the known 32-character trace ID to `upload_session_artifacts(trace_id=..., report=...)`.
+The report upload (`POST /ingest/livekit/session-report`) returns `202` as soon as Finchvox has saved it; it waits until the job's traces arrive. It must carry a LiveKit job ID (`400` otherwise). An earlier call in the same room does not count, and a report from a different deployment never attaches. The built-in session-end hook flushes queued traces before uploading. If you send reports yourself, call `finchvox.livekit.flush()` first. If the report still has not attached after the traces arrive, check that the traces came from the same deployment credential.
 
-For redirected SDK uploads, see [how recordings match calls](../../reference/livekit-capture/#how-recordings-match-calls) instead.
+See [how recordings match calls](../../reference/livekit-capture/#how-recordings-match-calls) for the pending queue, limits and expiry.

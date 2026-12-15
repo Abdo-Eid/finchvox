@@ -1,9 +1,9 @@
 """A client can read turn timings and cite the trace without the full trace."""
 
 import pytest
-from fastapi.testclient import TestClient
 
 from finchvox.server import UnifiedServer
+from tests.auth_helpers import client_for
 from tests.test_analysis_records import upload_trace
 
 SPANS = "/api/v1/sessions/example/spans"
@@ -33,7 +33,7 @@ def span(name, span_id, start_ms, duration_ms, parent="", **attributes):
 def make_client(tmp_path, request):
     def start(*spans):
         server = UnifiedServer(data_dir=tmp_path)
-        client = TestClient(server.app)
+        client = client_for(server, credential="timing")
         client.__enter__()
         request.addfinalizer(lambda: client.__exit__(None, None, None))
         assert upload_trace(client, "example", *spans).is_success

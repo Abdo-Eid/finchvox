@@ -26,7 +26,13 @@ LIVEKIT_API_KEY=<your-key>
 LIVEKIT_API_SECRET=<your-secret>
 ```
 
-Don't commit or share this file. The project credentials also cover the example's Inference models. Leave `LIVEKIT_OBSERVABILITY_URL` unset: this example uses the [Python integration](../../guides/python-integration/).
+Add the upload credential for this agent after you start Finchvox in the next step (see [create the first admin and a key](../../start/connect/#create-the-first-admin-and-a-key)):
+
+```dotenv title=".env"
+FINCHVOX_UPLOAD_TOKEN=<token from Settings → Team>
+```
+
+Don't commit or share this file. The project credentials also cover the example's Inference models. Leave `LIVEKIT_OBSERVABILITY_URL` unset: this example uses the [Python integration](../../guides/python-integration/). `FINCHVOX_URL` defaults to `http://127.0.0.1:3000`.
 
 ## Run it in two terminals
 
@@ -36,6 +42,8 @@ In the first terminal, from `examples/livekit/`:
 uv run finchvox start --data-dir ../../.finchvox-data
 ```
 
+Finchvox prints a first-admin setup code. Open [127.0.0.1:3000](http://127.0.0.1:3000), create the first admin, then create an upload key under **Settings → Team → Add an agent** and put it in `.env` as shown above.
+
 In a second terminal, from the same folder:
 
 ```sh
@@ -43,11 +51,11 @@ uv run python -m livekit.agents download-files
 uv run python -m livekit.agents start agent.py --dev
 ```
 
-Use your LiveKit client or playground to join a room and talk to the agent. End the call, then open [localhost:3000](http://localhost:3000), select the new session, and check **Transcript** and **Trace**. The waveform appears if LiveKit produced a finished recording. Check the project's session recording setting if you want audio; enabling it can also send session data to LiveKit Cloud.
+Use your LiveKit client or playground to join a room and talk to the agent. End the call, then open [127.0.0.1:3000](http://127.0.0.1:3000), select the new session, and check **Transcript** and **Trace**. The waveform appears if LiveKit produced a finished recording. Check the project's session recording setting if you want audio; enabling it can also send session data to LiveKit Cloud.
 
 ## Read the source
 
-The snippet below is built from the [actual example file](https://github.com/Abdo-Eid/finchvox/blob/main/examples/livekit/agent.py). `init_livekit()` sends traces and logs; the `on_session_end` callback uploads the final session report and attaches audio when the SDK has a recording.
+The snippet below is built from the [actual example file](https://github.com/Abdo-Eid/finchvox/blob/main/examples/livekit/agent.py). `finchvox.livekit.init()` sends traces and logs; the `on_session_end` callback uploads the final session report and attaches audio when the SDK has a recording.
 
 <Code code={agentSource} lang="python" title="examples/livekit/agent.py" />
 

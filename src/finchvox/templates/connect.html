@@ -1,0 +1,13 @@
+{#- First run: create the first agent's key and wait for its first call. -#}
+{% extends "base.html" %}
+{% from "parts.html" import connection %}
+{% block intro %}<p>Your agent sends its calls to Finchvox with a key that only it has. Create one, add the upload address to the agent's environment, and make a call.</p>{% endblock %}
+{% block body %}
+{% if settings %}{{ connection(settings) }}
+{% elif has_key %}<p>The agent <strong>{{ agent }}</strong> already has a key. Make a new one only if you lost it: the old one stops working at once.</p>
+<form method="post" action="/settings/connect"><button class="chrome-button" name="action" value="replace" data-confirm="Make a new key? The current one stops working at once.">New key</button></form>
+{% else %}<form method="post" action="/settings/connect"><button class="sessions-primary-button" name="action" value="create">Create key</button></form>
+{% endif %}
+<p class="connect-waiting" data-first-call aria-live="polite"><span class="connect-pulse" aria-hidden="true"></span>Waiting for your first call…</p>
+<p class="account-hint">More agents and teammates: <a href="/settings/team">Team settings</a>.</p>
+{% endblock %}

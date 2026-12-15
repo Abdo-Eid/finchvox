@@ -3,23 +3,36 @@
 import argparse
 import asyncio
 import json
+import os
+import re
+import socket
+import ssl
 import sys
+import threading
+import time
+import urllib.request
+import webbrowser
 from pathlib import Path
+from urllib.parse import urlencode, urlsplit
+
+import duckdb
 
 from finchvox.analysis_client import (
     DEFAULT_ANALYSIS_URL,
     AnalysisClient,
     AnalysisClientError,
 )
-from finchvox.config import ConfigurationError, resolve_config
+from finchvox.collector.ingest_routes import connection_snippets
+from finchvox.config import ConfigurationError, is_loopback_host, resolve_config
+from finchvox.duckdb_capture import DuckDBCapture
 from finchvox.recording_store import RecordingStoreMismatch
-from finchvox.server import UnifiedServer
-from finchvox.server_info import package_version
+from finchvox.server import RUNNING_FILE, UnifiedServer
+from finchvox.server_info import package_version, running_in_container
+from finchvox.shared_accounts import SharedAccounts
 
 START_OVERRIDES = (
-    ("--host", "server", "host", str, "HTTP and gRPC bind address"),
-    ("--port", "server", "http_port", int, "HTTP listener port"),
-    ("--grpc-port", "server", "grpc_port", int, "gRPC listener port"),
+    ("--host", "server", "host", str, "Bind address"),
+    ("--port", "server", "http_port", int, "Listener port"),
     ("--data-dir", "server", "data_dir", str, "Finchvox data directory"),
     ("--max-upload-mb", "collector", "max_upload_mb", int, "Maximum UI ZIP request size in MiB"),
 )
@@ -54,27 +67,151 @@ def cmd_version(args):
     print(f"Python {sys.version}")
 
 
+def _can_open_browser(origin: str) -> bool:
+    """Only on this machine's own desktop: never in a container, over SSH, or in CI."""
+    return (
+        is_loopback_host(urlsplit(origin).hostname)
+        and not running_in_container()
+        and sys.stdout.isatty()
+        and not os.environ.get("SSH_CONNECTION")
+    )
+
+
+def _open_when_ready(origin: str, url: str) -> None:
+    """Open the setup page once the listener answers, without delaying startup."""
+
+    def wait_then_open():
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"{origin}/health", timeout=1):
+                    webbrowser.open(url)
+                    return
+            except OSError:
+                time.sleep(0.25)
+
+    threading.Thread(target=wait_then_open, name="finchvox-open-setup", daemon=True).start()
+
+
+def _finchvox_answers(origin: str) -> bool:
+    try:
+        with urllib.request.urlopen(f"{origin}/health", timeout=1) as response:
+            return json.load(response).get("service") == "finchvox"
+    except (OSError, ValueError):
+        return False
+
+
+def _port_is_free(host: str, port: int) -> bool:
+    """Try the bind uvicorn will make, so a busy port is reported before the banner."""
+    try:
+        family, kind, protocol, _, address = socket.getaddrinfo(
+            host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE,
+        )[0]
+    except OSError:
+        return True  # An unusable host is uvicorn's error to report.
+    with socket.socket(family, kind, protocol) as probe:
+        try:
+            probe.bind(address)
+        except OSError:
+            return False
+    return True
+
+
+def _stop_hint(pid: str | None) -> str:
+    if pid is None:
+        return "Stop it with Ctrl+C in the terminal where it runs."
+    command = f"Stop-Process -Id {pid}" if os.name == "nt" else f"kill {pid}"
+    return f"Stop it with Ctrl+C in the terminal where it runs, or run: {command}"
+
+
+def _data_dir_in_use(error: Exception) -> str | None | bool:
+    """The process holding the data folder's database: its PID, None if unknown, or False if not a lock error."""
+    message = str(error)
+    if not (isinstance(error, duckdb.IOException)
+            and ("another process" in message or "Conflicting lock" in message)):
+        return False
+    match = re.search(r"\(PID (\d+)\)", message)
+    return match[1] if match else None
+
+
+def _running_instance(folder: Path) -> dict:
+    try:
+        details = json.loads((folder / RUNNING_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return details if isinstance(details, dict) else {}
+
+
+def _exit_data_dir_in_use(folder: Path, pid: str | None, origin: str, *, start: bool) -> None:
+    running = _running_instance(folder)
+    pid = pid or (str(running["pid"]) if isinstance(running.get("pid"), int) else None)
+    lines = ["Finchvox is already running with this data folder.", f"  Folder:  {folder}"]
+    if pid is not None:
+        lines.append(f"  Process: {pid}")
+    address = next((url for url in (running.get("origin"), origin) if isinstance(url, str) and _finchvox_answers(url)),
+                   None)
+    if address:
+        lines.append(f"  Open:    {address}")
+    lines += ["", _stop_hint(pid)]
+    lines.append("To run a second Finchvox at the same time, give it its own --data-dir and --port." if start
+                 else "Account commands change the database directly, so they need Finchvox stopped.")
+    sys.exit("\n".join(lines))
+
+
+def _exit_port_in_use(origin: str, port: int) -> None:
+    if _finchvox_answers(origin):
+        lines = [
+            f"Another Finchvox is already running at {origin}, with a different data folder.", "",
+            "Stop it first (Ctrl+C in the terminal where it runs), or start this one on another port:",
+            f"  finchvox start --port {port + 1}",
+        ]
+    else:
+        lines = [
+            f"Port {port} is already in use by another program.", "",
+            "Stop that program, or start Finchvox on a free port:",
+            f"  finchvox start --port {port + 1}",
+            "Agents send calls to an address that includes the port, so update their upload address too.",
+        ]
+    sys.exit("\n".join(lines))
+
+
 def cmd_start(args):
     """Handle the 'start' subcommand."""
     config, _ = _resolve(args)
-    try:
-        server = UnifiedServer(config=config)
-    except (RecordingStoreMismatch, ValueError) as error:
-        sys.exit(str(error))
     settings = config.server
-    http_host = f"[{settings.host}]" if ":" in settings.host and not settings.host.startswith("[") else settings.host
-    http = f"http://{http_host}:{settings.http_port}"
+    origin = config.public_origin(settings.host, settings.http_port)
+    try:
+        if config.access.tls_certificate:
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.load_cert_chain(config.access.tls_certificate, config.access.tls_private_key)
+        server = UnifiedServer(config=config)
+    except duckdb.IOException as error:
+        if (pid := _data_dir_in_use(error)) is False:
+            sys.exit(str(error))
+        _exit_data_dir_in_use(settings.data_dir, pid, origin, start=True)
+    except (OSError, RecordingStoreMismatch, ValueError) as error:
+        sys.exit(str(error))
+    # Checked before the banner, so a server that can't listen never prints a setup code.
+    if not _port_is_free(settings.host, settings.http_port):
+        server.capture.close()
+        _exit_port_in_use(origin, settings.http_port)
 
     print("=" * 50)
     print(f"Finchvox v{get_version()}")
-    print(f"HTTP Server:  {http}")
-    print(f"  - UI:       {http}")
-    print(f"  - Collector: {http}/collector")
-    print(f"gRPC Server:  {http_host}:{settings.grpc_port}")
+    print(f"Open:          {server.origin}")
+    if code := server.accounts.setup_code():
+        setup_url = f"{server.origin}/auth/setup?{urlencode({'code': code})}"
+        print(f"First-admin setup code (valid for one hour): {code}")
+        print(f"Create the first admin: {setup_url}")
+        if _can_open_browser(server.origin):
+            _open_when_ready(server.origin, setup_url)
+    print(f"Uploads:       {server.origin}/ingest (add a deployment in Settings -> Team)")
     print(f"Data Directory: {settings.data_dir}")
     print(f"Recordings:   {config.recording_store.backend}")
     print(f"Max Upload: {config.collector.max_upload_mb} MiB")
-    print("=" * 50)
+    # Without a terminal, stdout is block-buffered: flush so the setup code shows
+    # in a log or process manager while the server runs, not after it stops.
+    print("=" * 50, flush=True)
     server.run()
 
 
@@ -103,8 +240,12 @@ def _read_query(path: str) -> dict:
 
 
 def _run_read_command(args: argparse.Namespace) -> None:
+    from finchvox.cli_access import saved_token
+
     try:
-        client = AnalysisClient(args.url)
+        origin = AnalysisClient(args.url).origin
+        token = os.environ.get("FINCHVOX_TIMING_TOKEN") or saved_token(origin)
+        client = AnalysisClient(origin, token=token, ca_file=args.ca_file)
         match args.command:
             case "catalog":
                 result = asyncio.run(client.get_catalog())
@@ -120,6 +261,50 @@ def _run_read_command(args: argparse.Namespace) -> None:
     except (OSError, TypeError, ValueError) as error:
         sys.exit(str(error))
     print(json.dumps(result, indent=2))
+
+
+def cmd_access(args):
+    from finchvox.cli_access import login, logout
+
+    try:
+        client = AnalysisClient(args.url, ca_file=args.ca_file)
+        if args.command == "login":
+            login(client)
+            print(f"Timing access saved for {client.origin}.")
+        else:
+            logout(client.origin, args.ca_file)
+            print(f"Signed out of CLI access for {client.origin}.")
+    except (AnalysisClientError, OSError, ValueError) as error:
+        sys.exit(str(error))
+
+
+def cmd_accounts(args):
+    config, _ = _resolve(args)
+    origin = config.public_origin(config.server.host, config.server.http_port)
+    try:
+        capture = DuckDBCapture(
+            config.server.data_dir, recording_settings=config.recording_store, existing_only=True,
+        )
+        try:
+            accounts = SharedAccounts(capture)
+            match args.accounts_command:
+                case "recover-admin":
+                    code = accounts.link("reset", args.name, operator_only=True)
+                    print(f"{origin}/auth/reset?code={code}")
+                case "issue-uploader":
+                    print(connection_snippets(origin, accounts.deployment(args.name)))
+                case "revoke-uploader":
+                    accounts.deployment(args.name, revoke=True)
+                case "reset-restored-access":
+                    accounts.reset_restored_access()
+        finally:
+            capture.close()
+    except duckdb.IOException as error:
+        if (pid := _data_dir_in_use(error)) is False:
+            sys.exit(f"Account maintenance failed: {error}")
+        _exit_data_dir_in_use(config.server.data_dir, pid, origin, start=False)
+    except (OSError, RuntimeError, ValueError) as error:
+        sys.exit(f"Account maintenance failed: {error}")
 
 
 def main(argv: list[str] | None = None):
@@ -141,13 +326,12 @@ def main(argv: list[str] | None = None):
     start_parser = subparsers.add_parser(
         "start",
         help="Start the unified server",
-        description="Start the FinchVox unified server (gRPC + HTTP)",
+        description="Start Finchvox: uploads, replay UI and timing API on one listener",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
   finchvox start                           # Start with defaults
-  finchvox start --port 8000               # Custom HTTP port
-  finchvox start --grpc-port 4318          # Custom gRPC port
+  finchvox start --port 8000               # Custom port
   finchvox start --data-dir ./my-data      # Custom data directory
   finchvox start --max-upload-mb 4096      # Allow session uploads up to 4 GB
         """,
@@ -184,8 +368,24 @@ Examples:
     span.add_argument("session_id")
     span.add_argument("span_id")
     for command in (catalog, query, spans, span):
-        command.add_argument("--url", default=DEFAULT_ANALYSIS_URL, help="Local Finchvox server origin")
+        command.add_argument("--url", default=DEFAULT_ANALYSIS_URL, help="Finchvox origin")
+        command.add_argument("--ca-file", help="Trusted CA certificate for an internal HTTPS origin")
         command.set_defaults(func=_run_read_command)
+
+    for name in ("login", "logout"):
+        command = subparsers.add_parser(name, help=f"{name.title()} for timing access")
+        command.add_argument("--url", required=True, help="Finchvox origin (HTTPS, or loopback HTTP)")
+        command.add_argument("--ca-file", help="Trusted CA certificate for an internal HTTPS origin")
+        command.set_defaults(func=cmd_access)
+
+    accounts = subparsers.add_parser("accounts", help="Offline account maintenance; stop Finchvox first")
+    accounts_commands = accounts.add_subparsers(dest="accounts_command", required=True)
+    for name in ("recover-admin", "issue-uploader", "revoke-uploader", "reset-restored-access"):
+        command = accounts_commands.add_parser(name)
+        _add_config_arguments(command)
+        if name != "reset-restored-access":
+            command.add_argument("name")
+        command.set_defaults(func=cmd_accounts)
 
     # Parse arguments and dispatch to handler
     args = parser.parse_args(argv)

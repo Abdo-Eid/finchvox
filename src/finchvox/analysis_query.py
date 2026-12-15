@@ -310,7 +310,7 @@ def _projection(dataset: DatasetName) -> str:
     )
 
 
-def query(index: AnalysisSource, request: QueryRequest) -> QueryResult:
+def query(index: AnalysisSource, request: QueryRequest, *, scope: str = "") -> QueryResult:
     """Use only validated catalog fields in SQL and bind all client values."""
     dataset = _DATASETS[request.dataset]
     time_column = f"d.{dataset.window_field}"
@@ -335,7 +335,7 @@ def query(index: AnalysisSource, request: QueryRequest) -> QueryResult:
         raise ValueError(f"Cannot sort by {sort_field}")
 
     source = f"{request.dataset} AS d WHERE {' AND '.join(clauses)}"
-    key = hashlib.sha256(request.model_dump_json(exclude={"cursor"}).encode()).hexdigest()[:32]
+    key = hashlib.sha256((scope + request.model_dump_json(exclude={"cursor"})).encode()).hexdigest()[:32]
     with index.read() as db:
         status = _index_status(db)
         offset = _offset(request.cursor, key, status)
@@ -371,8 +371,10 @@ def query(index: AnalysisSource, request: QueryRequest) -> QueryResult:
         return result
 
 
-def list_spans(index: AnalysisSource, session_id: str, limit: int, cursor: str | None) -> SpanPage | None:
-    key = hashlib.sha256(f"spans/{session_id}/{limit}".encode()).hexdigest()[:32]
+def list_spans(
+    index: AnalysisSource, session_id: str, limit: int, cursor: str | None, *, scope: str = "",
+) -> SpanPage | None:
+    key = hashlib.sha256(f"{scope}spans/{session_id}/{limit}".encode()).hexdigest()[:32]
     with index.read() as db:
         status = _index_status(db)
         offset = _offset(cursor, key, status)
@@ -444,11 +446,11 @@ class SQLAnalysisReader:
     def catalog(self) -> Catalog:
         return catalog(self.index)
 
-    def query(self, request: QueryRequest) -> QueryResult:
-        return query(self.index, request)
+    def query(self, request: QueryRequest, *, scope: str = "") -> QueryResult:
+        return query(self.index, request, scope=scope)
 
-    def list_spans(self, session_id: str, limit: int, cursor: str | None) -> SpanPage | None:
-        return list_spans(self.index, session_id, limit, cursor)
+    def list_spans(self, session_id: str, limit: int, cursor: str | None, *, scope: str = "") -> SpanPage | None:
+        return list_spans(self.index, session_id, limit, cursor, scope=scope)
 
     def get_span(self, session_id: str, span_id: str) -> SpanDetail | None:
         return get_span(self.index, session_id, span_id)

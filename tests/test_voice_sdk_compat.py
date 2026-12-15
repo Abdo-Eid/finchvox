@@ -60,7 +60,10 @@ def processor_sdk(monkeypatch):
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    monkeypatch.setattr(finchvox, "_initialized", True)
+    # The processor asks finchvox.pipecat for the connection init() created. The
+    # real module needs the Pipecat SDK, so stand in an initialized one.
+    initialized = _module(monkeypatch, "finchvox.pipecat", connection=lambda: Mock())
+    monkeypatch.setattr(finchvox, "pipecat", initialized, raising=False)
     return SimpleNamespace(processor=module.FinchvoxProcessor, frames=frames, audio=audio)
 
 
@@ -98,7 +101,7 @@ async def test_empty_scoped_context_does_not_fall_back_to_legacy_singleton(
         enable_tracing=True,
         tracing_context=SimpleNamespace(get_conversation_context=lambda: None),
     ))
-    assert processor._get_trace_id() == "no_trace"
+    assert processor._get_trace_id() is None
     legacy.assert_not_called()
 
 
@@ -110,7 +113,7 @@ async def test_missing_scoped_context_never_uses_legacy_singleton(processor_sdk,
     await processor.setup(SimpleNamespace(enable_tracing=True, tracing_context=None))
     await processor._handle_start_frame(processor_sdk.frames["StartFrame"]())
     assert processor._disabled is False
-    assert processor._get_trace_id() == "no_trace"
+    assert processor._get_trace_id() is None
 
 
 def _example_node(example, name):

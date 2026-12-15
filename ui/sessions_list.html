@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Sessions - Finchvox</title>
     <link rel="service-desc" href="/openapi.json" type="application/json">
+    <script src="/js/access.js"></script>
     <script src="/js/preferences.js"></script>
     <link rel="stylesheet" href="/css/app.css">
     <script src="/js/time-utils.js"></script>
@@ -20,11 +21,10 @@
             </div>
         </div>
         <div class="sessions-header-actions">
-            <span class="local-only-badge">LOCAL</span>
             <a href="/settings" class="chrome-button" title="Settings" aria-label="Settings">
                 <svg class="icon" aria-hidden="true"><use href="/images/icons.svg#settings"/></svg>
             </a>
-            <button type="button" class="chrome-button" @click="showUploadSection = !showUploadSection"
+            <button x-cloak x-show="access.operator" type="button" class="chrome-button" @click="showUploadSection = !showUploadSection"
                     :class="{ 'sessions-button-active': showUploadSection }">
                 <svg class="icon" aria-hidden="true"><use href="/images/icons.svg#upload"/></svg>
                 <span class="sessions-import-label">Import session</span>
@@ -74,14 +74,12 @@
         <section x-cloak x-show="sessions.length === 0" class="sessions-empty">
             <div class="sessions-empty-icon"><svg class="icon icon-lg" aria-hidden="true"><use href="/images/icons.svg#audio"/></svg></div>
             <h2>No sessions yet</h2>
-            <p>Start Finchvox, connect your LiveKit agent to the local OTLP endpoint, then make a call. The replay will appear here automatically.</p>
-            <code x-show="dataDir" x-text="dataDir"></code>
+            <p><a href="/settings/connect">Connect an agent</a>, then make a call. The replay will appear here automatically.</p>
         </section>
 
         <section x-cloak x-show="sessions.length > 0" class="sessions-table-shell">
             <div class="sessions-table-caption">
                 <span x-text="pageCaption()">Recent sessions</span>
-                <span class="sessions-data-dir" x-show="dataDir" x-text="dataDir"></span>
             </div>
             <div class="sessions-table-scroll">
                 <table class="sessions-table">

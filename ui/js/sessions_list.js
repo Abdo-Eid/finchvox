@@ -1,7 +1,7 @@
 function sessionsListApp() {
     return {
         sessions: [],
-        dataDir: '',
+        access: { operator: false },
         showUploadSection: false,
         uploadFile: null,
         uploading: false,
@@ -26,7 +26,11 @@ function sessionsListApp() {
             window.addEventListener(window.FinchvoxPreferences.CHANGE_EVENT, event => {
                 this.hour12 = event.detail.timeFormat === '12h';
             });
-            await this.loadSessions();
+            await Promise.all([this.loadSessions(), this.loadAccess()]);
+        },
+
+        async loadAccess() {
+            this.access = await loadFinchvoxAccess();
         },
 
         formatStart(timestamp) {
@@ -38,6 +42,8 @@ function sessionsListApp() {
             this.loading = true;
             try {
                 const response = await fetch(`/api/sessions?page=${this.currentPage}`);
+                if (response.status === 401) window.location.reload();
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
                 const data = await response.json();
                 if (token !== this.requestToken) return;
                 this.applySessionData(data);
@@ -50,7 +56,6 @@ function sessionsListApp() {
 
         applySessionData(data) {
             this.sessions = data.sessions || [];
-            this.dataDir = data.data_dir || '';
             this.maxUploadBytes = data.max_upload_bytes || null;
             this.currentPage = data.page || 1;
             this.totalPages = data.total_pages || 1;

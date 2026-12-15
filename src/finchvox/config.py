@@ -2,7 +2,7 @@
 
 import os
 import re
-from ipaddress import IPv6Address
+from ipaddress import IPv6Address, ip_address
 from pathlib import Path
 from typing import Annotated, ClassVar, Literal
 from urllib.parse import urlsplit
@@ -27,9 +27,19 @@ class _Settings(BaseModel):
 class ServerSettings(_Settings):
     host: str = "127.0.0.1"
     http_port: Annotated[int, Field(ge=1, le=65535)] = 3000
-    grpc_port: Annotated[int, Field(ge=1, le=65535)] = 4317
     data_dir: Path = Field(default_factory=lambda: Path.home() / ".finchvox")
     shutdown_grace_seconds: Annotated[int, Field(ge=1, le=300)] = 5
+    log_file: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _removed_grpc(cls, data):
+        if isinstance(data, dict) and "grpc_port" in data:
+            raise ValueError(
+                "grpc_port was removed: Finchvox receives all uploads over HTTP(S) at "
+                "http_port under /ingest. Delete this setting and point exporters at /ingest/otlp."
+            )
+        return data
 
     @field_validator("host")
     @classmethod
@@ -49,16 +59,9 @@ class ServerSettings(_Settings):
             return Path(value)
         return value
 
-    @model_validator(mode="after")
-    def _distinct_ports(self):
-        if self.http_port == self.grpc_port:
-            raise ValueError("http_port and grpc_port must be different")
-        return self
-
 
 class CollectorSettings(_Settings):
     max_upload_mb: Annotated[int, Field(ge=1, le=4096)] = 1024
-    max_workers: Annotated[int, Field(ge=1, le=64)] = 10
 
     @property
     def max_upload_bytes(self) -> int:
@@ -128,12 +131,107 @@ class MaintenanceSettings(_Settings):
         return self
 
 
+class AccessSettings(_Settings):
+    """How clients reach Finchvox. Accounts and permissions apply either way."""
+
+    origin: str | None = None
+    tls_certificate: str | None = None
+    tls_private_key: str | None = None
+    audit_max_mb: Annotated[int, Field(ge=1, le=1024)] = 32
+
+    @model_validator(mode="after")
+    def _origin(self):
+        if (self.tls_certificate is None) != (self.tls_private_key is None):
+            raise ValueError("access.tls_certificate and access.tls_private_key must be set together")
+        if self.origin is None:
+            return self
+        try:
+            url = urlsplit(self.origin)
+            valid = (
+                url.scheme in {"http", "https"} and url.hostname and url.netloc == url.netloc.lower()
+                and url.port not in {0, 443} and url.path == "" and not url.query and not url.fragment
+                and not any(char.isspace() or char in "@?#\\" for char in self.origin)
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError("access.origin must be an HTTP(S) origin without a path, query, or fragment")
+        if url.scheme == "https" and not self.tls_certificate:
+            raise ValueError("an HTTPS access.origin requires both TLS files")
+        if url.scheme == "http":
+            if self.tls_certificate:
+                raise ValueError("an HTTP access.origin cannot use TLS files")
+            if not is_loopback_host(url.hostname):
+                raise ValueError("an HTTP access.origin must use a loopback host")
+        return self
+
+
+def is_loopback_host(host: str | None) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ip_address(host or "").is_loopback
+    except ValueError:
+        return False
+
+
 class FinchvoxConfig(_Settings):
     version: Annotated[int, Field(ge=1, le=1)] = 1
     server: ServerSettings = Field(default_factory=ServerSettings)
     collector: CollectorSettings = Field(default_factory=CollectorSettings)
     recording_store: RecordingStoreSettings = Field(default_factory=RecordingStoreSettings)
     maintenance: MaintenanceSettings = Field(default_factory=MaintenanceSettings)
+    access: AccessSettings = Field(default_factory=AccessSettings)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _renamed_shared(cls, data):
+        if isinstance(data, dict) and "shared" in data:
+            raise ValueError(
+                "the shared section was renamed to access (FINCHVOX_SHARED__* is now FINCHVOX_ACCESS__*): "
+                "accounts apply to every install, so the settings only describe how clients reach Finchvox"
+            )
+        return data
+
+    @model_validator(mode="after")
+    def _network_access(self):
+        # A loopback bind is private to this machine, so its origin can be
+        # derived. Any other bind is reachable from a network: the operator has
+        # to state the browser-facing origin, and an HTTP origin must be a
+        # loopback one (see AccessSettings). A container binds 0.0.0.0 while
+        # publishing only to 127.0.0.1, which that explicit HTTP origin covers.
+        if not is_loopback_host(self.server.host) and self.access.origin is None:
+            raise ValueError(
+                "server.host is not loopback, so access.origin is required: state the "
+                "address clients use (http://127.0.0.1:PORT for a loopback-only publish)"
+            )
+        return self
+
+    def public_origin(self, host: str, port: int) -> str:
+        """The canonical origin browsers and clients use to reach this process."""
+        return self.public_origins(host, port)[0]
+
+    def public_origins(self, host: str, port: int) -> tuple[str, ...]:
+        """Every origin Finchvox answers on, canonical first.
+
+        A loopback HTTP listener is reachable as ``localhost``, ``127.0.0.1``
+        and ``[::1]``; the browser sends the spelling that was typed, so all of
+        them are served. Each is still a loopback name, so a hostile DNS entry
+        pointing at this machine cannot match one.
+        """
+        origin = self.access.origin
+        if origin is not None:
+            primary = origin
+        else:
+            display = f"[{host}]" if ":" in host and not host.startswith("[") else host
+            scheme = "https" if self.access.tls_certificate else "http"
+            primary = f"{scheme}://{display}:{port}"
+        if urlsplit(primary).scheme != "http" or not is_loopback_host(urlsplit(primary).hostname):
+            return (primary,)
+        others = (
+            f"http://{name}:{port}" for name in ("localhost", "127.0.0.1", "[::1]")
+        )
+        return (primary, *(name for name in others if name != primary))
 
 
 class ConfigurationError(ValueError):
@@ -220,6 +318,8 @@ def resolve_config(
 
     env_fields = {"FINCHVOX_" + "__".join(key).upper(): key for key in defaults}
     for name, value in os.environ.items():
+        if name.startswith("FINCHVOX_SHARED__"):
+            raise ConfigurationError(f"{name}: renamed to FINCHVOX_ACCESS__{name.removeprefix('FINCHVOX_SHARED__')}")
         if name.startswith("FINCHVOX_") and "__" in name and name not in env_fields:
             raise ConfigurationError(f"{name}: unknown Finchvox configuration variable")
         if name in env_fields:
@@ -244,6 +344,15 @@ def resolve_config(
         config = config.model_copy(update={"server": config.server.model_copy(
             update={"data_dir": data_dir.resolve()},
         )})
+        tls_paths = {}
+        for field in ("tls_certificate", "tls_private_key"):
+            if value := getattr(config.access, field):
+                location = Path(value).expanduser()
+                if path is not None and sources[("access", field)] == "yaml":
+                    location = path.parent / location
+                tls_paths[field] = str(location.resolve())
+        if tls_paths:
+            config = config.model_copy(update={"access": config.access.model_copy(update=tls_paths)})
     except ValidationError as error:
         errors = []
         for item in error.errors(include_input=False, include_context=False, include_url=False):

@@ -4,8 +4,6 @@ from finchvox.config import BYTES_PER_MIB, CollectorSettings, ServerSettings
 
 LOG_BATCH_DIRECTORY = "log-batches"
 
-LOG_LEVEL = "INFO"
-
 MAX_AUDIO_FILE_SIZE = 10 * 1024 * 1024
 MAX_FINAL_AUDIO_FILE_SIZE = 512 * 1024 * 1024
 ALLOWED_AUDIO_FORMATS = {".wav", ".mp3", ".ogg", ".flac"}
@@ -65,7 +63,3 @@ def get_session_dir(data_dir: Path, session_id: str) -> Path:
 
 def get_session_audio_dir(data_dir: Path, session_id: str) -> Path:
     return get_session_dir(data_dir, session_id) / "audio"
-
-
-def get_session_exceptions_dir(data_dir: Path, session_id: str) -> Path:
-    return get_session_dir(data_dir, session_id) / "exceptions"

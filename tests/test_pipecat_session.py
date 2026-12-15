@@ -9,17 +9,25 @@ service_attributes.py): a "conversation" span, "turn" spans, and "stt", "llm"
 and "tts" spans from the "pipecat" tracer. No real call data is used.
 """
 
+import asyncio
 import json
+import logging
+import socket
+import threading
+import time
 import wave
 
 import pytest
+import uvicorn
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
-    ExportTraceServiceRequest,
-)
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 
+from finchvox.client import Connection
 from finchvox.server import UnifiedServer
+from tests.auth_helpers import http_client, upload_token
 from tests.file_session_fixtures import register_file_fixture_routes
 
 SESSION_ID = "0123456789abcdef0123456789abcdef"
@@ -198,25 +206,121 @@ def test_chunked_audio_is_reported_and_merged_for_playback(client):
     assert audio.content[:4] == b"RIFF"
 
 
-def test_live_chunk_and_trace_replay_use_default_server(tmp_path):
-    trace_id = SESSION_ID
-    call = f"/api/sessions/{trace_id}"
-    chunk_url = f"/collector/audio/{trace_id}/chunk"
-    metadata = {"chunk_number": 0, "timestamp": "2027-01-01T00:00:00Z", "sample_rate": 16000, "num_channels": 1}
-    audio_path = tmp_path / "call.wav"
-    write_wav_chunk(audio_path)
-    files = {"audio": ("call.wav", audio_path.read_bytes(), "audio/wav")}
-    request = ExportTraceServiceRequest()
-    scope = request.resource_spans.add().scope_spans.add()
-    scope.scope.name = "pipecat"
-    scope.spans.add(trace_id=bytes.fromhex(trace_id), span_id=b"\x01" * 8,
-                    name="conversation", start_time_unix_nano=T0, end_time_unix_nano=T0 + SECOND)
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
-        assert client.post(chunk_url, files=files, data={"metadata": json.dumps(metadata)}).status_code == 201
-        assert client.post("/observability/traces/otlp/v0", content=request.SerializeToString()).content == b""
-        assert client.get(f"{call}/trace").json()["platform"] == "pipecat"
-        assert client.get(f"{call}/audio/status").json()["chunk_count"] == 1
-        assert client.get(f"{call}/audio").content == audio_path.read_bytes()
+@pytest.fixture
+def listening_server(tmp_path):
+    """A real Finchvox listener, so the client code talks to it over HTTP."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = UnifiedServer(data_dir=tmp_path / "data", port=port)
+    listener = uvicorn.Server(
+        uvicorn.Config(server.app, host="127.0.0.1", port=port, log_level="warning")
+    )
+    thread = threading.Thread(target=listener.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not listener.started and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert listener.started
+    yield server, f"http://127.0.0.1:{port}"
+    listener.should_exit = True
+    thread.join(timeout=10)
+
+
+def eventually(read, done, seconds=10):
+    deadline = time.monotonic() + seconds
+    while True:
+        value = read()
+        if done(value) or time.monotonic() >= deadline:
+            return value
+        time.sleep(0.05)
+
+
+def test_a_pipecat_session_sent_by_the_client_replays_end_to_end(listening_server):
+    """Traces, logs, audio parts and environment, sent by finchvox.pipecat's own
+    client code with an upload credential, then read back through the UI API."""
+    from finchvox.environment import EnvironmentSpanProcessor, capture_environment
+    from finchvox.pipecat import FinchvoxProcessor
+
+    server, url = listening_server
+    connection = Connection(url, upload_token(server))
+
+    # Traces and logs: the OTLP/HTTP exporters init() would configure.
+    provider = TracerProvider(resource=Resource.create({"service.name": "barista-bot"}))
+    provider.add_span_processor(SimpleSpanProcessor(connection.span_exporter()))
+    capture_environment()
+    provider.add_span_processor(EnvironmentSpanProcessor(connection))
+    log_handler, log_provider = connection.log_handler("barista-bot")
+    app_logger = logging.getLogger("finchvox.tests.barista")
+    app_logger.propagate = False
+    app_logger.setLevel(logging.INFO)
+    app_logger.addHandler(log_handler)
+    tracer = provider.get_tracer("pipecat")
+    try:
+        with tracer.start_as_current_span("conversation") as conversation:
+            trace_id = format(conversation.get_span_context().trace_id, "032x")
+            with tracer.start_as_current_span("turn", attributes={"turn.number": 1}):
+                with tracer.start_as_current_span(
+                    "stt", attributes={"transcript": "I'd like an oat latte.", "is_final": True}
+                ):
+                    app_logger.info("User started speaking")
+                with tracer.start_as_current_span(
+                    "llm", attributes={"output": "Sure. One oat latte coming up."}
+                ):
+                    pass
+                with tracer.start_as_current_span(
+                    "tts", attributes={"text": "Sure. One oat latte coming up."}
+                ):
+                    pass
+        assert log_provider.force_flush()
+    finally:
+        app_logger.removeHandler(log_handler)
+        log_provider.shutdown()
+
+    # Audio: numbered parts during the call, then the completion request.
+    pcm = b"\x00\x00" * 3200
+    metadata = {"timestamp": "20270101_000000", "sample_rate": 16000, "num_channels": 2}
+    processor = FinchvoxProcessor()
+    processor._connection = connection
+
+    async def send_audio():
+        for number in range(2):
+            assert await processor._upload_chunk(trace_id, number, pcm, metadata)
+        await processor._complete_recording(trace_id)
+
+    asyncio.run(send_audio())
+
+    with http_client(server, base_url=url) as client:
+        [session] = eventually(
+            lambda: client.get("/api/sessions").json()["sessions"], lambda found: len(found) == 1
+        )
+        call = f"/api/sessions/{session['session_id']}"
+        assert session["platform"] == "pipecat"
+        assert session["service_name"] == "barista-bot"
+
+        trace = client.get(f"{call}/trace").json()
+        assert trace["platform"] == "pipecat"
+        assert sorted(span["name"] for span in trace["spans"]) == ["conversation", "llm", "stt", "tts", "turn"]
+
+        logs = eventually(lambda: client.get(f"{call}/logs").json(), lambda found: found["total_count"] == 1)
+        assert [log["body"]["string_value"] for log in logs["logs"]] == ["User started speaking"]
+
+        environment = eventually(
+            lambda: client.get(f"{call}/environment"), lambda response: response.status_code == 200
+        ).json()
+        assert environment["python"]["version"]
+
+        # "recording/complete" finished the two parts into one recording at once.
+        status = eventually(
+            lambda: client.get(f"{call}/audio/status").json(), lambda found: found.get("finalized") is True
+        )
+        assert status["finalized"] is True
+        audio = client.get(f"{call}/audio")
+        assert audio.status_code == 200
+        assert audio.content[:4] == b"OggS"
+
         assert client.delete(call).status_code == 204
         assert client.get(f"{call}/audio").status_code == 404
-        assert client.post(chunk_url, files=files, data={"metadata": json.dumps(metadata)}).status_code == 404
+        # A late part for a deleted call is refused, not stored again.
+        assert asyncio.run(processor._upload_chunk(trace_id, 2, pcm, metadata)) is False
+        assert client.get(f"{call}/audio").status_code == 404

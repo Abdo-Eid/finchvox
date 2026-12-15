@@ -52,13 +52,17 @@ class DuckDBSpanStore:
             )
         """)
 
-    def append(self, trace: TraceKey, spans: Iterable[StoredSpan]) -> SpanAppendResult:
+    def append(
+        self, trace: TraceKey, spans: Iterable[StoredSpan], *, source_trace_id: str | None = None,
+    ) -> SpanAppendResult:
         """Accept the first copy of each span identity and report every other outcome."""
-        prepared = self.prepare_append(trace, spans)
+        prepared = self.prepare_append(trace, spans, source_trace_id=source_trace_id)
         self.append_prepared(trace, prepared)
         return prepared.result
 
-    def prepare_append(self, trace: TraceKey, spans: Iterable[StoredSpan]) -> PreparedSpans:
+    def prepare_append(
+        self, trace: TraceKey, spans: Iterable[StoredSpan], *, source_trace_id: str | None = None,
+    ) -> PreparedSpans:
         """Classify the evidence before publishing it in the same writer transaction."""
         known = {
             (kind, record_id): payload_digest
@@ -73,7 +77,7 @@ class DuckDBSpanStore:
         for span in spans:
             span_id = span.payload.get("span_id_hex")
             recorded_trace = span.payload.get("trace_id_hex")
-            if (recorded_trace is not None and recorded_trace != trace.trace_id
+            if (recorded_trace is not None and recorded_trace != (source_trace_id or trace.trace_id)
                     or span_id is not None and not isinstance(span_id, str)
                     or not (span_id or span.archive_key)):
                 rejected += 1

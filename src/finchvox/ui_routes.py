@@ -96,11 +96,14 @@ def _find_session_chunks(repository: ReplayRepository, session_id: str) -> list[
 
 
 async def _handle_list_sessions(
-    repository: ReplayRepository, max_upload_bytes: int, page: int
+    repository: ReplayRepository, max_upload_bytes: int, page: int,
 ) -> JSONResponse:
-    # Reads every session's trace file, so keep it off the event loop.
     result = await run_in_threadpool(repository.list_paginated, page)
-    return JSONResponse({**result.to_dict(), "max_upload_bytes": max_upload_bytes})
+    payload = result.to_dict()
+    # Every signed-in user reads this list; the server path is for operators
+    # (GET /api/settings/server).
+    del payload["data_dir"]
+    return JSONResponse({**payload, "max_upload_bytes": max_upload_bytes})
 
 
 def _get_session(repository: ReplayRepository, session_id: str, *, load_metadata: bool = True) -> Session:
@@ -112,7 +115,7 @@ def _get_session(repository: ReplayRepository, session_id: str, *, load_metadata
 
 def _read_session_trace(repository: ReplayRepository, session_id: str) -> JSONResponse:
     session = _get_session(repository, session_id, load_metadata=False)
-    spans = unique_spans(session.get_spans())
+    spans = unique_spans(session.replay_spans())
     adapter = get_adapter(spans)
     normalized_spans = adapter.normalize_spans(spans)
     origin, end = trace_bounds(normalized_spans)
@@ -161,7 +164,7 @@ async def _handle_get_session_logs(
     repository: ReplayRepository, session_id: str, limit: int
 ) -> JSONResponse:
     session = _get_session(repository, session_id)
-    logs = session.get_logs()
+    logs = session.replay_logs()
     total_count = len(logs)
 
     return JSONResponse(
@@ -262,7 +265,7 @@ def _handle_get_session_audio_status(
     if chunks is None:
         result = {"finalized": False, "chunk_count": 0, "last_modified": None}
         if recordings is not None:
-            state = recordings.audio_attachment_status(repository.read_spans(session_id))
+            state = recordings.audio_attachment_status(*repository.recording_match_evidence(session_id))
             if state is not None:
                 result["attachment_status"] = state
         return JSONResponse(result)
@@ -370,6 +373,11 @@ def register_ui_routes(
     @app.get("/settings")
     async def settings_page():
         return page_response(UI_DIR / "settings.html")
+
+    @app.get("/api/access")
+    async def access(request: Request):
+        identity = getattr(request.state, "identity", None)
+        return {"operator": bool(identity and identity.operator)}
 
     # Read-only on purpose; see finchvox.server_info.
     @app.get("/api/settings/server")

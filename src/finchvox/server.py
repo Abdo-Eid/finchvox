@@ -1,51 +1,52 @@
 """
-Unified FinchVox server combining collector and UI functionality.
-
-This module provides a single server that handles both data collection
-(audio, logs, exceptions, OTLP traces) and the web UI for viewing traces.
+The Finchvox server: one HTTP(S) listener for evidence uploads under
+``/ingest``, the replay UI, and the analysis API.
 """
 
 import asyncio
+import json
+import logging
 import os
 import signal
-from concurrent import futures
 from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from threading import Timer
 
 import duckdb
-import grpc
 import uvicorn
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI
 from loguru import logger
-from opentelemetry.proto.collector.logs.v1.logs_service_pb2_grpc import (
-    add_LogsServiceServicer_to_server,
-)
-from opentelemetry.proto.collector.trace.v1.trace_service_pb2_grpc import (
-    add_TraceServiceServicer_to_server,
-)
 from starlette.concurrency import run_in_threadpool
 
 from finchvox.analysis_query import SQLAnalysisReader
 from finchvox.analysis_routes import register_analysis_routes
 from finchvox.audio_compressor import compress_pending_sessions
-from finchvox.collector.audio_handler import AudioHandler, stage_final_recording
-from finchvox.collector.collector_routes import (
-    register_audio_chunk_routes,
-    register_livekit_artifact_routes,
-)
+from finchvox.collector.audio_handler import AudioHandler
+from finchvox.collector.ingest_routes import register_ingest_routes
 from finchvox.collector.livekit_recording import LiveKitRecordingReceiver
-from finchvox.collector.observability_routes import register_observability_routes
 from finchvox.collector.otlp_http import OtlpHttpReceiver
-from finchvox.collector.service import LogCollectorServicer, TraceCollectorServicer
-from finchvox.config import FinchvoxConfig
+from finchvox.config import FinchvoxConfig, is_loopback_host
 from finchvox.duckdb_capture import DuckDBCapture
 from finchvox.duckdb_replay import DuckDBReplay
+from finchvox.log_file import forward_uvicorn, open_log_file
+from finchvox.log_file import prune as prune_log_file
 from finchvox.recording_store import RecordingStore
 from finchvox.server_info import ServerInfo
+from finchvox.shared_accounts import SharedAccounts
+from finchvox.shared_routes import (
+    AuditLog,
+    RedactAccessLog,
+    SharedAccess,
+    register_shared_routes,
+)
 from finchvox.ui_routes import register_ui_routes
+
+# The running server's process ID and address, written in its data folder while
+# it runs. `finchvox start` reads it only after finding that folder's database
+# locked, so a file left by a crash is never trusted on its own.
+RUNNING_FILE = "running.json"
 
 _DELETE_CLEANUP_WAIT_SECONDS = 0.25
 
@@ -58,18 +59,16 @@ class _ManagedHTTPServer(uvicorn.Server):
 
 class UnifiedServer:
     """
-    Unified server managing both gRPC (OTLP traces) and HTTP (collector + UI).
+    The single Finchvox listener.
 
-    This server provides:
-    - gRPC endpoint for OpenTelemetry trace collection (default port 4317)
-    - HTTP endpoints for audio/logs/exceptions collection (under /collector prefix)
-    - Web UI and REST API for viewing traces (at root /)
+    - ``/ingest``: authenticated evidence uploads (see ``ingest_routes``)
+    - ``/``: the replay UI and its API, behind browser sign-in
+    - ``/api/v1``: the timing analysis API, behind a timing credential
     """
 
     def __init__(
         self,
         port: int | None = None,
-        grpc_port: int | None = None,
         host: str | None = None,
         data_dir: Path | None = None,
         max_upload_bytes: int | None = None,
@@ -86,7 +85,6 @@ class UnifiedServer:
 
         Args:
             port: HTTP server port (default: 3000)
-            grpc_port: gRPC server port (default: 4317)
             host: Host to bind to (default: "127.0.0.1")
             data_dir: Base data directory (default: ~/.finchvox)
             max_upload_bytes: Largest session zip the UI upload accepts
@@ -97,12 +95,24 @@ class UnifiedServer:
         # Direct construction also supports embedded servers and test listeners
         # on port 0, and byte-sized request limits smaller than one MiB.
         self.port = settings.http_port if port is None else port
-        self.grpc_port = settings.grpc_port if grpc_port is None else grpc_port
         self.host = settings.host if host is None else host
         self.data_dir = settings.data_dir if data_dir is None else data_dir
         self.max_upload_bytes = self.config.collector.max_upload_bytes if max_upload_bytes is None else max_upload_bytes
+        if not is_loopback_host(self.host) and self.config.access.origin is None:
+            # The same rule FinchvoxConfig applies, for a host passed directly here:
+            # a network bind needs a stated origin, so plain HTTP stays on loopback.
+            raise ValueError(f"Binding to {self.host} requires access.origin")
 
         self.capture = DuckDBCapture(self.data_dir, store, recording_settings=self.config.recording_store)
+        access = self.config.access
+        self.origins = self.config.public_origins(self.host, self.port)
+        self.origin = self.origins[0]
+        try:
+            self.accounts = SharedAccounts(self.capture)
+            self.audit = AuditLog(self.data_dir / "audit", access.audit_max_mb * 1024**2)
+        except BaseException:
+            self.capture.close()
+            raise
         self.sessions = DuckDBReplay(self.capture)
         self.audio_handler = AudioHandler(self.capture.chunk_dir, is_deleted=self.capture.trace_deleted)
         self.recordings = LiveKitRecordingReceiver(
@@ -111,21 +121,21 @@ class UnifiedServer:
             maintenance=self.config.maintenance,
         )
         self._storage_ready = False
+        self._lifespan_state = "new"  # new, running, stopped
         self._cleanup_wake: asyncio.Event | None = None
         self._cleanup_pass: asyncio.Event | None = None
 
-        # Server instances
-        self.grpc_server = None
         self.http_server = None
         self.shutdown_event = asyncio.Event()
         self._is_shutting_down = False
         self._owns_signals = False
+        self._log_file = False
 
         # Create unified FastAPI app
         self.app = self._create_app()
 
-    def _export_traces(self, request):
-        response = self.capture.export_traces(request)
+    def _export_traces(self, request, deployment: str):
+        response = self.capture.export_traces(request, deployment)
         self.recordings.notify_trace_written()
         return response
 
@@ -136,8 +146,21 @@ class UnifiedServer:
 
     @asynccontextmanager
     async def _lifespan(self, app: FastAPI):
+        # One server owns one database connection and one cleanup worker, and
+        # closes the database when its lifespan ends.
+        if self._lifespan_state == "running":
+            raise RuntimeError("This Finchvox server is already running; give each ASGI server its own UnifiedServer.")
+        if self._lifespan_state == "stopped":
+            raise RuntimeError("This Finchvox server has stopped and closed its database; create a new UnifiedServer.")
+        self._lifespan_state = "running"
+        running = self.data_dir / RUNNING_FILE
         try:
             await self._prepare_storage()
+            # Lets a second `finchvox start` on this data folder say where this one is.
+            try:
+                running.write_text(json.dumps({"pid": os.getpid(), "origin": self.origin}), encoding="utf-8")
+            except OSError:
+                logger.warning(f"Could not write {running}; a second start will not show this server's address")
             async with self.recordings.lifespan(app):
                 stop_cleanup = asyncio.Event()
                 self._cleanup_wake = asyncio.Event()
@@ -151,8 +174,8 @@ class UnifiedServer:
                     await cleanup
                     self._cleanup_wake = self._cleanup_pass = None
         finally:
-            if self.grpc_server is not None:
-                await run_in_threadpool(self.grpc_server.stop(self.config.server.shutdown_grace_seconds).wait)
+            self._lifespan_state = "stopped"
+            running.unlink(missing_ok=True)
             self.capture.close()
 
     async def _retry_recording_cleanup(self, stop: asyncio.Event):
@@ -189,16 +212,21 @@ class UnifiedServer:
 
     def _create_app(self) -> FastAPI:
         """
-        Create unified FastAPI application with both collector and UI routes.
+        Create the FastAPI application with the /ingest upload routes and the UI routes.
 
         Returns:
             Configured FastAPI application
         """
         app = FastAPI(
             title="FinchVox Unified Server",
-            description="Combined collector and UI server for voice AI observability",
+            description="Finchvox upload endpoints and session replay UI for voice agents",
             version="0.1.0",
             lifespan=self._lifespan,
+            # The schema is served to signed-in browsers only (see SharedAccess).
+            # Swagger UI and ReDoc load their assets from a CDN, so they stay off.
+            docs_url=None,
+            redoc_url=None,
+            redirect_slashes=False,
         )
 
         # Register UI routes first (includes static file mounts)
@@ -207,68 +235,30 @@ class UnifiedServer:
             max_upload_bytes=self.max_upload_bytes,
             host=self.host,
             http_port=self.port,
-            grpc_port=self.grpc_port,
         )
         register_ui_routes(
             app, self.data_dir, self.max_upload_bytes, server_info, recordings=self.recordings,
             repository=self.sessions, delete_session=self._delete_session,
         )
         capture = self.capture
-
-        async def write_report(report, trace_id):
-            return await run_in_threadpool(capture.store_report, report, trace_id)
-
-        async def write_recording(trace_id, upload, extension, max_bytes):
-            async with stage_final_recording(capture.staging_dir, upload, extension, max_bytes) as (audio, size):
-                await run_in_threadpool(capture.store_recording, trace_id, audio)
-                return size
-
         register_analysis_routes(app, SQLAnalysisReader(capture))
-        register_livekit_artifact_routes(app, "/collector", write_report, write_recording, capture.store_environment)
-        register_audio_chunk_routes(app, self.audio_handler)
 
-        # LiveKit's own uploads, for agents pointed here with LIVEKIT_OBSERVABILITY_URL
-        register_observability_routes(
+        @app.get("/health")
+        async def health():
+            return {"status": "healthy", "service": "finchvox"}
+
+        register_shared_routes(app, self.accounts, self.audit, self.origin)
+        app.add_middleware(SharedAccess, accounts=self.accounts, audit=self.audit, origins=self.origins)
+        register_ingest_routes(
             app,
-            OtlpHttpReceiver(self._export_traces, capture.export_logs),
-            self.recordings,
+            otlp=OtlpHttpReceiver(self._export_traces, capture.export_logs),
+            recordings=self.recordings,
+            chunks=self.audio_handler,
+            store_environment=capture.store_environment,
+            store_recording=capture.store_recording,
+            staging_dir=capture.staging_dir,
         )
-
         return app
-
-    async def start_grpc(self):
-        """Start the gRPC server for OTLP trace collection."""
-        await self._prepare_storage()
-        if self._is_shutting_down:
-            return
-        # Create gRPC server with thread pool
-        self.grpc_server = grpc.server(
-            futures.ThreadPoolExecutor(max_workers=self.config.collector.max_workers)
-        )
-
-        # Register trace service
-        trace_servicer = TraceCollectorServicer(self._export_traces)
-        add_TraceServiceServicer_to_server(trace_servicer, self.grpc_server)
-
-        # Register logs service
-        log_servicer = LogCollectorServicer(self.capture.export_logs)
-        add_LogsServiceServicer_to_server(log_servicer, self.grpc_server)
-
-        # Bind gRPC to the same interface as the HTTP UI. Keeping the default
-        # on loopback matters because traces, transcripts, tool payloads, and
-        # audio can contain sensitive data. Use --host 0.0.0.0 explicitly when
-        # Finchvox must be reachable from another container or machine.
-        grpc_host = self.host
-        if ":" in grpc_host and not grpc_host.startswith("["):
-            grpc_host = f"[{grpc_host}]"
-        bind_address = f"{grpc_host}:{self.grpc_port}"
-        bound_port = self.grpc_server.add_insecure_port(bind_address)
-        if bound_port == 0:
-            raise RuntimeError(f"Failed to bind OTLP gRPC server to {bind_address}")
-        self.grpc_port = bound_port
-
-        # Start serving
-        self.grpc_server.start()
 
     async def start_http(self):
         """Start the HTTP server using uvicorn."""
@@ -279,8 +269,19 @@ class UnifiedServer:
             port=self.port,
             log_level="info",
             access_log=True,
+            # The exact scheme and Host are checked, so a proxy header must not
+            # be able to claim an origin the client did not use.
+            proxy_headers=False,
+            ssl_certfile=self.config.access.tls_certificate,
+            ssl_keyfile=self.config.access.tls_private_key,
             timeout_graceful_shutdown=self.config.server.shutdown_grace_seconds,
         )
+        # uvicorn.Config has just (re)configured its loggers, so add the filter after it.
+        access = logging.getLogger("uvicorn.access")
+        if not any(isinstance(item, RedactAccessLog) for item in access.filters):
+            access.addFilter(RedactAccessLog())
+        if self._log_file:
+            forward_uvicorn()
         server_type = _ManagedHTTPServer if self._owns_signals else uvicorn.Server
         self.http_server = server_type(config)
 
@@ -288,13 +289,16 @@ class UnifiedServer:
         await self.http_server.serve()
 
     async def start(self):
-        """Start both gRPC and HTTP servers concurrently."""
-        await self.start_grpc()
+        """Prepare storage, then serve HTTP until shutdown."""
+        await self._prepare_storage()
         if self._is_shutting_down:
             self.capture.close()
             return
 
         scheduler = AsyncIOScheduler()
+        scheduler.add_job(self.audit.prune, "interval", hours=1)
+        if self._log_file:
+            scheduler.add_job(prune_log_file, args=(self.data_dir,), trigger="interval", hours=1)
         scheduler.add_job(
             compress_pending_sessions,
             args=(self.capture.chunk_dir,),
@@ -308,34 +312,17 @@ class UnifiedServer:
         finally:
             scheduler.shutdown(wait=False)
 
-    async def stop(self, grace_period: int | None = None):
-        """
-        Gracefully stop both servers.
-
-        Args:
-            grace_period: Seconds to wait for in-flight requests to complete
-        """
+    async def stop(self):
+        """Ask the listener to finish in-flight requests and stop."""
         # Prevent multiple shutdown attempts
         if self._is_shutting_down:
             return
 
         self._is_shutting_down = True
-        if grace_period is None:
-            grace_period = self.config.server.shutdown_grace_seconds
-        logger.info(f"Shutting down servers (grace period: {grace_period}s)")
-
-        # Stop HTTP server
+        logger.info(f"Shutting down (grace period: {self.config.server.shutdown_grace_seconds}s)")
         if self.http_server:
-            logger.info("Stopping HTTP server...")
             self.http_server.should_exit = True
             await asyncio.sleep(0.1)  # Give it time to process shutdown
-
-        # Stop gRPC server
-        if self.grpc_server:
-            logger.info("Stopping gRPC server...")
-            self.grpc_server.stop(grace_period)
-
-        logger.info("Shutdown requested for both listeners")
 
     def run(self):
         """
@@ -346,6 +333,11 @@ class UnifiedServer:
         """
 
         deadline = None
+        # Only the command-line server keeps a log file: embedded and test
+        # servers, and agent processes that import finchvox, never write one.
+        if self.config.server.log_file:
+            open_log_file(self.data_dir)
+            self._log_file = True
 
         async def run_with_signals():
             loop = asyncio.get_running_loop()

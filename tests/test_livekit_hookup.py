@@ -1,16 +1,18 @@
-"""The two-line LiveKit hookup: init_livekit() plus on_session_end."""
+"""The two-line LiveKit hookup: finchvox.livekit.init() plus on_session_end."""
 
 import asyncio
+import json
 import sys
 from types import ModuleType
 from unittest.mock import Mock
 
 import pytest
+from aiohttp import web
 
-import finchvox
 import finchvox.livekit as livekit_helpers
+from finchvox.client import Connection
 
-TRACE_ID = "0123456789abcdef0123456789abcdef"
+TOKEN = "fvox_upload_test_token"
 
 
 class FakeJobContext:
@@ -32,14 +34,16 @@ class FakeJobContext:
 
 @pytest.fixture(autouse=True)
 def fresh_state(monkeypatch):
-    monkeypatch.setattr(finchvox, "_livekit_tracer_provider", None)
-    monkeypatch.setattr(finchvox, "_livekit_upload_endpoint", "http://localhost:3000")
+    monkeypatch.setattr(livekit_helpers, "_tracer_provider", None)
+    monkeypatch.setattr(livekit_helpers, "_connection", None)
+    monkeypatch.delenv("FINCHVOX_URL", raising=False)
+    monkeypatch.setenv("FINCHVOX_UPLOAD_TOKEN", TOKEN)
 
 
 @pytest.fixture
 def initialized(monkeypatch):
-    """Runs init_livekit with LiveKit and the exporters replaced by mocks."""
-    from opentelemetry.exporter.otlp.proto.grpc import trace_exporter
+    """Runs init() with LiveKit and the exporters replaced by mocks."""
+    from opentelemetry.exporter.otlp.proto.http import trace_exporter
     from opentelemetry.sdk import trace as sdk_trace
     from opentelemetry.sdk.trace import export
 
@@ -51,10 +55,11 @@ def initialized(monkeypatch):
     monkeypatch.setattr(sdk_trace, "TracerProvider", Mock(return_value=provider))
     monkeypatch.setattr(trace_exporter, "OTLPSpanExporter", Mock())
     monkeypatch.setattr(export, "BatchSpanProcessor", Mock())
-    monkeypatch.setattr(finchvox, "capture_environment", Mock())
+    monkeypatch.setattr(livekit_helpers, "capture_environment", Mock())
+    monkeypatch.setattr(Connection, "check_in_background", Mock())
 
     def init(**kwargs):
-        finchvox.init_livekit(capture_logs=False, **kwargs)
+        livekit_helpers.init(capture_logs=False, **kwargs)
         return provider
 
     return init
@@ -65,18 +70,17 @@ def uploads(monkeypatch):
     """Records upload_session_artifacts calls and the order of flushes and uploads."""
     calls = []
 
-    async def fake_upload(trace_id=None, *, report=None, audio_path=None, endpoint=None):
-        calls.append(("upload", {"report": report, "audio_path": audio_path, "endpoint": endpoint}))
-        return TRACE_ID
+    async def fake_upload(report, *, audio_path=None, url=None, token=None):
+        calls.append(("upload", {"report": report, "audio_path": audio_path, "url": url, "token": token}))
 
-    real_flush = finchvox.flush_livekit
+    real_flush = livekit_helpers.flush
 
     def recording_flush(*args, **kwargs):
         calls.append(("flush", None))
         return real_flush(*args, **kwargs)
 
     monkeypatch.setattr(livekit_helpers, "upload_session_artifacts", fake_upload)
-    monkeypatch.setattr(finchvox, "flush_livekit", recording_flush)
+    monkeypatch.setattr(livekit_helpers, "flush", recording_flush)
     return calls
 
 
@@ -84,7 +88,7 @@ class TestProviderMemory:
     def test_flush_without_arguments_flushes_the_initialized_provider(self, initialized):
         provider = initialized()
 
-        assert finchvox.flush_livekit() is True
+        assert livekit_helpers.flush() is True
         provider.force_flush.assert_called_once()
 
     def test_flush_with_an_explicit_provider_still_works(self, initialized):
@@ -92,11 +96,11 @@ class TestProviderMemory:
         other = Mock()
         other.force_flush.return_value = True
 
-        assert finchvox.flush_livekit(other) is True
+        assert livekit_helpers.flush(other) is True
         other.force_flush.assert_called_once()
 
     def test_flush_before_init_has_nothing_to_do(self):
-        assert finchvox.flush_livekit() is True
+        assert livekit_helpers.flush() is True
 
 
 class TestOnSessionEnd:
@@ -109,12 +113,35 @@ class TestOnSessionEnd:
         assert [step for step, _ in uploads] == ["flush", "upload"]
         assert uploads[1][1]["report"] == {"job_id": "AJ_7"}
 
-    def test_uploads_to_the_same_host_init_livekit_was_given(self, initialized, uploads):
-        initialized(endpoint="http://host.docker.internal:4317")
+    def test_uploads_with_the_url_and_credential_init_was_given(self, initialized):
+        received = []
 
-        asyncio.run(livekit_helpers.on_session_end(FakeJobContext()))
+        async def session_report(request):
+            form = await request.post()
+            received.append(
+                (
+                    request.headers.get("Authorization"),
+                    json.loads(form["report"].file.read()),
+                )
+            )
+            return web.json_response({"status": "accepted"}, status=202)
 
-        assert uploads[-1][1]["endpoint"] == "http://host.docker.internal:3000"
+        async def run():
+            app = web.Application()
+            app.router.add_post("/ingest/livekit/session-report", session_report)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]
+            try:
+                initialized(url=f"http://127.0.0.1:{port}", token="fvox_explicit")
+                return await livekit_helpers.finalize_session(FakeJobContext(report={"job_id": "AJ_9"}))
+            finally:
+                await runner.cleanup()
+
+        assert asyncio.run(run()) is True
+        assert received == [("Bearer fvox_explicit", {"job_id": "AJ_9"})]
 
     def test_registers_a_flush_for_spans_that_end_after_it(self, initialized, uploads):
         provider = initialized()
@@ -139,7 +166,7 @@ class TestOnSessionEnd:
 
         asyncio.run(livekit_helpers.on_session_end(FakeJobContext(report_error=error)))
 
-        assert [step for step, _ in uploads] == []
+        assert [step for step, _ in uploads if step == "upload"] == []
         assert "Finchvox" in caplog.text
 
     def test_upload_errors_never_reach_the_agent(self, initialized, monkeypatch, caplog):
@@ -154,66 +181,34 @@ class TestOnSessionEnd:
 
         assert "Finchvox is not running" in caplog.text
 
-    @pytest.mark.parametrize(
-        ("grpc_endpoint", "expected"),
-        [
-            ("http://localhost:4317", "http://localhost:3000"),
-            ("http://127.0.0.1:4391", "http://127.0.0.1:3000"),
-            ("finchvox:4317", "http://finchvox:3000"),
-            ("http://[::1]:4317", "http://[::1]:3000"),
-        ],
-    )
-    def test_upload_address_is_port_3000_on_the_same_host(
-        self, initialized, uploads, grpc_endpoint, expected
-    ):
-        initialized(endpoint=grpc_endpoint)
-
+    def test_works_even_without_init(self, uploads):
         asyncio.run(livekit_helpers.on_session_end(FakeJobContext()))
 
-        assert uploads[-1][1]["endpoint"] == expected
-
-    def test_explicit_http_endpoint_wins(self, initialized, uploads):
-        initialized(
-            endpoint="http://127.0.0.1:4391", http_endpoint="http://127.0.0.1:3991"
-        )
-
-        asyncio.run(livekit_helpers.on_session_end(FakeJobContext()))
-
-        assert uploads[-1][1]["endpoint"] == "http://127.0.0.1:3991"
-
-    def test_works_even_without_init_livekit(self, uploads):
-        asyncio.run(livekit_helpers.on_session_end(FakeJobContext()))
-
-        assert uploads[-1][1]["endpoint"] == "http://localhost:3000"
+        # No init(): the upload resolves FINCHVOX_URL and FINCHVOX_UPLOAD_TOKEN itself.
+        assert uploads[-1][1]["url"] is None
+        assert uploads[-1][1]["token"] is None
 
 
 class TestFinalizeSession:
     """For agents that already have their own on_session_end."""
 
-    def test_returns_the_trace_id(self, initialized, uploads):
+    def test_returns_true_when_finchvox_accepted_the_upload(self, initialized, uploads):
         initialized()
 
-        trace_id = asyncio.run(livekit_helpers.finalize_session(FakeJobContext()))
+        assert asyncio.run(livekit_helpers.finalize_session(FakeJobContext())) is True
 
-        assert trace_id == TRACE_ID
-
-    def test_returns_none_instead_of_raising(self, initialized, uploads):
+    def test_returns_false_instead_of_raising(self, initialized, uploads):
         initialized()
         ctx = FakeJobContext(report_error=RuntimeError("no AgentSession"))
 
-        assert asyncio.run(livekit_helpers.finalize_session(ctx)) is None
+        assert asyncio.run(livekit_helpers.finalize_session(ctx)) is False
 
-    def test_accepts_its_own_recording_and_endpoint(self, initialized, uploads):
+    def test_accepts_its_own_recording(self, initialized, uploads):
         initialized()
 
-        asyncio.run(
-            livekit_helpers.finalize_session(
-                FakeJobContext(), audio_path="call.ogg", endpoint="http://other:3000"
-            )
-        )
+        asyncio.run(livekit_helpers.finalize_session(FakeJobContext(), audio_path="call.ogg"))
 
         assert uploads[-1][1]["audio_path"] == "call.ogg"
-        assert uploads[-1][1]["endpoint"] == "http://other:3000"
 
 
 def test_livekit_accepts_on_session_end_as_its_callback():

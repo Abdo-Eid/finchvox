@@ -36,6 +36,8 @@ Start Finchvox in one terminal:
 finchvox start
 ```
 
+Open `http://127.0.0.1:3000`, create the first admin with the setup code Finchvox printed, and issue an upload credential under **Settings → Team → Manage team**. Add it to the bot's `.env` as `FINCHVOX_UPLOAD_TOKEN=<token>` (`FINCHVOX_URL` defaults to `http://127.0.0.1:3000`). The bot calls `finchvox.pipecat.init()` and adds `finchvox.pipecat.FinchvoxProcessor()` to its pipeline.
+
 Run the bot in another:
 
 ```bash
@@ -44,6 +46,6 @@ uv run bot.py
 
 ### 5. Inspect the replay
 
-Open `http://localhost:3000` to inspect captured sessions.
+Sign in at `http://127.0.0.1:3000` to inspect captured sessions.
 
 For LiveKit Agents, use [`../../livekit/README.md`](../../livekit/README.md) instead.

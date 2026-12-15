@@ -47,7 +47,6 @@
     --cyan: var(--accent-2);
     --cyan-soft: rgba(var(--accent-2-rgb), .11);
     --badge-ink: #78ded9;
-    --local-badge-ink: #6ddbd5;
     --event-ink: #7fded9;
     --event-icon-ink: #71d7d1;
     --handoff-ink: #78dfd8;
@@ -137,7 +136,6 @@
 
     --accent-2-rgb: 16, 185, 129;
     --badge-ink: #34d399;
-    --local-badge-ink: #34d399;
     --event-ink: #6ee7b7;
     --event-icon-ink: #34d399;
     --handoff-ink: #6ee7b7;
@@ -293,6 +291,9 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 1px solid 
 .session-event-row.event-error { color: #ff9aaa; border-color: rgba(255,99,120,.20); background: rgba(255,99,120,.07); }
 .session-event-row.event-error .event-icon { color: #ff8899; background: rgba(255,99,120,.11); }
 .session-event-row.event-handoff { color: var(--handoff-ink); background: rgba(var(--accent-2-rgb),.075); }
+/* The row at the time last clicked on the waveform (or reached with the keyboard). */
+.transcript-message.revealed, .session-event-row.revealed { border-color: rgba(var(--accent-rgb),.38); box-shadow: inset 2px 0 var(--accent); }
+.transcript-message.revealed { background: rgba(var(--accent-rgb),.06); }
 
 /* Trace */
 .trace-toolbar { height: 45px; padding: 0 18px; border-bottom: 1px solid var(--border-soft); display: flex; align-items: center; justify-content: space-between; }
@@ -302,6 +303,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 1px solid 
 .trace-header-row > * { padding: 0 14px; }
 .trace-data-row { min-height: 45px; border-bottom: 1px solid rgba(255,255,255,.045); transition: background .12s; }
 .trace-data-row:hover { background: rgba(255,255,255,.018); }
+.trace-data-row.revealed { background: rgba(var(--accent-rgb),.035); box-shadow: inset 2px 0 rgba(var(--accent-rgb),.55); }
 .trace-data-row.selected { background: rgba(var(--accent-rgb),.055); box-shadow: inset 2px 0 var(--accent); }
 .trace-data-row.trace-row-error { background-image: linear-gradient(90deg, rgba(255,99,120,.05), transparent 38%); }
 .trace-name-col { min-width: 0; border-right: 1px solid rgba(255,255,255,.045); }
@@ -335,7 +337,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 1px solid 
 .insights-log-table thead { position: sticky; top: 0; z-index: 2; background: var(--bg-panel); color: rgba(255,255,255,.24); text-transform: uppercase; letter-spacing: .07em; text-align: left; }
 .insights-log-table th { height: 33px; padding: 0 12px; border-bottom: 1px solid var(--border-soft); font-weight: 500; }
 .insights-log-table td { height: 36px; padding: 0 12px; border-bottom: 1px solid rgba(255,255,255,.035); cursor: pointer; }
-.insights-log-table tr:hover td { background: rgba(255,255,255,.018); }.insights-log-table tr.selected td { background: rgba(var(--accent-rgb),.055); }
+.insights-log-table tr:hover td { background: rgba(255,255,255,.018); }.insights-log-table tr.revealed td { background: rgba(var(--accent-rgb),.035); }.insights-log-table tr.revealed td:first-child { box-shadow: inset 2px 0 rgba(var(--accent-rgb),.55); }.insights-log-table tr.selected td { background: rgba(var(--accent-rgb),.055); }
 
 /* Metrics */
 .metric-card { border: 1px solid rgba(255,255,255,.075); border-radius: 7px; background: var(--bg-elevated); padding: 16px; min-width: 0; }
@@ -458,11 +460,6 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 1px solid 
 .sessions-brand-title { color: rgba(255,255,255,.82); font-weight: 600; font-size: calc(15px * var(--text-scale)); line-height: 1.2; }
 .sessions-brand-subtitle { color: rgba(255,255,255,.29); font-size: calc(12px * var(--text-scale)); margin-top: 2px; }
 .sessions-header-actions { display: flex; align-items: center; gap: 10px; }
-.local-only-badge {
-    display: inline-flex; align-items: center; height: 22px; padding: 0 7px; border-radius: 4px;
-    color: var(--local-badge-ink); border: 1px solid rgba(var(--accent-2-rgb),.22); background: rgba(var(--accent-2-rgb),.06);
-    font: 700 calc(11px * var(--text-scale)) ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .09em;
-}
 .sessions-button-active { color: var(--active-button-ink) !important; border-color: rgba(var(--accent-2-rgb),.26) !important; background: rgba(var(--accent-2-rgb),.07) !important; }
 .sessions-main { width: min(1480px, calc(100% - 48px)); margin: 0 auto; padding: 42px 0 72px; }
 .sessions-hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 36px; margin-bottom: 26px; }
@@ -496,7 +493,6 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 1px solid 
 .sessions-empty code { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; padding: 5px 8px; border-radius: 4px; background: var(--bg-elevated); border: 1px solid var(--border-soft); color: rgba(255,255,255,.36); font-size: calc(11px * var(--text-scale)); }
 .sessions-table-shell { border: 1px solid var(--border-soft); border-radius: 8px; overflow: hidden; background: var(--bg-panel); box-shadow: 0 16px 60px rgba(0,0,0,.14); }
 .sessions-table-caption { height: 46px; padding: 0 16px; display: flex; align-items: center; justify-content: space-between; gap: 20px; border-bottom: 1px solid var(--border-soft); color: rgba(255,255,255,.56); font-size: calc(13px * var(--text-scale)); font-weight: 600; }
-.sessions-data-dir { max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: rgba(255,255,255,.22); font: calc(13px * var(--text-scale)) ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 400; }
 .sessions-table-scroll { overflow: auto; }
 .sessions-table { width: 100%; min-width: 1080px; border-collapse: collapse; table-layout: fixed; }
 .sessions-table thead { background: var(--bg-elevated); }
@@ -525,7 +521,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 1px solid 
 .sessions-row:hover .sessions-open-arrow { color: rgba(255,255,255,.5) !important; }
 @media (max-width: 760px) {
     .sessions-main { width: min(100% - 28px, 1480px); padding-top: 28px; }
-    .sessions-header { padding: 0 14px; }.sessions-brand-subtitle,.local-only-badge { display: none; }
+    .sessions-header { padding: 0 14px; }.sessions-brand-subtitle { display: none; }
     .sessions-hero { align-items: flex-start; flex-direction: column; gap: 18px; }
     .sessions-stat-strip { width: 100%; }.sessions-stat-strip > div { min-width: 0; }
     .sessions-upload-card { align-items: stretch; flex-direction: column; }.sessions-upload-form { justify-content: flex-start; }

@@ -9,6 +9,7 @@ function settingsApp() {
         prefs: store.load(),
         server: null,
         serverError: null,
+        access: { operator: false },
         justSaved: false,
         savedTimer: null,
 
@@ -34,10 +35,11 @@ function settingsApp() {
         logLevels: store.LOG_LEVELS,
         slowRange: store.SLOW_REPLY_RANGE,
 
-        init() {
+        async init() {
             // Changes made in another tab arrive through preferences.js.
             window.addEventListener(store.CHANGE_EVENT, event => { this.prefs = event.detail; });
-            this.loadServer();
+            this.access = await loadFinchvoxAccess();
+            if (this.access.operator) this.loadServer();
         },
 
         update(changes) {
@@ -93,11 +95,6 @@ function settingsApp() {
         hostText() {
             const host = this.display(this.server?.host);
             return this.server?.in_container ? `${host} inside the container` : host;
-        },
-
-        grpcPortText() {
-            const port = this.display(this.server?.grpc_port);
-            return this.server?.in_container ? `${port} inside the container` : port;
         },
     };
 }

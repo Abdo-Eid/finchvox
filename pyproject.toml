@@ -6,9 +6,8 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12,<3.15"
 dependencies = [
-    "grpcio>=1.84.1,<2",
     "opentelemetry-proto>=1.45.1,<2",
-    "opentelemetry-exporter-otlp-proto-grpc>=1.45.1,<2",
+    "opentelemetry-exporter-otlp-proto-http>=1.45.1,<2",
     "opentelemetry-sdk>=1.45.1,<2",
     "opentelemetry-instrumentation-logging>=0.66b1,<0.67",
     "protobuf>=5.29.6,<7",
@@ -19,18 +18,24 @@ dependencies = [
     "python-multipart>=0.0.32,<0.1",
     "aiofiles>=25.1.0,<26",
     "aiohttp>=3.14.5,<4",
+    "pwdlib[argon2]>=0.3,<1",
     "apscheduler>=3.11.3,<4",
     "livekit-protocol>=1.1.28,<3",
     "duckdb>=2.0.1,<3",
     "obstore>=0.12.1",
     "pydantic>=2,<3",
     "pyyaml>=6.0.3,<7",
+    "jinja2>=3.1.6,<4",
 ]
 
 [project.scripts]
 finchvox = "finchvox.cli:main"
 
 [project.optional-dependencies]
+# `finchvox login` saves its timing credential in the OS credential store.
+cli = [
+    "keyring>=25.7,<26",
+]
 pipecat = [
     "pipecat-ai[cartesia,daily,deepgram,silero,tracing]>=1.14.0,<2",
     "aiortc>=1.15.0,<2",
@@ -42,6 +47,7 @@ dev = [
     "ruff>=0.17.2,<0.18",
     "twine>=7.0.0,<8",
     "httpx2>=2.16.0,<3",
+    "keyring>=25.7,<26",
 ]
 livekit = [
     "livekit-agents>=1.8.9,<2",

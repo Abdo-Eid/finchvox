@@ -25,6 +25,16 @@ def _create_wav_file(
         wf.writeframes(struct.pack(f"{len(samples)}h", *samples))
 
 
+@pytest.fixture(autouse=True)
+def listener_ports_are_free(monkeypatch):
+    """`finchvox start` checks its port before printing the banner. In-process tests
+    run it with a stand-in server, so the real port on this machine must not matter.
+    Tests of the check itself undo this with monkeypatch.undo() or their own patch."""
+    import finchvox.cli
+
+    monkeypatch.setattr(finchvox.cli, "_port_is_free", lambda host, port: True)
+
+
 @pytest.fixture
 def create_wav_file():
     return _create_wav_file

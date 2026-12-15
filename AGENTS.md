@@ -1,6 +1,6 @@
 # Working on Finchvox
 
-Instructions for AI coding agents (and humans) changing this repository. Finchvox is a local session replay for voice agents: a Python server (FastAPI plus an OTLP/gRPC collector) and a no-build-step web UI in `ui/`. Start with [README.md](README.md). See [Architecture](docs/ARCHITECTURE.md) for how a call gets from the agent to replay.
+Instructions for AI coding agents (and humans) changing this repository. Finchvox is a local session replay for voice agents: a Python server (FastAPI on one HTTP(S) listener, with uploads under `/ingest`) and a no-build-step web UI in `ui/`. Start with [README.md](README.md). See [Architecture](docs/ARCHITECTURE.md) for how a call gets from the agent to replay.
 
 ## How to work
 
@@ -37,10 +37,11 @@ Instructions for AI coding agents (and humans) changing this repository. Finchvo
 - Theme colours are CSS variables in `ui/css/app.css`; font sizes use `calc(<px> * var(--text-scale))`.
 - Icons come from `ui/images/icons.svg` (`<svg class="icon"><use href="/images/icons.svg#play"/></svg>`), not text symbols.
 - Text shown with `x-text` must be plain text, never HTML.
+- Account pages (sign-in, Team, connect, timing access) are Jinja2 templates in `src/finchvox/templates/` with autoescape on. Don't build HTML in Python strings.
 
 ## Privacy
 
-Sessions contain transcripts, tool payloads and audio. Never commit real session data: use synthetic sessions for tests, fixtures and screenshots. Finchvox has no login, so keep it bound to `127.0.0.1` and don't add writable settings endpoints without authentication.
+Sessions contain transcripts, tool payloads and audio. Never commit real session data: use synthetic sessions for tests, fixtures and screenshots. Accounts and permissions are always on; there is no login-free mode. Keep the listener bound to `127.0.0.1` by default; network access requires `access.origin` and HTTPS. Every exposed operation needs an explicit permission check, including writes and uploads (each upload needs a per-deployment upload credential).
 
 ## Docs
 

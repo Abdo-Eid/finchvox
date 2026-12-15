@@ -14,10 +14,13 @@ services:
     image: finchvox:local
     environment:
       - FINCHVOX_COLLECTOR__MAX_UPLOAD_MB
+      # The container binds 0.0.0.0; this is the address people open. It has to
+      # match the published port, because Finchvox answers only on its origin.
+      - FINCHVOX_ACCESS__ORIGIN=http://127.0.0.1:${FINCHVOX_HTTP_PORT:-3000}
     ports:
-      # 127.0.0.1 keeps these on this machine only: Finchvox has no login.
-      - "127.0.0.1:${FINCHVOX_HTTP_PORT:-3000}:3000"   # UI and HTTP uploads
-      - "127.0.0.1:${FINCHVOX_GRPC_PORT:-4317}:4317"   # traces and logs (OTLP/gRPC)
+      # 127.0.0.1 keeps the listener on this machine: plain HTTP must not reach
+      # the network. UI, timing API and uploads (/ingest) all use this port.
+      - "127.0.0.1:${FINCHVOX_HTTP_PORT:-3000}:3000"
     volumes:
       - finchvox-data:/data
     restart: unless-stopped

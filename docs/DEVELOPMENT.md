@@ -14,6 +14,8 @@ Install the LiveKit development path:
 uv sync --extra livekit --extra dev
 ```
 
+`finchvox login` and `finchvox logout` need the `cli` extra (`keyring`), which is already pulled in by the `dev` extra. Without it they stop with a clear error; read commands still work with `FINCHVOX_TIMING_TOKEN`.
+
 Install Pipecat support too when working on the original processor integration:
 
 ```bash
@@ -26,24 +28,20 @@ uv sync --extra livekit --extra pipecat --extra dev
 uv run finchvox start --data-dir ./.finchvox-data
 ```
 
-The default bind address is `127.0.0.1`. For a Docker/network integration test, opt in with `--host 0.0.0.0`.
+The default bind address is `127.0.0.1` over plain HTTP. A bind to any other address needs `access.origin` (and, unless that origin is loopback, HTTPS); see [accounts and HTTPS access](../docs-site/src/content/docs/reference/settings.md#accounts-and-https-access). For a Docker/network integration test, use a config file rather than `--host 0.0.0.0` alone.
 
-UI:
-
-```text
-http://localhost:3000
-```
-
-OTLP/gRPC:
+The first start prints a one-time first-admin setup code. Open the UI, create the first admin, and issue an upload credential for the agent you are testing:
 
 ```text
-localhost:4317
+http://127.0.0.1:3000
 ```
 
-For automatic restarts, use `watchfiles` as a standalone development tool. Finchvox installs plain Uvicorn, which doesn't require it. `uv run --with watchfiles` adds the tool for this command. Python changes under `src/` restart the server; UI changes only need a browser refresh. Other ports keep it out of the way of a Docker Finchvox on 3000/4317:
+The same listener serves uploads under `/ingest`. There is no gRPC port. With Finchvox stopped, `uv run finchvox accounts issue-uploader dev --data-dir ./.finchvox-data` prints copy-ready settings once the data directory exists.
+
+For automatic restarts, use `watchfiles` as a standalone development tool. Finchvox installs plain Uvicorn, which doesn't require it. `uv run --with watchfiles` adds the tool for this command. Python changes under `src/` restart the server; UI changes only need a browser refresh. Another port keeps it out of the way of a Docker Finchvox on 3000:
 
 ```bash
-uv run --with watchfiles watchfiles --filter python "finchvox start --port 3200 --grpc-port 4327 --data-dir .finchvox-data" src
+uv run --with watchfiles watchfiles --filter python "finchvox start --port 3200 --data-dir .finchvox-data" src
 ```
 
 ## Tests
@@ -153,20 +151,32 @@ Lock file check, which confirms `uv.lock` still matches `pyproject.toml`:
 uv lock --check
 ```
 
-## Manual OTLP smoke test
+## Manual upload smoke test
 
-With Finchvox running, `otel-cli` can send a trace without either voice framework:
+With Finchvox running and an upload credential issued, check the credential without either voice framework:
 
 ```bash
-otel-cli span \
-  --endpoint localhost:4317 \
-  --name agent_session \
-  --service livekit-smoke-test
+curl -H "Authorization: Bearer $FINCHVOX_UPLOAD_TOKEN" http://127.0.0.1:3000/ingest/v1/whoami
 ```
+
+It prints the deployment name. Any OpenTelemetry exporter that speaks OTLP/HTTP with protobuf can then send a trace: set `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:3000/ingest/otlp`, `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`, and `OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>`.
 
 For a realistic LiveKit session, follow the [runnable LiveKit example](../examples/livekit/README.md).
 
 The automated tests and smoke checks above use local fixtures and synthetic sessions. They do not exercise a real LiveKit room or the speech, LLM and TTS providers, which need credentials and network access. Before a release, run the example against your own LiveKit deployment as an end-to-end check.
+
+### Check account and upload access
+
+`tests/test_shared_access.py` checks invites, browser and timing revocation, exact routes, two uploaders with overlapping trace and job IDs, ZIP import, retry after deletion, and reset of restored credentials. It uses a synthetic HTTPS origin with FastAPI's test client.
+
+To exercise actual HTTPS and the SDK's trace, log, metrics, and multipart uploaders, run `tests/test_shared_sdk_tls.py` with `FINCHVOX_SHARED_SDK_TEST=1`, Docker, and ffmpeg. The test starts only temporary resources, uses a fresh CA and synthetic audio, and trusts the CA explicitly. For example, in PowerShell:
+
+```powershell
+$env:FINCHVOX_SHARED_SDK_TEST = '1'
+uv run --locked --extra livekit --extra dev pytest -q tests/test_shared_sdk_tls.py
+```
+
+Set `FINCHVOX_SHARED_SDK_PYTHON` to the worker's Python executable to check the worker's installed SDK instead of the Finchvox environment. Before rollout, repeat with a completed synthetic room call, a collector outage and recovery, and requests from the operator's and teammate's actual environments. Record what arrived and whether each capture, replay, and analysis path behaved as intended.
 
 ## Local analysis release checks
 
@@ -190,10 +200,18 @@ ui/sessions_list.html, ui/session_detail.html, ui/settings.html
 ui/css/app.css               themes, layout and the responsive breakpoints
 ui/css/local-utilities.css   the small set of utility classes the pages use
 ui/images/icons.svg          line icons, used as <svg><use href="/images/icons.svg#play"/></svg>
-ui/js/session_detail.js      the session page: player, timeline, trace tree, inspector
+ui/js/session_detail.js      the session page: loading, polling, keyboard, transcript feed
+ui/js/audio_player.js        its waveform, playback, timeline labels and hover marker
+ui/js/trace_view.js          its trace tree, span inspector and span formatting
 ui/js/conversation.js, logs_view.js, metrics_view.js, environment_view.js
 ui/js/sessions_list.js, preferences.js, settings.js, time-utils.js
+ui/js/sign-in.js, connect.js the account pages' scripts (copy buttons, confirmations)
+src/finchvox/templates/      the account pages (sign-in, setup, Team, connect, timing access)
 ```
+
+The session page is one Alpine component, `sessionDetailApp()`. Each `ui/js/*_view.js`, `audio_player.js` and `trace_view.js` file returns a "mixin", an object of state and methods that `session_detail.js` spreads into that component, so they share `this`. A new script must also be added to `session_detail.html` before `session_detail.js`, and to the Node tests in `scripts/` that load the page's sources.
+
+The account pages are Jinja2 templates rendered by `src/finchvox/shared_routes.py`, with autoescape on: write values as `{{ name }}` and never mark user input as safe. They load only scripts from this origin (the page's security policy blocks inline scripts), so behaviour goes in `ui/js/connect.js` or `ui/js/sign-in.js`.
 
 The important interaction invariant is **one shared session clock**. Audio, transcript rows, trace bars, log rows, error markers, tools, and handoffs should all seek/highlight against the same session-relative time.
 

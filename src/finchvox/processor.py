@@ -22,28 +22,26 @@ from pipecat.processors.frame_processor import (
     FrameProcessorSetup,
 )
 
-
-def _is_finchvox_initialized() -> bool:
-    import finchvox
-
-    return finchvox._initialized
+from finchvox.client import Connection
 
 
 class FinchvoxProcessor(FrameProcessor):
     """Pipecat processor that captures conversation audio and uploads it to Finchvox.
 
     Place this processor after ``transport.output()`` in your pipeline. It records
-    both user and bot audio in stereo WAV chunks and uploads them to the Finchvox
-    collector for playback and debugging in the web UI.
+    both user and bot audio as stereo WAV parts and uploads each one during the
+    call, so a crash keeps the audio already sent. When the pipeline ends it asks
+    Finchvox to finish the recording.
 
-    Requires ``finchvox.init()`` to be called before the pipeline starts and
-    ``enable_tracing=True`` on the ``PipelineWorker``.
+    Requires ``finchvox.pipecat.init()`` before the pipeline starts and
+    ``enable_tracing=True`` on the ``PipelineWorker``. It uses the same Finchvox
+    URL and upload credential as ``init()``.
 
     Example::
 
-        import finchvox
+        import finchvox.pipecat
 
-        finchvox.init(service_name="my-bot")
+        finchvox.pipecat.init(service_name="my-bot")
 
         pipeline = Pipeline([
             transport.input(),
@@ -51,31 +49,30 @@ class FinchvoxProcessor(FrameProcessor):
             llm,
             tts,
             transport.output(),
-            finchvox.FinchvoxProcessor(),
+            finchvox.pipecat.FinchvoxProcessor(),
         ])
     """
 
     def __init__(
         self,
-        endpoint: str = "http://localhost:3000",
         chunk_duration_seconds: int = 5,
         sample_rate: int = 16000,
     ):
         """Create a new FinchvoxProcessor.
 
         Args:
-            endpoint: URL of the Finchvox HTTP server.
-            chunk_duration_seconds: Duration of each audio chunk uploaded.
+            chunk_duration_seconds: Duration of each audio part uploaded.
             sample_rate: Audio sample rate in Hz.
         """
         super().__init__()
-        self._endpoint = endpoint
         self._chunk_duration = chunk_duration_seconds
         self._sample_rate = sample_rate
+        self._connection: Connection | None = None
+        self._recording_trace_id: str | None = None
 
         self._audio_buffer: AudioBufferProcessor | None = None
         self._disabled = False
-        self._collector_warning_shown = False
+        self._unreachable_warning_shown = False
         self._timing_events = []
         self._conversation_start_time: datetime | None = None
         self._chunk_counter = 0
@@ -128,10 +125,13 @@ class FinchvoxProcessor(FrameProcessor):
                 )
 
     async def _handle_start_frame(self, frame: StartFrame):
-        if not _is_finchvox_initialized():
+        import finchvox.pipecat
+
+        self._connection = finchvox.pipecat.connection()
+        if self._connection is None:
             logger.error(
-                "finchvox.init() was not called before pipeline started. "
-                "Call finchvox.init(service_name='your-app') early in your application."
+                "finchvox.pipecat.init() was not called before pipeline started. "
+                "Call finchvox.pipecat.init(service_name='your-app') early in your application."
             )
             self._disabled = True
             return
@@ -170,6 +170,10 @@ class FinchvoxProcessor(FrameProcessor):
 
             try:
                 trace_id = self._get_trace_id()
+                if trace_id is None:
+                    logger.warning("FinchvoxProcessor: no conversation trace yet; this audio part is not uploaded")
+                    return
+                self._recording_trace_id = trace_id
                 chunk_number = self._chunk_counter
                 self._chunk_counter += 1
 
@@ -212,7 +216,7 @@ class FinchvoxProcessor(FrameProcessor):
             except Exception as e:  # noqa: BLE001 - pipecat event handler: audio capture must never crash the user's pipeline
                 logger.exception(f"Failed to process audio chunk: {e}")
 
-    def _get_trace_id(self) -> str:
+    def _get_trace_id(self) -> str | None:
         try:
             conversation_context = self._get_conversation_context()
 
@@ -222,9 +226,9 @@ class FinchvoxProcessor(FrameProcessor):
                 if span_context.trace_id != 0:
                     return format(span_context.trace_id, "032x")
         except Exception as e:  # noqa: BLE001 - tracing-context lookup is best-effort and must never crash the user's pipeline
-            logger.debug(f"Could not resolve trace id, using 'no_trace': {e}")
+            logger.debug(f"Could not resolve trace id: {e}")
 
-        return "no_trace"
+        return None
 
     def _get_conversation_context(self):
         if self._tracing_context is not None:
@@ -238,9 +242,9 @@ class FinchvoxProcessor(FrameProcessor):
         audio_data: bytes,
         metadata: dict,
     ) -> bool:
+        connection = self._connection
         try:
-            url = f"{self._endpoint}/collector/audio/{trace_id}/chunk"
-
+            url = connection.call_url(trace_id, f"recording/parts/{chunk_number}")
             wav_buffer = io.BytesIO()
             with wave.open(wav_buffer, "wb") as wav_file:
                 wav_file.setnchannels(metadata["num_channels"])
@@ -267,12 +271,13 @@ class FinchvoxProcessor(FrameProcessor):
                     content_type="application/json",
                 )
 
-                async with session.post(
+                async with session.put(
                     url,
                     data=form,
+                    headers=connection.headers,
                     timeout=aiohttp.ClientTimeout(total=30),
                 ) as response:
-                    if response.status == 201:
+                    if response.status == 204:
                         return True
                     else:
                         error_text = await response.text()
@@ -283,15 +288,15 @@ class FinchvoxProcessor(FrameProcessor):
                         return False
 
         except aiohttp.ClientConnectorError:
-            if not self._collector_warning_shown:
+            if not self._unreachable_warning_shown:
                 logger.warning(
-                    f"Could not reach finchvox collector at {self._endpoint}. "
+                    f"Could not reach Finchvox at {connection.url}. "
                     "Is the finchvox server running? (uv run finchvox start)"
                 )
-                self._collector_warning_shown = True
+                self._unreachable_warning_shown = True
             return False
         except TimeoutError:
-            logger.error(f"Timeout uploading chunk {chunk_number} to endpoint")
+            logger.error(f"Timed out uploading audio part {chunk_number} to Finchvox")
             return False
         except (
             aiohttp.ClientError,
@@ -302,7 +307,7 @@ class FinchvoxProcessor(FrameProcessor):
             TypeError,
             ValueError,
         ) as e:
-            logger.exception(f"Error uploading chunk {chunk_number} to endpoint: {e}")
+            logger.exception(f"Error uploading audio part {chunk_number} to Finchvox: {e}")
             return False
 
     async def _handle_end_frame(self, frame: Frame):
@@ -314,6 +319,22 @@ class FinchvoxProcessor(FrameProcessor):
             f"FinchvoxProcessor: Stopped audio recording. Captured {self._chunk_counter} chunks "
             f"with {len(self._timing_events)} timing events"
         )
+        if self._recording_trace_id is not None:
+            await self._complete_recording(self._recording_trace_id)
+
+    async def _complete_recording(self, trace_id: str) -> None:
+        """Ask Finchvox to finish the recording now. A part that arrives later is still added."""
+        connection = self._connection
+        try:
+            async with aiohttp.ClientSession() as session, session.post(
+                connection.call_url(trace_id, "recording/complete"),
+                headers=connection.headers,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as response:
+                if response.status != 204:
+                    logger.warning(f"Finchvox did not finish the recording: HTTP {response.status}")
+        except (aiohttp.ClientError, TimeoutError, OSError) as error:
+            logger.warning(f"Could not finish the Finchvox recording: {error}")
 
     def add_timing_event(self, event_type: str, metadata: dict | None = None):
         event = {

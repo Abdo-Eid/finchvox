@@ -20,6 +20,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 from finchvox.collector.config import MAX_UNZIPPED_RATIO, UNZIPPED_TEXT_DIVISOR
 from finchvox.server import UnifiedServer
 from finchvox.session import Session
+from tests.auth_helpers import client_for
 from tests.file_session_fixtures import register_file_fixture_routes
 
 
@@ -486,7 +487,7 @@ def test_trace_ingest_waits_for_import_publication(tmp_path, monkeypatch):
     request.resource_spans.add().scope_spans.add().spans.add(
         trace_id=bytes.fromhex(trace_id), span_id=b"\x01" * 8, name="incoming",
     )
-    with TestClient(server.app) as client, ThreadPoolExecutor(max_workers=2) as pool:
+    with client_for(server) as client, ThreadPoolExecutor(max_workers=2) as pool:
         original = _session_entries(trace_id)
         original[f"{trace_id}/trace_{trace_id}.jsonl"] = b'{"name": "original"}'
         assert _post_zip(client, _zip_entries(original)).is_success

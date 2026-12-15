@@ -13,18 +13,29 @@ From your existing LiveKit Agents Python project:
 uv add "finchvox @ git+https://github.com/Abdo-Eid/finchvox.git@main"
 ```
 
-Use the Git URL. The Finchvox package on PyPI is the original project, not this fork. If you used the prebuilt Docker image for the server, the quickstart only publishes port `3000`. For these Python hooks, [publish port `4317` too](../../examples/docker/#connect-your-agent), or run Finchvox with the [source Compose setup](../../examples/docker/).
+Use the Git URL. The Finchvox package on PyPI is the original project, not this fork. Everything goes to the one HTTP port (`3000` by default), so the prebuilt Docker image needs no extra port.
+
+## Point the agent at Finchvox
+
+[Issue an upload credential](../../start/connect/#create-the-first-admin-and-a-key) for the agent's deployment, then set two environment variables in the agent's `.env`. The token below is invented:
+
+```dotenv
+FINCHVOX_URL=http://127.0.0.1:3000
+FINCHVOX_UPLOAD_TOKEN=k3J9xQ2mT7vB1nZ8aWc4RfUe6HyLd0SpGoXiA5tNjMs
+```
+
+`FINCHVOX_URL` defaults to `http://127.0.0.1:3000`. You can also pass `url=` and `token=` to `init()`. At startup the client checks the credential in the background and logs whether Finchvox accepted it, so a wrong token shows up before the first call.
 
 ## Add the two hooks
 
-Add `init_livekit()` before the session starts, and attach Finchvox's session-end callback to your existing handler:
+Add `finchvox.livekit.init()` before the session starts, and attach Finchvox's session-end callback to your existing handler:
 
 ```python
-import finchvox
+import finchvox.livekit
 from finchvox.livekit import on_session_end
 from livekit.agents import JobContext
 
-finchvox.init_livekit(service_name="library-assistant")
+finchvox.livekit.init(service_name="library-assistant")
 
 @server.rtc_session(on_session_end=on_session_end)
 async def entrypoint(ctx: JobContext):
@@ -32,7 +43,7 @@ async def entrypoint(ctx: JobContext):
     ...
 ```
 
-The first hook sends traces and Python logs to the collector on port `4317`. The second sends the session report and any available finished recording to the HTTP collector on port `3000`. A trace does not contain any audio on its own.
+The first hook sends traces and Python logs to Finchvox over OTLP/HTTP (`/ingest/otlp/v1/...`). The second sends the session report and any available finished recording to `/ingest/livekit/session-report`, where Finchvox keeps them until the job's traces arrive. A trace does not contain any audio on its own.
 
 ## Keep an existing session-end callback
 
@@ -46,7 +57,11 @@ async def on_session_end(ctx: JobContext) -> None:
     await finalize_session(ctx)
 ```
 
-Use `await finalize_session(ctx, audio_path="./recordings/call.ogg")` to attach your own finalized recording. If Finchvox runs on custom ports, pass `endpoint=` (gRPC) and `http_endpoint=` (HTTP) to `init_livekit()`.
+`finalize_session()` returns `True` when Finchvox accepted the upload and `False` otherwise; it never raises. Use `await finalize_session(ctx, audio_path="./recordings/call.ogg")` to attach your own finalized recording. If Finchvox runs elsewhere, set `FINCHVOX_URL` or pass `url=` to `init()`. To flush traces yourself, call `finchvox.livekit.flush()`.
+
+## Pipecat and other frameworks
+
+Pipecat uses `finchvox.pipecat.init(service_name, *, url=None, token=None, ...)` and `finchvox.pipecat.FinchvoxProcessor()`; see [Pipecat compatibility](../../reference/pipecat/). A framework with its own OpenTelemetry exporter needs no Finchvox package: set the three `OTEL_EXPORTER_OTLP_*` variables from [Connect a LiveKit agent](../../start/connect/#send-your-first-call).
 
 ## Record room audio
 
@@ -68,4 +83,4 @@ Keep your existing Cloud observability and recording settings, and leave `LIVEKI
 
 ## Decide what to capture
 
-Log capture and span content are on by default. Use `capture_logs=False` to turn off Finchvox's Python log export, or `allow_pii=False` to omit LiveKit conversation content from exported spans. That option does **not** redact logs, session reports, or recordings. You can also pass `metadata={"environment": "local"}` to `init_livekit()` to label the telemetry. See [Data and privacy](../../reference/data-and-privacy/) before using a real call, or look up the [session upload endpoints](../../reference/livekit-capture/#python-exporter-and-session-uploads).
+Log capture and span content are on by default. Use `capture_logs=False` to turn off Finchvox's Python log export, or `allow_pii=False` to omit LiveKit conversation content from exported spans. That option does **not** redact logs, session reports, or recordings. You can also pass `metadata={"environment": "local"}` to `finchvox.livekit.init()` to label the telemetry. See [Data and privacy](../../reference/data-and-privacy/) before using a real call, or look up the [session upload endpoints](../../reference/livekit-capture/#python-exporter-and-session-uploads).

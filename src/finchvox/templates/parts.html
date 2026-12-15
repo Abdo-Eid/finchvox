@@ -1,0 +1,21 @@
+{#- Small pieces shared by several account pages. -#}
+
+{% macro copy_line(line) -%}
+<div class="connect-line"><code>{{ line }}</code><button type="button" class="chrome-button" data-copy="{{ line }}" aria-label="Copy"><svg class="icon" aria-hidden="true"><use href="/images/icons.svg#copy"/></svg><span data-copy-label>Copy</span></button></div>
+{%- endmacro %}
+
+{#- An agent's upload settings: the most common one first, the others one click away. Shown once. -#}
+{% macro connection(settings) -%}
+<p>Shown once. Set this in your LiveKit worker's environment, then make a call:</p>
+{% for line in settings[0][1] %}{{ copy_line(line) }}{% endfor %}
+<details class="connect-more"><summary><svg class="icon" aria-hidden="true"><use href="/images/icons.svg#chevron-right"/></svg>Using Pipecat or another OpenTelemetry framework?</summary>
+{% for title, lines in settings[1:] %}<h3>{{ title }}</h3>{% for line in lines %}{{ copy_line(line) }}{% endfor %}{% endfor %}
+</details>
+{%- endmacro %}
+
+{#- One small form per listed row, so acting on someone never means typing their name. -#}
+{% macro row_action(name, action, label, confirm="") -%}
+<form method="post" action="/settings/team"><input type="hidden" name="username" value="{{ name }}"><button class="chrome-button{% if action in ('remove', 'revoke-uploader') %} chrome-button-danger{% endif %}" name="action" value="{{ action }}"{% if confirm %} data-confirm="{{ confirm }}"{% endif %}>{{ label }}</button></form>
+{%- endmacro %}
+
+{% macro error(text) %}<p class="account-error" role="alert">{{ text }}</p>{% endmacro %}

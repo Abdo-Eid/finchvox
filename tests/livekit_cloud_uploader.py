@@ -5,7 +5,14 @@ setup installs global OpenTelemetry providers, which must not leak into other
 tests. It follows a real job's order: spans and logs during the call, the
 recording upload at session end, then LiveKit's per-job flush.
 
-Args: job_id audio_path. Set LIVEKIT_OBSERVABILITY_URL in the environment.
+Nothing is patched. The SDK signs its own LiveKit JWT from LIVEKIT_API_KEY and
+LIVEKIT_API_SECRET and sends it as an Authorization header, which Finchvox
+cannot verify and ignores. The deployment's upload credential travels in the
+LIVEKIT_OBSERVABILITY_URL path instead, so paths, payloads, headers, and upload
+order are all the SDK's own.
+
+Args: job_id audio_path. Set LIVEKIT_OBSERVABILITY_URL (and the LiveKit API
+key and secret) in the environment.
 """
 
 import asyncio
@@ -20,11 +27,13 @@ from livekit.agents.job import _observability_url
 from livekit.agents.observability import Tagger
 from livekit.agents.telemetry import traces
 from livekit.agents.voice.report import SessionReport
+from opentelemetry import metrics
 
 job_id, audio_path = sys.argv[1], Path(sys.argv[2])
 url = _observability_url("ws://example.invalid")
 assert url is not None
 room_id = "RM_compat"
+
 
 traces._setup_cloud_tracer(room_id=room_id, job_id=job_id, observability_url=url)
 
@@ -34,6 +43,7 @@ with (
 ):
     logging.getLogger("compat-agent").warning("hello from the agent")
 logging.getLogger("compat-agent").warning("outside an active span")
+metrics.get_meter("finchvox-compat").create_counter("finchvox.compat.measurement").add(1)
 
 
 async def end_session() -> None:

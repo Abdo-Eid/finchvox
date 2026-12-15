@@ -7,7 +7,7 @@ Use the terminal console when you want a microphone test and replay without join
 
 ## Connect the agent
 
-Follow the [Python integration](../../guides/python-integration/) to configure `init_livekit()` and the session-end hook. Leave `LIVEKIT_OBSERVABILITY_URL` unset.
+Follow the [Python integration](../../guides/python-integration/) to configure `finchvox.livekit.init()`, the upload credential, and the session-end hook. Leave `LIVEKIT_OBSERVABILITY_URL` unset.
 
 ## Record and end the call
 

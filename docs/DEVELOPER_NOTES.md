@@ -1,18 +1,77 @@
 # Developer Notes
 
-Engineering findings worth keeping across changes. Use the [docs site](../docs-site/) for user guidance and [Architecture](ARCHITECTURE.md) for how Finchvox works today. A dated observation is evidence from that run, not a guarantee about other versions or deployments.
+Engineering findings worth keeping across changes. Use the [docs site](../docs-site/) for user guidance and [Architecture](ARCHITECTURE.md) for how Finchvox works today. Each test result applies to the setup and versions recorded for that run.
+
+## Accounts and onboarding
+
+Finchvox owns its accounts, so a team can run it without a company sign-in service or an authenticating proxy. The same account model and permission checks apply on a laptop and on a team server. Only the transport differs: loopback HTTP, or HTTPS for network access. A setup a developer rehearses alone is then the one the team uses. An earlier build kept loopback login-free and turned accounts on only with HTTPS. That made adding a password on the same laptop also require a certificate and a different upload setup, so it was dropped.
+
+The model is deliberately small: one instance is one team's workspace, every signed-in teammate sees every saved call, and permissions differ by action rather than by role. Browser replay, timing reads, uploads for each deployment, and operator maintenance use separate credentials. The [permission table](../docs-site/src/content/docs/reference/settings.md#accounts-and-https-access) lists the routes.
+
+Onboarding follows self-hosted tools that work without outbound email:
+
+- [Coolify](https://coolify.io/docs/start-with-self-hosted#2-access-the-dashboard) documents the risk of the first visitor claiming a fresh instance. Finchvox prints a one-time setup code on the server instead, and setup does not reopen once an admin exists.
+- Invites are copyable links, as in [Coolify's team members](https://coolify.io/docs/core/team/members/add-a-member). Pending invitations and active teammates are listed together, as in [Dokploy's user settings](https://docs.dokploy.com/docs/core/interface-overview#users).
+- Recovery is operator-assisted: a short-lived single-use reset link that revokes the account's sessions. A locked-out first admin is recovered with `finchvox accounts recover-admin` on the server. [Dokploy also recovers its admin](https://docs.dokploy.com/docs/core/reset-password) from the server.
+
+For comparison, [LiveKit Cloud Agent Insights](https://docs.livekit.io/testing/observability/insights/#permissions) grants access through project admins, and [Langfuse](https://langfuse.com/docs/administration/rbac) groups access by organization and project. They show collection-level access; they are not evidence that the first team needs finer controls. Password hashing uses [`pwdlib` with Argon2](https://fastapi.tiangolo.com/tutorial/security/oauth2-jwt/#install-pwdlib), which FastAPI recommends. [Better Auth](https://www.better-auth.com/docs/concepts/session-management) was considered and not chosen: it would manage more of the session lifecycle, but adds a JavaScript service and a separate auth datastore to a one-process Python server.
+
+### Starting twice
+
+Two things only one Finchvox can hold are the data folder (DuckDB locks `evidence.duckdb`) and the listener port. `finchvox start` checks them in that order after configuration and storage, and before printing the banner, so a server that can't listen never prints a setup code. The messages follow the Next.js dev server: say what is taken, by which process and at what address, and how to fix it, without a traceback. The holding process ID comes from DuckDB's lock error. The running server also writes `running.json` (process ID and origin) in its data folder, so a second start on another port can still name the first one's address. That file is read only after the lock error, so one left by a crash is never trusted alone.
+
+Unlike the Next.js dev server, Finchvox does not move to the next free port by itself. Agents send calls to an upload address that includes the port, and browser sign-in is tied to the origin, so a silent move would leave agents sending to nothing. The message suggests `--port` instead. In-process tests run `start` with a stand-in server, so `tests/conftest.py` treats ports as free; the port check has its own test with a real socket.
 
 ## Deferred features
 
-These are possible later additions, not approved work. The first shared deployment was scoped to one human group and one upload-only agent identity.
+These are possible later additions beyond one team on one instance.
 
 ### Roles
 
-Finchvox has no built-in roles. The proposed first shared deployment uses one internal group with the same read access. Add separate analyst and staff permissions when a workflow needs them. A replay link is a citation, not a permission.
+The operator and ordinary teammate have fixed permissions. Add configurable roles when teammates need different actions on the same data, such as allowing replay while reserving ZIP downloads for a smaller group.
+
+### Workspaces and membership
+
+One Finchvox instance serves as the team's workspace in the first multi-user deployment. An operator invites teammates or provisions their individual accounts. There is no public signup or separate organization to create. Signed-in teammates can see every call saved for replay on that instance, whether it came from a live upload or a ZIP import.
+
+Revisit separate workspaces when more than one team needs to use the same installation without sharing call data, whether Finchvox is hosted or self-hosted. An account identifies a person; workspace membership determines whose calls they can see. For example, Maya can have an account and still see no Acme calls until she accepts an invitation from an Acme admin. If that need arises, compare workspace isolation inside one instance with separate instances. Public signup is a separate choice: creating an account would not grant membership in an existing workspace.
 
 ### Time-based retention
 
 Deletion is manual today: no timer removes old calls. A retention rule, such as a fixed period for audio or traces, can be added later once an owner decides the period and its scope. Test any such rule against saved evidence, analysis rows, downloads, and backups together, not just the live archive.
+
+### Automatic backups
+
+Finchvox uses a [manual full-backup procedure](../docs-site/src/content/docs/reference/data-and-privacy.md#back-up-the-data-directory) today. It copies the database and its associated recordings together. The existing [session ZIP export](../docs-site/src/content/docs/reference/data-and-privacy.md#move-or-remove-a-session) downloads one call for transfer or replay.
+
+For future backup automation, **Back up now** and a scheduled run should trigger the same full-backup operation. It must create a consistent copy, report failures, and produce a backup an operator can restore. The destination is a storage choice, such as a filesystem or S3-compatible bucket; backup does not require another database. If a deployment needs later deletions to survive an older restore, decide how to recover those records independently of the older copy.
+
+### Session ZIP export from the CLI
+
+Today only a signed-in browser can download a session ZIP. The CLI signs in with a timing credential, which by design cannot read transcripts, tool payloads, or audio. Saving several calls, for example to keep good synthetic test calls, means opening each one and clicking **Download**, or stopping Finchvox and copying the whole data directory.
+
+Two ways to add it:
+
+- **Offline:** `finchvox sessions export <id>... --data-dir <dir> --output <folder>` while Finchvox is stopped, like `finchvox accounts`. Anyone who can read the data directory already has every call, so this needs no new permission. Start here.
+- **Online:** download from a running server. This needs a new credential scope that may read full call content, issued only to a signed-in person and audited as `zip_download` like the browser. A timing credential must keep its current limits.
+
+Either way, reuse the existing ZIP export so an exported call imports with **Import session** unchanged.
+
+### Audio clips for audio-capable models
+
+A model that listens to audio is most useful checking one moment against the transcript: what the caller said at 01:56 against the final speech-to-text for that turn. Finchvox serves only the whole stereo recording (`GET /api/sessions/{id}/audio`). Byte ranges exist, but in compressed audio such as Ogg a byte range doesn't select a time, so there is no way to ask for 01:56–02:01. Transcript turns are not joined to their window in recording time either. For the 15 December phone-number review, the clips and a transcript timed from the recording start were cut by hand. The deferred MCP design in the project plan noted the same gap ("bounded audio excerpts").
+
+Three additions, in order:
+
+1. **A clip route:** `GET /api/sessions/{id}/audio/clip?start=116.0&end=121.0&channel=caller|agent|both` returns a short WAV. The server decodes and cuts, so it works for every stored format; cap the length.
+2. **Recording times on transcript turns:** `audio_start` and `audio_end` in seconds from the recording start on each `/conversation` turn, so turn → clip is one step.
+3. **"Export for listening":** a session-page download with one caller clip per user turn and a transcript that points to each clip, for tools that only take uploaded files. Hosted chat apps can't reach `127.0.0.1`.
+
+Both routes follow the full recording's rule: a signed-in browser session, not a timing token. Letting scripts or assistants fetch audio is a separate permission decision.
+
+### Standalone analysis CLI
+
+Keep the CLI in the Finchvox package for the first shared deployment. Revisit a separate client install when someone needs to query a shared server without installing the server package. Browser-based CLI sign-in can work with the bundled client; it does not depend on splitting the package.
 
 ## Analyst access and evidence
 
@@ -20,15 +79,21 @@ Deletion is manual today: no timer removes old calls. A retention rule, such as 
 
 A pre-analysis baseline (`ddb6850`) found one slow session out of two measured, with one missing. It took seven reads, including one denied full-trace request. A later unpublished prototype used catalog examples to show when a single page was enough. It answered slow replies, failed tools, and service comparisons in three, two, and two tool calls respectively, including discovery. Its slow reply was 3,520 ms with 3,200 ms to first model output. Chrome opened the cited spans, including successive links in the same tab. The prototype's assistant adapter was removed. The supported interfaces are the [local HTTP API and CLI](../docs-site/src/content/docs/reference/analysis.md).
 
-**A small response reduces disclosure for that request, not permissions.** The local app serves sensitive reads, archive management, and ingestion. The first shared deployment calls for one human group, timing-only credentials for HTTP/CLI analysis, and a separate upload-only credential. An allowlist must distinguish the read-only `POST /api/v1/query` from upload routes; the older `/api/sessions` list also exposes the server's `data_dir`. Keep raw ports private: the gRPC listener is unencrypted and redirected uploads do not validate LiveKit's authorization header. Treat text from transcripts, logs, and tool results as evidence, not instructions for the analyst.
+**A smaller response does not restrict server access.** The local HTTP listener serves replay, analysis, archive management, and uploads. `POST /api/v1/query` reads saved evidence; a replay citation opens a separate browser route. The `/api/sessions` list also includes the server's `data_dir`. Historically the gRPC listener was unencrypted and redirected uploads were unauthenticated; both are gone ([why](#upload-transport-why-grpc-was-removed)), and every route now needs an account or credential. Treat text from transcripts, logs, and tool results as evidence, not instructions for the analyst.
 
 **Timing and attribution are different.** The selected-turn read follows recorded parent IDs, not overlapping timestamps. It reports up to 50 model, speech, and tool steps plus the full count. Timings are SDK measurements, not measurements of audible latency. Report-only tool events have generated IDs and aren't timed trace steps. Transcript-to-trace links are useful for navigation, but even a unique speaker/text match is different from a recorded parent relationship.
 
 **Test archive replacement against an already-populated index.** An import can succeed even when some fields cannot be projected into analysis. For example, importing a ZIP with a `null` span name used to leave the saved trace in place and take all analysis reads offline. The regression replaces an indexed archive with that input, checks that a healthy archive still answers queries, and restores the damaged archive without restarting. A separate case test uses the actual filesystem: two spellings can refer to one saved folder on Windows and to two different folders on Linux.
 
+### Choosing a client interface
+
+CLI packaging and Model Context Protocol (MCP) solve different setup problems. A thin CLI can spare a script or shell-capable assistant from installing server dependencies, while keeping query files and machine-readable results easy to rerun. A compatible MCP client can discover tools and their inputs without a Finchvox command or a custom connector on the user's machine. Both need a running server, a route to it, and appropriate credentials. The LiveKit voice agent still uploads through `/ingest`.
+
+Compare both paths on a concrete task: “Which calls had replies slower than three seconds after 8 p.m.?” Query timings, inspect the exact supporting step, and have someone open its citation in the browser. Record setup steps as well as the discovery and evidence measures above. The versioned `/api/v1` API is the client contract for analysis. A future adapter should reuse its query and access checks; browser replay and LiveKit uploads can keep their own routes. Test discovery and timing reads before adding resources, prompts, or inline playback. Where the assistant makes requests matters: a hosted client may need a different network route and may receive call evidence outside the deployment.
+
 ## API reference and response behavior
 
-The [generated OpenAPI reference](http://127.0.0.1:3000/openapi.json) lists the running app's routes. An earlier audit found incomplete field schemas on several JSON reads, JSON advertised for audio, ZIP and OTLP protobuf responses, and missing collector request-body or success-status declarations. The app currently declares API version `0.1.0`, while the package is `0.0.18`; don't use the API version to identify the installed release without verifying what it represents.
+The [generated OpenAPI reference](http://127.0.0.1:3000/openapi.json) lists the running app's routes. An earlier audit found incomplete field schemas on several JSON reads, JSON advertised for audio, ZIP and OTLP protobuf responses, and missing ingest request-body or success-status declarations. The schema is served to signed-in browsers at `/openapi.json`; Swagger and ReDoc are off because they load from a CDN. The app currently declares API version `0.1.0`, while the package is `0.0.18`; don't use the API version to identify the installed release without verifying what it represents.
 
 When an operation becomes a supported client contract, compare its generated description with an actual request and response. The versioned catalog, query, and span routes declare response types in FastAPI. Grouping reads, ingestion, and archive management in the reference can improve discovery without changing access.
 
@@ -37,18 +102,55 @@ Other behavior to account for when a client needs it: log reads return the earli
 ## Upload acknowledgments
 
 - Redirected recording `202 Accepted` means Finchvox saved the upload for later matching. It does not confirm attachment or return a receipt. Once a trace identifies the job, the replay can show a pending upload or a known attachment problem; an unavailable recording alone does not tell you what the agent sent.
-- Python auto-report `201 Created` includes the matched trace ID; `404` means no reliable match. A report sent with an explicit trace ID can be saved before the trace exists.
+- Python `POST /ingest/livekit/session-report` returns `202 Accepted` into the same pending queue as the SDK's upload, matched by LiveKit job ID once traces arrive. It takes no trace ID and has no `404` for an unmatched job (an earlier API returned `201` or `404`).
 - OpenTelemetry HTTP `200 OK` can still report rejected records. Check the response's partial-success information before treating the whole batch as stored.
+
+### HTTPS verification
+
+**Historical.** These runs used the upload relay described in the next section, which the path credential made unnecessary; the checks themselves still show what to repeat. On Windows, the [SDK check](DEVELOPMENT.md#check-account-and-upload-access) passed with LiveKit Agents **1.8.13**, **1.9.1**, and **1.9.2**, Caddy **2.11.9** in Docker, and a test CA trusted explicitly by the clients. It exercised all four requests: traces, logs, metrics, and report/recording. The saved evidence included the original synthetic Opus bytes, transcript, logs, and trace. A direct anonymous audio read was rejected. Repeat on SDK or relay upgrades because redirection is not a published third-party protocol.
+
+A separate scripted room job used the **1.9.2** environment and a local LiveKit Server **1.13.11** in Docker. It supplied synthetic audio without calling an external model. Finchvox replayed a decodable recording, transcript, trace, and log marker. When the relay could not reach Finchvox, the job ended and the relay reported the failure. After the relay recovered, the next job produced a complete replay. The exercise did not prove recovery of evidence from the missed call.
+
+Chrome opened and played a synthetic ZIP replay over HTTPS and displayed it at widths of 390, 768, and 1,440 pixels. The browser returned the CLI sign-in code to loopback, the bundled CLI used Windows Credential Manager, and CLI logout left the browser signed in. The browser used a temporary exception for the test certificate; the separate SDK check validated the test CA without an exception. A production voice model deployment and a separate staff workstation still need rollout verification.
+
+A manual local restore rehearsal made a full copy, deleted a synthetic call from the newer store, and applied the current deletion records to the older copy while both stores were offline. The deleted call stayed out of the restored trace, recording, and analysis reads; the other recording was served. Resetting restored access invalidated the old password, and a fresh operator recovery code allowed sign-in.
+
+### SDK redirection compatibility
+
+In LiveKit Agents for Python 1.9.1, `LIVEKIT_OBSERVABILITY_URL` changes the destination for the SDK's existing LiveKit uploaders. Traces and logs use the SDK's OpenTelemetry HTTP exporters. The session report and audio use a separate HTTP request that builds its own authorization header. Both paths send a LiveKit observability token, which Finchvox ignores. The SDK cannot send a Finchvox header, but it keeps the path of the base URL and appends `/observability/...`. So Finchvox takes the credential from the path (`LIVEKIT_OBSERVABILITY_URL=<origin>/ingest/livekit/<token>`): the [access middleware](../src/finchvox/shared_routes.py) removes it from the scope before routing and access logging, and the routes are in [`ingest_routes.py`](../src/finchvox/collector/ingest_routes.py). An earlier design put a relay (Caddy) in front of each worker to replace the SDK's authorization header; the path credential made that obsolete, so the relay mentions in the verification notes above are historical.
+
+LiveKit documents [custom trace exporters](https://docs.livekit.io/testing/observability/tracing/#other-backends) and [session report hooks](https://docs.livekit.io/testing/observability/data/#session-reports). Configuring an OpenTelemetry exporter to authenticate traces does not configure the SDK's recording request.
+
+The [SDK compatibility test](../tests/test_livekit_observability_url.py) exercises the real SDK uploaders on loopback. It establishes that the current payloads produce a complete replay, not that uploads are authenticated. The redirect setting and upload formats are not documented as a third-party ingestion contract. Recheck traces, logs, transcript, and playable audio on the deployed SDK before upgrading it.
+
+## Upload transport: why gRPC was removed
+
+Finchvox used to accept traces and logs on a second listener, OTLP over gRPC on port 4317, beside the HTTP listener. (OTLP is OpenTelemetry's format for sending traces, logs and metrics; gRPC and HTTP are two ways of carrying it.) In December 2026, while making accounts and permissions apply everywhere, we removed gRPC and moved every upload under `/ingest` on the one HTTP(S) listener.
+
+**What gRPC is good at, and why it did not help here.** gRPC runs over HTTP/2 and keeps one connection open for many small calls, which lowers per-request overhead and supports streaming. That matters for collectors receiving millions of spans a minute. It did not matter for Finchvox:
+
+- OTLP/HTTP carries the same binary protobuf message as OTLP/gRPC, so the payload size is nearly identical.
+- An OTLP export is one request and one response on either transport; Finchvox never used gRPC streaming.
+- A voice call produces a few thousand spans and log lines, exported in batches every few seconds.
+- The [OTLP exporter specification](https://opentelemetry.io/docs/specs/otel/protocol/exporter/) recommends `http/protobuf` as the default transport, and LiveKit's own uploader already used HTTP.
+
+**What it cost.** A second port to open, publish in Docker and document. Its own TLS setup: the listener used `add_insecure_port`, so with HTTPS configured for the UI the upload credential and call content still crossed the network in plain text on 4317. Its own credential check: a gRPC interceptor had to repeat the HTTP middleware's rules and could drift from them (it only handled unary calls). And some reverse proxies and tunnels handle gRPC poorly, which made "put Finchvox behind Caddy or a VPN" harder.
+
+**What replaced it.** The Python clients use the OpenTelemetry HTTP exporters (`finchvox.client.Connection.span_exporter` and `log_handler`) and send to `/ingest/otlp/v1/{traces,logs}`. Every upload now passes the same [`SharedAccess` permission check](../src/finchvox/shared_routes.py) and the same TLS settings, and the deployment always comes from the upload credential. See [ingest routes](../src/finchvox/collector/ingest_routes.py) for the full surface.
+
+**If it is ever needed again.** A transport should only deliver data to the existing internal writers (`DuckDBCapture.export_traces` and `export_logs`). gRPC could come back as one more way into `/ingest`, reusing the listener's certificate and the same credential check, if a client can only send gRPC or measured upload volume makes per-request overhead matter. Earlier measurements in this file that mention gRPC (shutdown timing, mixed load) describe the transport at that time and are kept as a baseline.
 
 ## LiveKit shutdown
 
 Measure from hang-up until the SDK finishes closing the job executor. On Windows with LiveKit Agents 1.8.13, `job exiting` was logged before shutdown callbacks ran. Use the executor pool's completion event in a version-specific test harness. Check Cloud artifacts separately: the job may have stopped before the artifacts are queryable.
 
-For a side-by-side outage check, run the same scripted call with Cloud only, with a healthy Finchvox copy, and with Finchvox ports refusing connections or accepting them without replying. Keep Cloud telemetry enabled and use the [Python integration](../docs-site/src/content/docs/guides/python-integration.md) to send a separate copy. Test HTTP alone and both HTTP and gRPC together. Check each enabled Cloud artifact (recording, transcript, logs, traces) for the expected synthetic evidence. The pilot targets were at most 10 seconds of added job closure time and all enabled Cloud artifacts available within five minutes. Set targets before repeating the check on a different deployment.
+For a side-by-side outage check, run the same scripted call with Cloud only, with a healthy Finchvox copy, and with Finchvox ports refusing connections or accepting them without replying. Keep Cloud telemetry enabled and use the [Python integration](../docs-site/src/content/docs/guides/python-integration.md) to send a separate copy. Test the HTTP listener alone. (The original check also covered the since-removed gRPC port; its numbers below are historical.) Check each enabled Cloud artifact (recording, transcript, logs, traces) for the expected synthetic evidence. The pilot targets were at most 10 seconds of added job closure time and all enabled Cloud artifacts available within five minutes. Set targets before repeating the check on a different deployment.
 
 A read timeout bounded the time spent waiting for an HTTP collector that accepted uploads without answering. The gRPC fix excluded the exporter's own diagnostics from its log stream and set a one-second deadline per trace or log batch. In the Windows retest with LiveKit Agents 1.8.13, Cloud-only job closure took 2.34 seconds and healthy dual capture took 2.44 seconds. Refusing both ports added 3.65 seconds; leaving both silent added 8.21 seconds. All enabled Cloud artifacts were visible within 69 seconds across those four calls. Per-batch limits do not guarantee a whole-job deadline with a large telemetry backlog.
 
-Inspect actual job and trace IDs before changing recording matching. In these SDK runs, `job_shutdown`, `session_close`, `session_end_upload`, and `room_disconnect` shared the call's `agent_session` trace. With the Python hook, `on_session_end` and `shutdown_callback` did too, and the Cloud and Finchvox trace IDs agreed. There was no separate cleanup trace to compete for a redirected recording. Preserve matching for valid partial traces.
+Inspect actual job and trace IDs before changing recording matching. In the 1.8 SDK runs, `job_shutdown`, `session_close`, `session_end_upload`, and `room_disconnect` shared the call's `agent_session` trace. With the Python hook, `on_session_end` and `shutdown_callback` did too, and the Cloud and Finchvox trace IDs agreed. There was no separate cleanup trace to compete for a redirected recording. Preserve matching for valid partial traces.
+
+In Agents 1.9 (seen with 1.9.2 in `lk agent console --record`, December 2026), `job_shutdown` starts from the job's entrypoint span context instead, so `job_shutdown`, `session_end_upload` and `room_disconnect` arrive in a second trace of about 60 ms that carries the same `lk.job_id`. The call catalog already linked it to the call by job ID, but the sessions list and replay worked per trace, so every call showed an empty session after it. Replay now treats a trace linked only by job ID as part of the conversation trace's call: the list hides it, the replay timeline and logs include it, and its own address opens the call. Session ZIPs keep the conversation trace alone, because import accepts one trace ID per archive.
 
 In the release checks, redirected capture worked in a self-hosted LiveKit room on Agents 1.8.9 and 1.8.13. The published-image check on 1.8.13 received a stereo Opus recording, transcript, spans, and logs from a synthetic call. The Python hook was checked on a room call recorded in both Finchvox and LiveKit Cloud and on a terminal microphone call without a room. Redirected capture was not tested in a Cloud room in that run. The [terminal example](../docs-site/src/content/docs/examples/terminal-recording.md) explains what each of `--record` and `record=True` does.
 
@@ -89,6 +191,12 @@ Say ten agents finish calls together. They send ten uploads to Finchvox; they do
 - **ClickHouse** becomes useful if multiple Finchvox processes need shared telemetry storage, or if sustained uploads and heavy analytics outgrow what one DuckDB process can handle.
 
 Revisit SQLite plus DuckDB only if measurements isolate a catalog bottleneck that a split could solve. Choose [recording storage](#recording-storage) separately from the database.
+
+### Process boundaries
+
+A container can run several processes. One Python process can also use multiple cores when native work such as DuckDB queries uses its own threads. An asynchronous interface doesn't make a large query cheap. Measure upload latency, replay responsiveness, and query time under mixed load before adding another process.
+
+Keep DuckDB owned by Finchvox. If an assistant adapter later needs its own process, have it call the scoped API rather than open the database file. A separate process can isolate adapter failures; forwarded queries still use Finchvox resources. Running both processes in one container also couples their resource limits and requires coordinating startup, health checks, and shutdown.
 
 ### Small transactions and analytics in one file
 
@@ -152,6 +260,8 @@ An in-process HTTP load run on Windows seeded 5,000 calls with 40 spans each, th
 The DuckDB-enabled Python suite for the HTTP trial passed (689 passed; optional Docker smoke skipped).
 
 ### Unified DuckDB capture trial
+
+**Historical for transport.** This trial and the cutover table below measured the gRPC listener, which has since been removed ([why](#upload-transport-why-grpc-was-removed)); use them as a baseline for the write path, not for upload transport.
 
 The [unified-server tests](../tests/test_duckdb_livekit.py) used real loopback gRPC and HTTP, including Finchvox's Python SDK exporters and the installed LiveKit SDK's redirected uploaders. The same call matched the file-backed baseline for transcript, logs, WAV bytes and range, analysis counts, and exact replay citations. A second job reused the room. Its log and redirected recording arrived first and attached only after the matching gRPC trace arrived. Resending the first job's evidence did not duplicate it or alter the second job.
 

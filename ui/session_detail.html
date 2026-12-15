@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Agent Insights - Finchvox</title>
     <script src="/js/preferences.js"></script>
+    <script src="/js/access.js"></script>
     <link rel="stylesheet" href="/css/local-utilities.css">
     <link rel="stylesheet" href="/css/app.css">
     <script defer src="/lib/alpine.min.js"></script>
@@ -53,7 +54,7 @@
                     <a :href="'/api/sessions/' + sessionId + '/download'" download class="chrome-button" title="Download session" aria-label="Download session">
                         <svg class="icon" aria-hidden="true"><use href="/images/icons.svg#download"/></svg>
                     </a>
-                    <button type="button" class="chrome-button chrome-button-danger" title="Delete session" aria-label="Delete session"
+                    <button x-cloak x-show="access.operator" type="button" class="chrome-button chrome-button-danger" title="Delete session" aria-label="Delete session"
                             aria-haspopup="dialog" @click="openDeleteDialog()" :disabled="deletingSession || !sessionId">
                         <svg class="icon" aria-hidden="true"><use href="/images/icons.svg#trash"/></svg>
                     </button>
@@ -153,10 +154,10 @@
 
                 <div class="space-y-1" x-show="!conversationLoading">
                     <template x-for="(item, index) in getTranscriptFeedItems()" :key="`${item.type}-${item.timestamp}-${index}`">
-                        <div>
+                        <div :data-feed-index="index">
                             <template x-if="item.type === 'event'">
                                 <button class="session-event-row w-full"
-                                        :class="`event-${item.event.kind}`"
+                                        :class="[`event-${item.event.kind}`, revealedFeedIndex === index ? 'revealed' : '']"
                                         @click="selectInsightEvent(item.event)"
                                         @mouseenter="showMarkerAtSpan(item.event.span)" @mouseleave="hideMarkerFromWaterfall()">
                                     <div class="event-icon">
@@ -172,7 +173,7 @@
 
                             <template x-if="item.type === 'message'">
                                 <button class="transcript-message w-full"
-                                        :class="item.message.role === 'user' ? 'transcript-user' : 'transcript-assistant'"
+                                        :class="[item.message.role === 'user' ? 'transcript-user' : 'transcript-assistant', revealedFeedIndex === index ? 'revealed' : '']"
                                         @click="selectConversationMessage(item.message)"
                                         @mouseenter="seekToMessage(item.message)" @mouseleave="hideConversationMarker()">
                                     <div class="message-avatar" :class="item.message.role === 'user' ? 'avatar-user' : 'avatar-agent'">
@@ -226,7 +227,7 @@
                     <div class="trace-duration-col">Duration</div>
                 </div>
                 <template x-for="span in waterfallSpans" :key="span.span_id_hex">
-                    <div class="trace-data-row" :class="[getTraceRowClass(span), selectedSpan?.span_id_hex === span.span_id_hex ? 'selected' : '']"
+                    <div class="trace-data-row" :class="[getTraceRowClass(span), selectedSpan?.span_id_hex === span.span_id_hex ? 'selected' : '', highlightedSpan?.span_id_hex === span.span_id_hex ? 'revealed' : '']"
                          :data-span-id="span.span_id_hex"
                          @mouseenter="highlightSpan(span)" @mouseleave="unhighlightSpan()">
                          <div class="trace-name-col trace-label-cell" :style="`padding-left:${14 + (span.depth || 0) * 18}px`">
@@ -287,7 +288,7 @@
                     <tbody>
                     <template x-for="(log, index) in getFilteredLogs()" :key="`${log.time_unix_nano}-${index}`">
                         <tr :data-log-index="index" @click="selectLog(log)" @mouseenter="highlightLog(log)" @mouseleave="unhighlightLog()"
-                            :class="selectedLog === log ? 'selected' : ''">
+                            :class="[selectedLog === log ? 'selected' : '', highlightedLog === log ? 'revealed' : '']">
                             <td class="font-mono text-white/35" x-text="formatLogRelativeTime(log.time_unix_nano)"></td>
                             <td class="font-mono" :class="getLogLevelClass(log.severity_text)" x-text="log.severity_text || 'INFO'"></td>
                             <td class="font-mono text-white/38 truncate log-logger-col" x-text="getLogLogger(log)"></td>
@@ -478,6 +479,8 @@
 <script src="/js/conversation.js"></script>
 <script src="/js/metrics_view.js"></script>
 <script src="/js/environment_view.js"></script>
+<script src="/js/audio_player.js"></script>
+<script src="/js/trace_view.js"></script>
 <script src="/js/session_detail.js"></script>
 </body>
 </html>

@@ -6,15 +6,16 @@ import time
 import zipfile
 
 import pytest
-from fastapi.testclient import TestClient
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
 
 from finchvox.adapters import LiveKitAdapter
 from finchvox.analysis_records import build_analysis_records
+from finchvox.call_catalog import deployment_storage_id
 from finchvox.metrics import Metrics
 from finchvox.server import UnifiedServer
+from tests.auth_helpers import client_for
 
 ORIGIN = 1_790_000_000_000_000_000
 PREFIX = "/api/v1"
@@ -153,16 +154,23 @@ def query_api(client, dataset, **kwargs):
     return result.json()
 
 
-def upload_trace(client, session_id, *spans):
+def upload_trace(client, session_id, *spans, report=None):
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as buffer:
         buffer.writestr(f"{session_id}/trace_{session_id}.jsonl",
                         "".join(f"{json.dumps(row)}\n" for row in spans))
+        if report is not None:
+            buffer.writestr(f"{session_id}/livekit_report.json", json.dumps(report))
     return client.post("/api/sessions/upload", files={"file": ("session.zip", archive.getvalue())})
 
 
+def analysis_client(tmp_path):
+    """Signed in for replay, with a timing credential for the analysis API."""
+    return client_for(UnifiedServer(data_dir=tmp_path), credential="timing")
+
+
 def test_malformed_archive_cannot_replace_committed_evidence(tmp_path):
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+    with analysis_client(tmp_path) as client:
         assert ready_catalog(client)
         assert upload_trace(client, "healthy", span("agent_session", "root")).is_success
         assert upload_trace(client, "replaced", span("agent_session", "root")).is_success
@@ -179,12 +187,13 @@ def test_report_targets_exact_trace_even_if_an_alias_differs_only_in_case(tmp_pa
     turn = span("agent_turn", "reply", 1, "root", [
         ("lk.pii.response.text", {"string_value": "Synthetic reply"}),
     ])
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+    with analysis_client(tmp_path) as client:
         assert upload_trace(client, upper, span("agent_session", "root"), turn).is_success
         assert upload_trace(client, lower, span("agent_session", "root"), turn).is_success
         initial = ready_catalog(client)["index"]["revision"]
-        response = client.post(f"/collector/livekit/{lower}/report", json=report_reply(1.5))
-        assert response.status_code == 201
+        # A replacement archive adds the report to the lower-case call only.
+        response = upload_trace(client, lower, span("agent_session", "root"), turn, report=report_reply(1.5))
+        assert response.status_code == 200
         ready_catalog(client, lambda status: status["revision"] != initial)
         current = query_api(client, "sessions")
         assert current["total_count"] == 2
@@ -223,7 +232,7 @@ def test_discover_search_count_compare_and_open_evidence(tmp_path):
         span("function_tool", "retry", 13, "root"),
     ]
 
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+    with analysis_client(tmp_path) as client:
         assert upload_trace(client, "demo-a", *first).is_success
         assert upload_trace(client, "demo-b", span("agent_session", "root", 2, service="support"),
                             span("agent_turn", "reply", 14, "root", [("lk.e2e_latency", {"double_value": 0.0})],
@@ -284,7 +293,7 @@ def test_replay_and_analysis_use_the_same_span_timing_and_emitting_service(tmp_p
     ], service="voice-agent", version="2.1")
     tool = span("function_tool", "tool", 6, "turn", service="booking", version="8.1")
     tool["start_time_unix_nano"] = "0"
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+    with analysis_client(tmp_path) as client:
         assert upload_trace(client, "mixed", model, span("agent_session", "root", service="voice-agent",
                                                        version="2.1"), turn, tool).is_success
         ready_catalog(client)
@@ -312,7 +321,7 @@ def test_replay_and_analysis_use_the_same_span_timing_and_emitting_service(tmp_p
 
 
 def test_query_window_is_exact_and_cursor_is_bound_to_query_and_revision(tmp_path):
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+    with analysis_client(tmp_path) as client:
         assert upload_trace(client, "older", span("agent_session", "one", 1)).is_success
         assert upload_trace(client, "newer", span("agent_session", "two", 2)).is_success
         ready_catalog(client)
@@ -345,25 +354,30 @@ def test_query_window_is_exact_and_cursor_is_bound_to_query_and_revision(tmp_pat
 
 
 def test_index_tracks_ingest_late_report_zip_replacement_and_deletion(tmp_path):
-    session_id = "ab" * 16
+    trace_id = "ab" * 16
+    job_id = "AJ_index_synthetic"
+    session_id = deployment_storage_id("upload:test-worker", trace_id)
     request = ExportTraceServiceRequest()
     resource = request.resource_spans.add()
     scope = resource.scope_spans.add()
     scope.scope.name = "livekit-agents"
-    scope.spans.add(
-        name="agent_session", trace_id=bytes.fromhex(session_id), span_id=b"\x01" * 8,
+    root = scope.spans.add(
+        name="agent_session", trace_id=bytes.fromhex(trace_id), span_id=b"\x01" * 8,
         start_time_unix_nano=ORIGIN, end_time_unix_nano=ORIGIN + 1,
     )
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+    root.attributes.add(key="job_id").value.string_value = job_id
+    with analysis_client(tmp_path) as client:
         initial = ready_catalog(client)
         for _ in range(2):
-            upload = client.post("/observability/traces/otlp/v0", content=request.SerializeToString())
+            upload = client.post("/ingest/otlp/v1/traces", content=request.SerializeToString(), headers=client.upload)
             assert upload.status_code == 200
         ready_catalog(client, lambda status: status["revision"] != initial["index"]["revision"])
         current = query_api(client, "spans")
         assert current["total_count"] == 1
-        report = client.post(f"/collector/livekit/{session_id}/report", json=report_reply(1.5))
-        assert report.status_code == 201
+        report = client.post("/ingest/livekit/session-report", headers=client.upload, files={
+            "report": ("report.json", json.dumps({**report_reply(1.5), "job_id": job_id}), "application/json"),
+        })
+        assert report.status_code == 202
         ready_catalog(client, lambda status: status["revision"] != current["index"]["revision"])
         current = query_api(client, "replies")
         assert current["rows"][0]["reply_latency_ms"] == 1500
@@ -372,7 +386,7 @@ def test_index_tracks_ingest_late_report_zip_replacement_and_deletion(tmp_path):
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w") as buffer:
             buffer.writestr(f"{session_id}/trace_{session_id}.jsonl",
-                            json.dumps(span("agent_session", "replacement")))
+                            json.dumps({**span("agent_session", "replacement"), "trace_id_hex": trace_id}))
         assert client.post("/api/sessions/upload", files={"file": ("replacement.zip", archive.getvalue())}).status_code == 200
         ready_catalog(client, lambda status: status["revision"] != current["index"]["revision"])
         current = query_api(client, "spans")
@@ -390,13 +404,13 @@ def test_startup_does_not_scan_old_archives_and_timestamps_remain_optional(tmp_p
     untimed = span("agent_session", "root")
     del untimed["start_time_unix_nano"]
 
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+    with analysis_client(tmp_path) as client:
         assert client.get("/api/sessions").json()["total_count"] == 0
         assert upload_trace(client, "untimed", untimed).is_success
         status = ready_catalog(client)["index"]
         assert status["sessions_without_start_time"] == 1
         assert status["spans_without_start_time"] == 1
         assert query_api(client, "sessions")["total_count"] == 0
-    with TestClient(UnifiedServer(data_dir=tmp_path).app) as client:
+    with analysis_client(tmp_path) as client:
         assert client.get("/api/sessions/untimed/trace").status_code == 200
         assert original.read_bytes() == contents

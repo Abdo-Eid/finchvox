@@ -1,12 +1,14 @@
-import finchvox
+import finchvox.livekit
 from dotenv import load_dotenv
 from finchvox.livekit import on_session_end
 from livekit.agents import Agent, AgentServer, AgentSession, JobContext, inference
 
 load_dotenv()
 
-# Finchvox line 1: send traces and logs to the local Finchvox server.
-finchvox.init_livekit(
+# Finchvox line 1: send traces and logs to Finchvox. Reads FINCHVOX_URL and
+# FINCHVOX_UPLOAD_TOKEN (Finchvox: Settings -> Team). Setting
+# LIVEKIT_OBSERVABILITY_URL instead needs no Finchvox code at all.
+finchvox.livekit.init(
     service_name="livekit-agent",
     metadata={"agent.version": "1.0.0"},
     allow_pii=True,  # Local replay: transcript/tool/response content is visible.

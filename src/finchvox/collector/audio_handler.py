@@ -15,11 +15,13 @@ from typing import Protocol
 from loguru import logger
 from starlette.concurrency import run_in_threadpool
 
+from finchvox.audio_compressor import AudioCompressor
 from finchvox.audio_utils import find_finalized_audio
 from finchvox.collector.config import (
     get_session_audio_dir,
 )
 from finchvox.livekit_report import load_livekit_report, timestamp_to_unix_nano
+from finchvox.recording_store import recording_namespace
 from finchvox.session_lock import session_write_lock
 
 
@@ -126,13 +128,8 @@ class AudioHandler:
         self, trace_id: str, chunk_number: int, audio_data: bytes, metadata: dict
     ) -> Path | None:
         try:
-            # Validate trace_id format
-            if not self._is_valid_trace_id(trace_id):
-                logger.error(f"Invalid trace_id format: {trace_id}")
-                return None
-
-            # Create trace-specific audio directory
-            trace_audio_dir = get_session_audio_dir(self.data_dir, trace_id)
+            # Replay reads chunks from the same namespace as the stored trace ID.
+            trace_audio_dir = self.get_session_audio_dir(trace_id)
 
             # Generate filenames with zero-padded chunk number
             audio_file = trace_audio_dir / f"chunk_{chunk_number:04d}.wav"
@@ -168,47 +165,10 @@ class AudioHandler:
             )
             return None
 
-    def _is_valid_trace_id(self, trace_id: str) -> bool:
-        """
-        Validate trace_id format.
-
-        Args:
-            trace_id: Trace ID to validate
-
-        Returns:
-            True if valid (32 hex chars), False otherwise
-        """
-        if len(trace_id) != 32:
-            return False
-        try:
-            int(trace_id, 16)  # Validate it's hexadecimal
-            return True
-        except ValueError:
-            return False
-
     def get_session_audio_dir(self, trace_id: str) -> Path:
-        """
-        Get directory path for a trace's audio files.
+        """The chunk directory for a stored (deployment-scoped) trace ID."""
+        return get_session_audio_dir(self.data_dir, recording_namespace(trace_id))
 
-        Args:
-            trace_id: OpenTelemetry trace ID
-
-        Returns:
-            Path to trace-specific audio directory
-        """
-        return get_session_audio_dir(self.data_dir, trace_id)
-
-    def list_chunks(self, trace_id: str) -> list[Path]:
-        """
-        List all audio chunks for a trace.
-
-        Args:
-            trace_id: OpenTelemetry trace ID
-
-        Returns:
-            Sorted list of audio file paths for the trace
-        """
-        trace_dir = self.get_session_audio_dir(trace_id)
-        if not trace_dir.exists():
-            return []
-        return sorted(trace_dir.glob("chunk_*.wav"))
+    def complete(self, trace_id: str) -> bool:
+        """Compress the finished chunks now instead of waiting for the idle check."""
+        return AudioCompressor(self.data_dir).compress(recording_namespace(trace_id))

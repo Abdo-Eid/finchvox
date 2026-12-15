@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Settings - Finchvox</title>
     <script src="/js/preferences.js"></script>
+    <script src="/js/access.js"></script>
     <link rel="stylesheet" href="/css/app.css">
     <script defer src="/lib/alpine.min.js"></script>
 </head>
@@ -148,24 +149,32 @@
             </div>
         </section>
 
-        <section class="settings-card" aria-labelledby="server-title">
+        <section class="settings-card" aria-labelledby="team-title">
+            <h2 id="team-title">Team</h2>
+            <a x-show="access.operator" href="/settings/connect" class="chrome-button">Connect an agent</a>
+            <a x-show="access.operator" href="/settings/team" class="chrome-button">Manage team</a>
+            <a href="/settings/timing" class="chrome-button">Script timing access</a>
+            <form method="post" action="/auth/sign-out">
+                <button type="submit" class="chrome-button">Sign out</button>
+            </form>
+        </section>
+
+        <section x-cloak x-show="access.operator" class="settings-card" aria-labelledby="server-title">
             <h2 id="server-title">Server</h2>
             <p class="settings-note">
                 Set when Finchvox starts, with command-line flags or <code>compose.yaml</code>, so they can't be changed here.
-                Finchvox has no login, so letting any page change them would let other websites change them too.
             </p>
             <div x-show="serverError" class="settings-note settings-error" x-text="serverError"></div>
             <p x-show="server?.in_container" class="settings-note">
-                Finchvox is running in a container, so its ports may be published on different ones on this machine
-                (<code>FINCHVOX_HTTP_PORT</code> and <code>FINCHVOX_GRPC_PORT</code> in <code>compose.yaml</code>).
-                The UI port below is the one this page was opened on. By default, <code>compose.yaml</code> makes
+                Finchvox is running in a container, so its port may be published as a different one on this machine
+                (<code>FINCHVOX_HTTP_PORT</code> in <code>compose.yaml</code>).
+                The port below is the one this page was opened on. By default, <code>compose.yaml</code> makes
                 Finchvox reachable from this machine only.
             </p>
             <dl class="server-grid" x-show="server">
                 <div><dt>Version</dt><dd x-text="server?.version"></dd></div>
                 <div><dt>Data folder</dt><dd x-text="server?.data_dir"></dd></div>
-                <div><dt>UI and uploads port</dt><dd x-text="httpPortText()"></dd></div>
-                <div><dt>Traces and logs port</dt><dd x-text="grpcPortText()"></dd></div>
+                <div><dt>Port (UI and uploads)</dt><dd x-text="httpPortText()"></dd></div>
                 <div><dt>Listening on</dt><dd x-text="hostText()"></dd></div>
                 <div><dt>Upload limit</dt><dd x-text="server ? `${server.max_upload_mb} MB` : ''"></dd></div>
             </dl>

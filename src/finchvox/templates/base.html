@@ -1,0 +1,24 @@
+{#- Account pages in the app's own chrome: header, hero, and one card.
+    Pages for signed-in people are wider and link back to Sessions and Settings.
+    Every value is escaped automatically (autoescape is on). -#}
+<!doctype html>
+<html lang="en" data-theme="dark"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title }} – Finchvox</title><script src="/js/preferences.js"></script>
+<link rel="stylesheet" href="/css/app.css"><link rel="stylesheet" href="/css/shared-access.css">
+<script defer src="{{ script }}"></script></head>
+<body class="sessions-body shared-access">
+<header class="sessions-header"><a href="/" class="sessions-brand">
+<img src="/images/finchvox-logo.png" alt="Finchvox" class="sessions-logo"><div>
+<div class="sessions-brand-title">Finchvox</div><div class="sessions-brand-subtitle">Local agent observability</div>
+</div></a><div class="sessions-header-actions">
+{%- if signed_in %}
+<a href="/" class="chrome-button"><svg class="icon" aria-hidden="true"><use href="/images/icons.svg#arrow-left"/></svg><span>Sessions</span></a>
+<a href="/settings" class="chrome-button" aria-label="Settings"><svg class="icon" aria-hidden="true"><use href="/images/icons.svg#settings"/></svg></a>
+{%- endif -%}
+</div></header>
+<main class="account-main{% if signed_in %} account-main-wide{% endif %}"><section class="sessions-hero"><div>
+<div class="sessions-eyebrow">{{ eyebrow | upper }}</div><h1>{{ title }}</h1>{% block intro %}{% endblock %}
+</div></section><div class="settings-card account-card">
+{% block body %}{% endblock %}
+</div></main></body></html>

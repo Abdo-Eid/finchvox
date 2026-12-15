@@ -321,6 +321,14 @@ class Session:
 
         return sorted(logs, key=order)
 
+    def replay_spans(self) -> list[dict]:
+        """Spans for the replay timeline, including traces linked to this call."""
+        return self.get_spans()
+
+    def replay_logs(self) -> list[dict]:
+        """Logs for the replay, including traces linked to this call."""
+        return self.get_logs()
+
     def get_exceptions(self) -> list[dict]:
         if not self.exceptions_file.exists():
             return []

@@ -25,6 +25,7 @@ from livekit.protocol.metrics import MetricsRecordingHeader
 from loguru import logger
 from starlette.concurrency import run_in_threadpool
 
+from finchvox.call_catalog import deployment_storage_id
 from finchvox.config import MaintenanceSettings
 from finchvox.session_lock import session_write_lock
 
@@ -107,7 +108,7 @@ def pending_recording_key(job_id: str) -> str:
 async def _read_limited(upload: UploadFile, limit: int, name: str) -> bytes:
     data = await upload.read(limit + 1)
     if len(data) > limit:
-        raise RecordingUploadError(f"{name} is larger than {limit} bytes")
+        raise RecordingTooLargeError(f"{name} is larger than {limit} bytes")
     return data
 
 
@@ -116,9 +117,9 @@ class LiveKitRecordingReceiver:
 
     def __init__(
         self, data_dir: Path, *,
-        resolve_trace: Callable[[dict], str | None],
-        publish_upload: Callable[[Path, str, dict], None],
-        deleted_job: Callable[[str], bool],
+        resolve_trace: Callable[[dict, str], str | None],
+        publish_upload: Callable[[Path, str, dict, str], None],
+        deleted_job: Callable[[str, str], bool],
         maintenance: MaintenanceSettings,
     ):
         self._resolve_trace = resolve_trace
@@ -156,11 +157,11 @@ class LiveKitRecordingReceiver:
             self._worker_failed = True
             logger.opt(exception=error).error("LiveKit upload matching stopped")
 
-    def audio_attachment_status(self, spans: list[dict]) -> str | None:
+    def audio_attachment_status(self, spans: list[dict], deployment: str) -> str | None:
         job_ids = {job_id for span in spans if (job_id := livekit_job_id(span))}
         if len(job_ids) != 1:
             return None
-        key = pending_recording_key(job_ids.pop())
+        key = pending_recording_key(deployment_storage_id(deployment, job_ids.pop()))
         if not any((self.pending_dir / key).glob("audio.*")):
             return None
         if self._worker_failed:
@@ -170,7 +171,7 @@ class LiveKitRecordingReceiver:
         return "pending"
 
     def notify_trace_written(self) -> None:
-        """Wake attachment from either HTTP or gRPC's writer thread."""
+        """Wake attachment from the thread that wrote the trace."""
         if (loop := self._loop) is not None:
             with suppress(RuntimeError):  # The server loop may already be closing.
                 loop.call_soon_threadsafe(self._wake.set)
@@ -180,30 +181,43 @@ class LiveKitRecordingReceiver:
         header: UploadFile,
         chat_history: UploadFile | None,
         audio: UploadFile | None,
+        deployment: str,
     ) -> None:
-        """Return once the upload is saved, not when its trace is available."""
-        extension = ".ogg"
-        if audio is not None:
-            extension = Path(audio.filename or "recording.ogg").suffix.lower() or ".ogg"
-            if extension not in ALLOWED_FINAL_AUDIO_FORMATS:
-                raise UnsupportedRecordingFormat(f"Unsupported recording format: {extension}")
-
+        """LiveKit SDK upload: rebuild the report, then queue it like any other."""
         header_bytes = await _read_limited(header, MAX_JSON_BODY_BYTES, "header")
         chat_bytes = (
             await _read_limited(chat_history, MAX_JSON_BODY_BYTES, "chat_history")
             if chat_history is not None
             else None
         )
-        report = report_from_upload(header_bytes, chat_bytes)
+        await self.receive_report(report_from_upload(header_bytes, chat_bytes), audio, deployment)
+
+    async def receive_json_report(
+        self, report: UploadFile, audio: UploadFile | None, deployment: str,
+    ) -> None:
+        """Python integration upload: the SessionReport as JSON and its recording."""
+        try:
+            parsed = json.loads(await _read_limited(report, MAX_JSON_BODY_BYTES, "report"))
+        except (ValueError, RecursionError) as error:
+            raise RecordingUploadError("report is not valid JSON") from error
+        await self.receive_report(_checked_report(parsed), audio, deployment)
+
+    async def receive_report(self, report: dict, audio: UploadFile | None, deployment: str) -> None:
+        """Return once the upload is saved, not when its trace is available."""
+        extension = ".ogg"
+        if audio is not None:
+            extension = Path(audio.filename or "recording.ogg").suffix.lower() or ".ogg"
+            if extension not in ALLOWED_FINAL_AUDIO_FORMATS:
+                raise UnsupportedRecordingFormat(f"Unsupported recording format: {extension}")
         try:
             report_bytes = json.dumps(
                 report, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
             ).encode()
         except (ValueError, RecursionError) as error:
             raise RecordingUploadError("SessionReport cannot be saved as UTF-8 JSON") from error
-        if await run_in_threadpool(self._deleted_job, report["job_id"]):
+        if await run_in_threadpool(self._deleted_job, report["job_id"], deployment):
             raise RecordingUploadError("Recording belongs to a deleted call")
-        key = pending_recording_key(report["job_id"])
+        key = pending_recording_key(deployment_storage_id(deployment, report["job_id"]))
         async with self._enqueue_lock:
             await run_in_threadpool(self.pending_dir.mkdir, parents=True, exist_ok=True)
             destination = self.pending_dir / key
@@ -216,16 +230,17 @@ class LiveKitRecordingReceiver:
                 await run_in_threadpool(
                     (staging / "livekit_report.json").write_bytes, report_bytes,
                 )
+                await run_in_threadpool((staging / "deployment").write_text, deployment, encoding="utf-8")
                 if audio is not None:
                     await self._stage_audio(staging / f"audio{extension}", audio)
-                await run_in_threadpool(self._publish_pending, staging, destination, report["job_id"])
+                await run_in_threadpool(self._publish_pending, staging, destination, report["job_id"], deployment)
             finally:
                 await run_in_threadpool(shutil.rmtree, staging, ignore_errors=True)
         self._wake.set()
 
-    def _publish_pending(self, staging: Path, destination: Path, job_id: str) -> None:
+    def _publish_pending(self, staging: Path, destination: Path, job_id: str, deployment: str) -> None:
         with session_write_lock(destination):
-            if self._deleted_job(job_id):
+            if self._deleted_job(job_id, deployment):
                 raise RecordingUploadError("Recording belongs to a deleted call")
             if destination.exists():
                 if not self._same_upload(staging, destination):
@@ -296,6 +311,15 @@ class LiveKitRecordingReceiver:
                 pass
 
     async def _attach(self, path: Path) -> None:
+        deployment_file = path / "deployment"
+        if not deployment_file.is_file():
+            # Every upload records its deployment. A pending folder without one was
+            # written before uploads required a credential and can never be
+            # attributed to a call.
+            if time.time() - path.stat().st_mtime >= self.maintenance.pending_upload_max_age_seconds:
+                await run_in_threadpool(self._remove_pending, path)
+            return
+        deployment = await run_in_threadpool(deployment_file.read_text, encoding="utf-8")
         report_file = path / "livekit_report.json"
         # A missing report means attachment finished before the previous process
         # could remove the spool directory.
@@ -310,11 +334,11 @@ class LiveKitRecordingReceiver:
             await run_in_threadpool(self._remove_pending, path)
             self._failed_attachments.discard(path.name)
             return
-        if await run_in_threadpool(self._deleted_job, report["job_id"]):
+        if await run_in_threadpool(self._deleted_job, report["job_id"], deployment):
             await run_in_threadpool(self._remove_pending, path)
             self._failed_attachments.discard(path.name)
             return
-        trace_id = await run_in_threadpool(self._resolve_trace, report)
+        trace_id = await run_in_threadpool(self._resolve_trace, report, deployment)
         if not trace_id:
             if time.time() - path.stat().st_mtime >= self.maintenance.pending_upload_max_age_seconds:
                 logger.warning(
@@ -323,7 +347,7 @@ class LiveKitRecordingReceiver:
                 await run_in_threadpool(self._remove_pending, path)
                 self._failed_attachments.discard(path.name)
             return
-        await run_in_threadpool(self._publish, path, trace_id, report)
+        await run_in_threadpool(self._publish, path, trace_id, report, deployment)
         self._failed_attachments.discard(path.name)
         logger.info(f"Attached LiveKit recording to trace {trace_id[:8]}...")
         await run_in_threadpool(self._remove_pending, path)

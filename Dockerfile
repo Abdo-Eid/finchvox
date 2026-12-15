@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# The Finchvox server: UI, HTTP uploads and the OTLP/gRPC collector.
+# The Finchvox server: UI, timing API and uploads (/ingest) on one port.
 # Usually started with `docker compose up -d`; see docs-site/src/content/docs/examples/docker.md.
 
 ARG PYTHON_VERSION=3.13
@@ -53,15 +53,16 @@ COPY --from=builder --chown=finchvox:finchvox /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     FINCHVOX_SERVER__HOST=0.0.0.0 \
-    FINCHVOX_SERVER__DATA_DIR=/data
+    FINCHVOX_SERVER__DATA_DIR=/data \
+    FINCHVOX_ACCESS__ORIGIN=http://127.0.0.1:3000
 
 USER finchvox
 WORKDIR /data
-EXPOSE 3000 4317
+EXPOSE 3000
 
 # The slim image has no curl, so the check uses Python.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/collector/health', timeout=4)"]
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health', timeout=4)"]
 
 # Started directly, not through `uv run`, so `docker stop` reaches the
 # server's own shutdown handler. The bind address lets traffic in from outside

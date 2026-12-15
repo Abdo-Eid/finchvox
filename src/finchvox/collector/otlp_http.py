@@ -2,7 +2,7 @@
 
 LiveKit Agents uploads its observability data this way when
 ``LIVEKIT_OBSERVABILITY_URL`` points at Finchvox. Spans and logs are stored exactly
-as if they had arrived over gRPC; metrics are not stored.
+through the same writers as every other upload; metrics are not stored.
 """
 
 import zlib
@@ -76,25 +76,25 @@ def _parse(message_type, data: bytes):
 
 
 class OtlpHttpReceiver:
-    """Stores OTLP/HTTP exports with the same writers the gRPC collector uses."""
+    """Decodes OTLP/HTTP exports and hands them to the capture writers."""
 
     def __init__(
         self,
-        export_traces: Callable[[ExportTraceServiceRequest], ExportTraceServiceResponse],
-        export_logs: Callable[[ExportLogsServiceRequest], ExportLogsServiceResponse],
+        export_traces: Callable[[ExportTraceServiceRequest, str], ExportTraceServiceResponse],
+        export_logs: Callable[[ExportLogsServiceRequest, str], ExportLogsServiceResponse],
     ):
         self.export_traces = export_traces
         self.export_logs = export_logs
 
-    def receive_traces(self, body: bytes, content_encoding: str | None) -> bytes:
+    def receive_traces(self, body: bytes, content_encoding: str | None, deployment: str) -> bytes:
         request = _parse(ExportTraceServiceRequest, unpack_body(body, content_encoding))
-        return self.export_traces(request).SerializeToString()
+        return self.export_traces(request, deployment).SerializeToString()
 
-    def receive_logs(self, body: bytes, content_encoding: str | None) -> bytes:
+    def receive_logs(self, body: bytes, content_encoding: str | None, deployment: str) -> bytes:
         request = _parse(ExportLogsServiceRequest, unpack_body(body, content_encoding))
-        return self.export_logs(request).SerializeToString()
+        return self.export_logs(request, deployment).SerializeToString()
 
-    def receive_metrics(self, body: bytes, content_encoding: str | None) -> bytes:
+    def receive_metrics(self, body: bytes, content_encoding: str | None, deployment: str) -> bytes:
         request = _parse(ExportMetricsServiceRequest, unpack_body(body, content_encoding))
         rejected = sum(
             len(getattr(metric, data).data_points)

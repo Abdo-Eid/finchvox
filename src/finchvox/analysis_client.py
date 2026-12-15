@@ -1,11 +1,12 @@
 """HTTP client for the local analysis CLI."""
 
-from ipaddress import ip_address
+import ssl
 from urllib.parse import quote, urlsplit
 
 import aiohttp
 
 from finchvox.analysis_types import API_PREFIX
+from finchvox.config import is_loopback_host
 from finchvox.session import SAFE_SESSION_ID
 
 DEFAULT_ANALYSIS_URL = "http://127.0.0.1:3000"
@@ -21,33 +22,30 @@ class AnalysisClientError(Exception):
         return {"status": self.status, "detail": self.detail}
 
 
-def _loopback(host: str | None) -> bool:
-    if host == "localhost":
-        return True
-    try:
-        return ip_address(host or "").is_loopback
-    except ValueError:
-        return False
-
-
 class AnalysisClient:
-    def __init__(self, url: str):
+    def __init__(self, url: str, *, token: str | None = None, ca_file: str | None = None):
         parts = urlsplit(url)
         if (
-            parts.scheme not in ("http", "https") or not _loopback(parts.hostname)
+            parts.scheme not in ("http", "https") or not parts.hostname
+            or (parts.scheme == "http" and not is_loopback_host(parts.hostname))
             or parts.path not in ("", "/") or parts.query or parts.fragment or parts.username is not None
+            or any(char.isspace() or char in "\\@?#" for char in url)
         ):
-            raise ValueError("Use a loopback Finchvox origin, such as http://127.0.0.1:3000.")
-        self._url = url.rstrip("/") + API_PREFIX
+            raise ValueError("Use a Finchvox HTTPS origin, or a loopback HTTP origin.")
+        self.origin = url.rstrip("/")
+        self.ca_file = ca_file
+        self._headers = {"Authorization": f"Bearer {token}"} if token is not None else {}
+        self._ssl = ssl.create_default_context(cafile=ca_file) if ca_file else True
 
-    async def _request(self, path: str, *, body=None, params=None) -> dict:
+    async def _request(self, path: str, *, body=None, params=None, prefix=API_PREFIX) -> dict:
         method = "GET" if body is None else "POST"
         status = None
         try:
             async with (
                 aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as http,
                 http.request(
-                    method, self._url + path, json=body, params=params, allow_redirects=False,
+                    method, self.origin + prefix + path, json=body, params=params, allow_redirects=False,
+                    headers=self._headers, ssl=self._ssl,
                 ) as response,
             ):
                 status = response.status
@@ -83,3 +81,10 @@ class AnalysisClient:
         if not isinstance(span_id, str) or not span_id or span_id in (".", "..") or "/" in span_id:
             raise AnalysisClientError(422, "Invalid span ID.")
         return await self._request(f"{self._session_path(session_id)}/spans/{quote(span_id, safe='')}")
+
+    async def exchange_cli_code(self, code: str, verifier: str) -> str:
+        payload = await self._request("/auth/cli/exchange", body={"code": code, "verifier": verifier}, prefix="")
+        return payload["token"]
+
+    async def revoke_cli_token(self) -> None:
+        await self._request("/auth/cli/logout", body={}, prefix="")

@@ -15,29 +15,24 @@ cd finchvox
 docker compose up -d --build
 ```
 
-Open [localhost:3000](http://localhost:3000). The container publishes the dashboard and HTTP collector on `3000` and the gRPC collector for Python integrations on `4317`. Both are reachable only from the machine running Docker by default.
+Open the one-time setup link printed in `docker compose logs finchvox` and create the first admin. The container publishes one port, `3000`, for the dashboard, the analysis API and all uploads (`/ingest`). It is reachable only from the machine running Docker by default. The health check is `GET /health`.
 
 Use `docker compose logs -f` to read server logs and `docker compose restart` to restart it. If you change Finchvox code or UI files in your checkout, rerun `docker compose up -d --build`: the container serves the copy built into the image.
 
 ## Connect your agent
 
-With the default HTTP port, the address depends on where the agent runs:
+The voice agent needs to reach Finchvox's address and hold an [upload credential](../../start/connect/#create-the-first-admin-and-a-key). On a hosted worker, `127.0.0.1` refers to the worker's own environment, not your laptop.
 
-```text
-Agent on the host         --> localhost:3000
-Agent on the same network --> finchvox:3000
-```
+Finchvox answers only on its configured origin. With the Compose default, that origin is `http://127.0.0.1:3000`, and Finchvox rejects a request that arrives under another name or scheme with `400`. The consequence depends on where the agent runs:
 
-| Where the agent runs | Upload URL for room calls | Python integration gRPC endpoint |
-| --- | --- | --- |
-| On the host running Compose | `http://localhost:3000` | `http://localhost:4317` |
-| In a container on the same Compose network | `http://finchvox:3000` | `http://finchvox:4317` |
+| Where the agent runs | What to use |
+| --- | --- |
+| On the host running Compose | `http://127.0.0.1:3000` as `FINCHVOX_URL` or in `LIVEKIT_OBSERVABILITY_URL=http://127.0.0.1:3000/ingest/livekit/<token>`. |
+| In another container or on another machine | Network access. Give Finchvox an HTTPS origin: mount a certificate and key, set `FINCHVOX_ACCESS__ORIGIN` to the address the agent uses, and make the agent trust the certificate's authority. A plain-HTTP origin must be loopback, so `http://finchvox:3000` and `host.docker.internal` are not accepted. See [accounts and HTTPS access](../../reference/settings/#accounts-and-https-access). |
 
-Set the upload URL using [`LIVEKIT_OBSERVABILITY_URL`](../../start/connect/) **or** pass the gRPC endpoint to [`init_livekit()`](../../guides/python-integration/). In the Python path, set `http_endpoint=` as well when the HTTP port is not `3000`. Don't use both integrations at once.
+Set the address with [`LIVEKIT_OBSERVABILITY_URL`](../../start/connect/) **or** the [Python integration's](../../guides/python-integration/) `FINCHVOX_URL` and `FINCHVOX_UPLOAD_TOKEN`. Don't use both integrations at once.
 
-If you started the prebuilt image with `docker run` and use Python hooks from the host, recreate the container with `-p 127.0.0.1:4317:4317` in addition to its existing port and volume flags. Reuse the named volume to keep your sessions.
-
-If the agent is in a different container, `localhost` refers to that container. Put both services on the same Docker network so the agent can use the Finchvox service name. When Finchvox instead runs directly on the host, Docker Desktop provides `host.docker.internal`; on Linux use an explicit host-gateway mapping. The host listener must be reachable from the container. Don't expose an unauthenticated collector to an untrusted network just to make this work.
+If you started the prebuilt image with `docker run`, no extra port is needed: `-p 127.0.0.1:3000:3000` carries uploads too.
 
 ## Change ports or back up sessions
 
@@ -47,11 +42,10 @@ Put these values in the `.env` next to `compose.yaml`:
 
 | Setting | Default | What it changes |
 |---|---|---|
-| `FINCHVOX_HTTP_PORT` | `3000` | Host port for the dashboard and HTTP uploads. |
-| `FINCHVOX_GRPC_PORT` | `4317` | Host port for Python trace and log export. |
+| `FINCHVOX_HTTP_PORT` | `3000` | Host port for the dashboard and every upload. Compose also derives the container's `FINCHVOX_ACCESS__ORIGIN` from it. |
 | `FINCHVOX_INSTALL_FFMPEG` | `false` | Set to `true` to compress Pipecat audio chunks into one Opus file. LiveKit finished recordings don't need ffmpeg. |
 
-Run `docker compose up -d` again to apply port changes; add `--build` for ffmpeg changes. These variables configure Docker. For example, with `FINCHVOX_HTTP_PORT=3100`, a room agent on the host uses `LIVEKIT_OBSERVABILITY_URL=http://localhost:3100`; a Python agent on the host passes `http_endpoint="http://localhost:3100"` to `init_livekit()`. Other containers on the same Compose network still use `finchvox:3000`.
+Run `docker compose up -d` again to apply port changes; add `--build` for ffmpeg changes. These variables configure Docker. For example, with `FINCHVOX_HTTP_PORT=3100`, a room agent on the host uses `LIVEKIT_OBSERVABILITY_URL=http://127.0.0.1:3100/ingest/livekit/<token>`; a Python agent on the host sets `FINCHVOX_URL=http://127.0.0.1:3100`.
 
 ### Finchvox settings in Docker
 
@@ -65,7 +59,21 @@ services:
       - ./finchvox.yaml:/etc/finchvox/finchvox.yaml:ro
 ```
 
-Keep listener ports at their defaults inside the container. Changing them also requires changing the container side of the port mappings and, for HTTP, the image's health check. If you increase Finchvox's shutdown deadline, give Docker a longer stop timeout using Compose's `stop_grace_period` or `docker stop --timeout`. If using S3, make credentials available separately to the container; keep them out of the mounted YAML. If a recording volume is mounted separately at `/data/recordings`, include it in your backup.
+Keep the listener port at its default inside the container. Changing it also requires changing the container side of the port mapping and the image's health check. If you increase Finchvox's shutdown deadline, give Docker a longer stop timeout using Compose's `stop_grace_period` or `docker stop --timeout`. If using S3, make credentials available separately to the container; keep them out of the mounted YAML. If a recording volume is mounted separately at `/data/recordings`, include it in your backup.
+
+For a container with [HTTPS access](../../reference/settings/#accounts-and-https-access), mount the certificate and key read-only, set `access.tls_certificate` and `access.tls_private_key`, and replace the published port list so only the HTTPS port is published. Keep `server.http_port: 3000` inside the container if the mapping ends in `:3000`, and set `access.origin` to the address and port clients actually use. Replace the image's HTTP health check with an HTTPS request to `/health`, using the issuing CA and a name or IP in the server certificate. This check does not need an account or upload credential.
+
+For an agent in another container on the same Compose network, use the service name as the origin and in the certificate. For example, with a service called `finchvox`, the certificate names `finchvox` and Finchvox is configured with:
+
+```yaml
+environment:
+  FINCHVOX_SERVER__HTTP_PORT: "3443"
+  FINCHVOX_ACCESS__ORIGIN: https://finchvox:3443
+  FINCHVOX_ACCESS__TLS_CERTIFICATE: /certs/server.pem
+  FINCHVOX_ACCESS__TLS_PRIVATE_KEY: /certs/server.key
+```
+
+The agent container sets `FINCHVOX_URL=https://finchvox:3443` and trusts the issuing CA in both of the client's HTTP stacks: `SSL_CERT_FILE=/certs/ca.pem` for the credential check and call uploads, and `OTEL_EXPORTER_OTLP_CERTIFICATE=/certs/ca.pem` for traces and logs. Browsers and the CLI must then use the same name, `https://finchvox:3443`, because Finchvox answers on one origin only. Python 3.13 and later reject a certificate without an Authority Key Identifier; certificates from Caddy, mkcert, or an organization CA include it, but a hand-made test CA may not.
 
 ### Back up or move sessions
 

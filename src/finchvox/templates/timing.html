@@ -1,0 +1,11 @@
+{#- A timing credential for unattended scripts (FINCHVOX_TIMING_TOKEN). -#}
+{% extends "base.html" %}
+{% from "parts.html" import copy_line %}
+{% block intro %}<p>For scripts that query timings without a browser, as <code>FINCHVOX_TIMING_TOKEN</code>. People at a terminal can run <code>finchvox login</code> instead.</p>{% endblock %}
+{% block body %}
+{% if token %}<div class="account-notice"><p>Shown once. Copy it now:</p>{{ copy_line(token) }}</div>
+{% elif revoked %}<p class="account-notice">Script credential revoked.</p>
+{% endif %}
+<p class="account-hint">The credential lasts 30 days. Issuing a new one revokes the previous one.</p>
+<form method="post" action="/settings/timing"><div class="account-actions"><button class="sessions-primary-button" name="action" value="issue">Issue credential</button><button class="chrome-button chrome-button-danger" name="action" value="revoke">Revoke</button></div></form>
+{% endblock %}

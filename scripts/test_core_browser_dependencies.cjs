@@ -8,6 +8,9 @@ const vm = require('node:vm');
 const WaveSurfer = require('../ui/lib/wavesurfer.min.js');
 const Chart = require('../ui/lib/chart.min.js');
 const appSource = readFileSync(join(__dirname, '../ui/js/session_detail.js'), 'utf8');
+// session_detail.js spreads these mixins, so they load before it, as on the page.
+const audioSource = readFileSync(join(__dirname, '../ui/js/audio_player.js'), 'utf8');
+const traceSource = readFileSync(join(__dirname, '../ui/js/trace_view.js'), 'utf8');
 const metricsSource = readFileSync(join(__dirname, '../ui/js/metrics_view.js'), 'utf8');
 const conversationSource = readFileSync(join(__dirname, '../ui/js/conversation.js'), 'utf8');
 const logsSource = readFileSync(join(__dirname, '../ui/js/logs_view.js'), 'utf8');
@@ -82,7 +85,7 @@ function createAudioApp() {
     };
     const alpine = loadAlpineReactivity(context);
     const app = alpine.reactive(vm.runInNewContext(
-        `${preferencesSource}\n${logFormatterSource}\n${logsSource}\n${conversationSource}\n${appSource}\nsessionDetailApp();`, context));
+        `${preferencesSource}\n${logFormatterSource}\n${logsSource}\n${conversationSource}\n${audioSource}\n${traceSource}\n${appSource}\nsessionDetailApp();`, context));
     app.sessionId = 'test-session';
     app.initAudioPlayer();
     app.duration = players[0].getDuration();
