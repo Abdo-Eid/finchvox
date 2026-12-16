@@ -293,5 +293,9 @@ class DuckDBReplay:
     def delete(self, session_id: str) -> bool:
         return self.capture.delete(session_id)
 
+    def list_all(self) -> list[dict]:
+        """Every saved call, newest first, as the sessions list shows them."""
+        return self._load_all_sessions()
+
     def list_paginated(self, page: int = 1) -> PaginatedSessions:
         return paginate_sessions(self._load_all_sessions(), str(self.capture.artifact_dir.parent), page)

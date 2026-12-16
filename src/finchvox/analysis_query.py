@@ -100,7 +100,9 @@ _DATASETS = {
         ),
         "agent_turn_count": AnalysisField("integer", "Number of recorded agent_turn spans."),
         "measured_reply_count": AnalysisField(
-            "integer", "Number of valid end-to-end reply measurements. Zero means none observed.",
+            "integer",
+            "Number of valid end-to-end reply measurements recorded by LiveKit, including a reply cut off "
+            "after it started playing. Zero means none observed. Estimates are not counted.",
             sortable=True,
         ),
         "reply_timing_source": AnalysisField(
@@ -108,7 +110,9 @@ _DATASETS = {
             nullable=True, groupable=True,
         ),
         "max_reply_latency_ms": AnalysisField(
-            "number", "Maximum observed end-to-end reply latency. Null means not measured.",
+            "number",
+            "Maximum measured end-to-end reply latency. Null means not measured. "
+            "Estimates are excluded; see max_estimated_reply_latency_ms.",
             "ms", nullable=True, sortable=True,
         ),
         "max_reply_span_id": AnalysisField(
@@ -118,25 +122,60 @@ _DATASETS = {
             "integer", "Count of recorded tool spans flagged as errors; not a call outcome.",
             sortable=True,
         ),
+        "heard_reply_count": AnalysisField(
+            "integer",
+            "Agent replies the caller heard in full after first speaking, from LiveKit turn spans. "
+            "Null without turn spans.",
+            nullable=True,
+        ),
+        "timed_reply_count": AnalysisField(
+            "integer",
+            "How many of heard_reply_count carry LiveKit's timing on their turn span. LiveKit does not time "
+            "a reply that restarted because the caller kept talking. Null without turn spans; when "
+            "reply_timing_source is livekit_session_report, timings came from the report instead.",
+            nullable=True,
+        ),
+        "estimated_reply_count": AnalysisField(
+            "integer", "Replies LiveKit did not time that have an estimate.", sortable=True,
+        ),
+        "max_estimated_reply_latency_ms": AnalysisField(
+            "number",
+            "Largest estimate for a reply LiveKit did not time: agent speech start minus the caller's last "
+            "speech stop since the previous reply, both from the session report. Not a measurement. "
+            "Null means no estimate.",
+            "ms", nullable=True, sortable=True,
+        ),
+        "max_estimated_reply_span_id": AnalysisField(
+            "string", "Saved reply span for the largest estimate, when linked.", nullable=True,
+        ),
         "session_url": AnalysisField("url", "Relative URL for opening the session in Finchvox."),
         "max_reply_trace_url": AnalysisField("url", _TRACE_URL.description, nullable=True),
+        "max_estimated_reply_trace_url": AnalysisField("url", _TRACE_URL.description, nullable=True),
     }),
-    "replies": Dataset("end-to-end reply measurement", "measured_at", ("session_id", "reply_index"), {
+    "replies": Dataset(
+        "end-to-end reply timing: a LiveKit measurement or an estimate", "measured_at",
+        ("session_id", "reply_index"), {
         "session_id": _SESSION_ID,
-        "reply_index": AnalysisField("integer", "Zero-based measurement position in this index revision."),
+        "reply_index": AnalysisField("integer", "Zero-based position in time order in this index revision."),
         "measured_at": AnalysisField(
-            "timestamp", "Reply span start or report message creation time, by source.",
+            "timestamp", "Reply span start, or report message creation time for other sources.",
             "UTC", nullable=True, sortable=True,
         ),
         "reply_latency_ms": AnalysisField(
-            "number", "LiveKit end-to-end reply timing; not measured from audio.", "ms", sortable=True,
+            "number", "LiveKit end-to-end reply timing, or an estimate by source; not measured from audio.",
+            "ms", sortable=True,
         ),
-        "source": AnalysisField("string", "span or livekit_session_report.", groupable=True),
+        "source": AnalysisField(
+            "string",
+            "span or livekit_session_report for a LiveKit measurement; estimate for a reply LiveKit did "
+            "not time, estimated from the report's speech times. Filter source ne estimate for measurements.",
+            groupable=True,
+        ),
         "span_id": AnalysisField(
             "string", "The saved reply span if directly recorded or unambiguously matched.",
             nullable=True,
         ),
-        **_labels("on the span that recorded the measurement (null for report measurements)"),
+        **_labels("on the span that recorded the measurement (null for report measurements and estimates)"),
         "trace_url": AnalysisField("url", _TRACE_URL.description, nullable=True),
     }),
     "spans": Dataset("saved span", "start_time", ("session_id", "span_id"), {
@@ -171,6 +210,10 @@ _EXAMPLES = {
         "dataset": "sessions", "from": "2026-12-08T09:00:00Z", "to": "2026-12-08T10:00:00Z",
         "filters": [{"field": "max_reply_latency_ms", "op": "gt", "value": 3000}],
     },
+    "slow_untimed_replies": {
+        "dataset": "sessions", "from": "2026-12-08T09:00:00Z", "to": "2026-12-08T10:00:00Z",
+        "filters": [{"field": "max_estimated_reply_latency_ms", "op": "gt", "value": 3000}],
+    },
     "reply_timing_coverage": {
         "dataset": "sessions", "from": "2026-12-08T09:00:00Z", "to": "2026-12-08T10:00:00Z",
         "mode": "count", "group_by": ["reply_timing_source"],
@@ -187,6 +230,7 @@ _EXAMPLES = {
     "measured_replies_by_service": {
         "dataset": "replies", "from": "2026-12-08T09:00:00Z", "to": "2026-12-08T10:00:00Z",
         "mode": "count", "group_by": ["service_name", "service_version"],
+        "filters": [{"field": "source", "op": "ne", "value": "estimate"}],
     },
 }
 
@@ -235,7 +279,10 @@ def catalog(index: AnalysisSource) -> Catalog:
                 "On a complete page (no next_cursor), count measured sessions by measured_reply_count > 0, "
                 "missing sessions by measured_reply_count == 0, and slow sessions by maximum latency. "
                 "Read the slowest cited turn's span detail: it includes its model and speech steps, "
-                "first-output timings, and replay links. For larger windows use slow_sessions and reply_timing_coverage."
+                "first-output timings, and replay links. LiveKit does not time a reply that restarted because "
+                "the caller kept talking, often the slowest: compare timed_reply_count with heard_reply_count, "
+                "and report max_estimated_reply_latency_ms separately as an estimate. For larger windows use "
+                "slow_sessions, slow_untimed_replies and reply_timing_coverage."
             ),
             "tool_context": (
                 "For a small window, one complete span page contains the failed tool rows, later attempts, "
@@ -297,8 +344,9 @@ def _row(dataset: DatasetName, record: dict) -> dict:
     session_id = row["session_id"]
     if dataset == "sessions":
         row["session_url"] = _session_url(session_id)
-        span_id = row["max_reply_span_id"]
-        row["max_reply_trace_url"] = _span_trace_url(session_id, span_id) if span_id else None
+        for prefix in ("max_reply", "max_estimated_reply"):
+            span_id = row[f"{prefix}_span_id"]
+            row[f"{prefix}_trace_url"] = _span_trace_url(session_id, span_id) if span_id else None
     else:
         row["trace_url"] = _span_trace_url(session_id, row["span_id"]) if row["span_id"] else None
     return row

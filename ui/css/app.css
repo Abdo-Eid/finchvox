@@ -285,6 +285,8 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 1px solid 
 .message-content { color: rgba(239,240,244,.82); font-size: calc(15px * var(--text-scale)); line-height: 1.62; white-space: pre-wrap; overflow-wrap: anywhere; }
 .message-time, .event-time { color: rgba(255,255,255,.25); font: calc(12px * var(--text-scale)) ui-monospace, SFMono-Regular, Menlo, monospace; text-align: right; padding-top: 3px; }
 .interrupted-badge { border: 1px solid rgba(255,184,93,.2); color: #e9b36f; background: rgba(255,184,93,.07); padding: 1px 5px; border-radius: 3px; font-size: calc(11px * var(--text-scale)); }
+/* A draft the caller never heard: kept for context, but visibly not part of the conversation. */
+.transcript-message.transcript-unheard .message-content { opacity: .55; font-style: italic; }
 .session-event-row { display: grid; grid-template-columns: 30px minmax(0,1fr) 70px; gap: 12px; align-items: center; margin: 5px 0; padding: 8px 12px; border-radius: 5px; border: 1px solid rgba(var(--accent-2-rgb),.12); background: rgba(var(--accent-2-rgb),.055); color: var(--event-ink); cursor: pointer; font-size: calc(13px * var(--text-scale)); transition: .12s; }
 .session-event-row:hover { border-color: rgba(var(--accent-2-rgb),.27); background: rgba(var(--accent-2-rgb),.085); }
 .event-icon { width: 24px; height: 24px; display: flex; align-items: center; justify-content: center; color: var(--event-icon-ink); background: rgba(var(--accent-2-rgb),.08); border-radius: 4px; font-family: ui-monospace, monospace; }

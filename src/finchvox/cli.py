@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
 import sys
@@ -12,6 +13,7 @@ import threading
 import time
 import urllib.request
 import webbrowser
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
@@ -25,10 +27,12 @@ from finchvox.analysis_client import (
 from finchvox.collector.ingest_routes import connection_snippets
 from finchvox.config import ConfigurationError, is_loopback_host, resolve_config
 from finchvox.duckdb_capture import DuckDBCapture
+from finchvox.duckdb_replay import DuckDBReplay
 from finchvox.recording_store import RecordingStoreMismatch
 from finchvox.server import RUNNING_FILE, UnifiedServer
 from finchvox.server_info import package_version, running_in_container
 from finchvox.shared_accounts import SharedAccounts
+from finchvox.shared_routes import AuditLog
 
 START_OVERRIDES = (
     ("--host", "server", "host", str, "Bind address"),
@@ -142,7 +146,17 @@ def _running_instance(folder: Path) -> dict:
     return details if isinstance(details, dict) else {}
 
 
-def _exit_data_dir_in_use(folder: Path, pid: str | None, origin: str, *, start: bool) -> None:
+_OFFLINE_ADVICE = {
+    "start": "To run a second Finchvox at the same time, give it its own --data-dir and --port.",
+    "accounts": "Account commands change the database directly, so they need Finchvox stopped.",
+    "sessions": (
+        "Session commands read the database directly, so they need Finchvox stopped. "
+        "While it runs, download a call from its replay page instead."
+    ),
+}
+
+
+def _exit_data_dir_in_use(folder: Path, pid: str | None, origin: str, *, command: str) -> None:
     running = _running_instance(folder)
     pid = pid or (str(running["pid"]) if isinstance(running.get("pid"), int) else None)
     lines = ["Finchvox is already running with this data folder.", f"  Folder:  {folder}"]
@@ -152,9 +166,7 @@ def _exit_data_dir_in_use(folder: Path, pid: str | None, origin: str, *, start: 
                    None)
     if address:
         lines.append(f"  Open:    {address}")
-    lines += ["", _stop_hint(pid)]
-    lines.append("To run a second Finchvox at the same time, give it its own --data-dir and --port." if start
-                 else "Account commands change the database directly, so they need Finchvox stopped.")
+    lines += ["", _stop_hint(pid), _OFFLINE_ADVICE[command]]
     sys.exit("\n".join(lines))
 
 
@@ -188,7 +200,7 @@ def cmd_start(args):
     except duckdb.IOException as error:
         if (pid := _data_dir_in_use(error)) is False:
             sys.exit(str(error))
-        _exit_data_dir_in_use(settings.data_dir, pid, origin, start=True)
+        _exit_data_dir_in_use(settings.data_dir, pid, origin, command="start")
     except (OSError, RecordingStoreMismatch, ValueError) as error:
         sys.exit(str(error))
     # Checked before the banner, so a server that can't listen never prints a setup code.
@@ -302,9 +314,78 @@ def cmd_accounts(args):
     except duckdb.IOException as error:
         if (pid := _data_dir_in_use(error)) is False:
             sys.exit(f"Account maintenance failed: {error}")
-        _exit_data_dir_in_use(config.server.data_dir, pid, origin, start=False)
+        _exit_data_dir_in_use(config.server.data_dir, pid, origin, command="accounts")
     except (OSError, RuntimeError, ValueError) as error:
         sys.exit(f"Account maintenance failed: {error}")
+
+
+def _format_start(seconds: float | None) -> str:
+    if not seconds:
+        return "-"
+    return datetime.fromtimestamp(seconds).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def _list_sessions(replay: DuckDBReplay) -> None:
+    sessions = replay.list_all()
+    if not sessions:
+        print("No saved calls.")
+        return
+    for session in sessions:
+        duration = session.get("duration_ms")
+        print("  ".join((
+            session["session_id"],
+            _format_start(session.get("start_time")),
+            f"{duration / 1000:.0f}s" if duration is not None else "-",
+            session.get("service_name") or "-",
+        )))
+
+
+def _export_sessions(replay: DuckDBReplay, session_ids: list[str], output: Path, audit: AuditLog) -> list[str]:
+    """Write each call's ZIP, the same archive the replay page's Download button makes."""
+    output.mkdir(parents=True, exist_ok=True)
+    missing = []
+    for session_id in session_ids:
+        session = replay.open(session_id, load_metadata=False)
+        if session is None:
+            missing.append(session_id)
+            continue
+        target = output / f"finchvox_session_{session.session_id}.zip"
+        partial = target.with_suffix(".zip.partial")
+        with session.to_zip() as archive, partial.open("wb") as handle:
+            shutil.copyfileobj(archive, handle)
+        partial.replace(target)
+        # Logged like a browser download; the identity says no account was involved.
+        audit.record("offline-cli", "zip_download", session.session_id, 200)
+        print(target)
+    return missing
+
+
+def cmd_sessions(args):
+    config, _ = _resolve(args)
+    origin = config.public_origin(config.server.host, config.server.http_port)
+    data_dir = config.server.data_dir
+    if args.sessions_command == "export" and not (args.session_ids or args.all):
+        sys.exit("Name the calls to export, or use --all. List them with: finchvox sessions list")
+    try:
+        capture = DuckDBCapture(data_dir, recording_settings=config.recording_store, existing_only=True)
+        try:
+            replay = DuckDBReplay(capture)
+            if args.sessions_command == "list":
+                _list_sessions(replay)
+                return
+            session_ids = args.session_ids or [session["session_id"] for session in replay.list_all()]
+            audit = AuditLog(data_dir / "audit", config.access.audit_max_mb * 1024**2)
+            missing = _export_sessions(replay, session_ids, args.output, audit)
+        finally:
+            capture.close()
+    except duckdb.IOException as error:
+        if (pid := _data_dir_in_use(error)) is False:
+            sys.exit(f"Session export failed: {error}")
+        _exit_data_dir_in_use(data_dir, pid, origin, command="sessions")
+    except (OSError, RuntimeError, ValueError) as error:
+        sys.exit(f"Session export failed: {error}")
+    if missing:
+        sys.exit(f"Not found: {', '.join(missing)}. List saved calls with: finchvox sessions list")
 
 
 def main(argv: list[str] | None = None):
@@ -386,6 +467,28 @@ Examples:
         if name != "reset-restored-access":
             command.add_argument("name")
         command.set_defaults(func=cmd_accounts)
+
+    sessions = subparsers.add_parser(
+        "sessions", help="List or export saved calls offline; stop Finchvox first",
+        description="Read saved calls straight from the data directory while Finchvox is stopped.",
+    )
+    sessions_commands = sessions.add_subparsers(dest="sessions_command", required=True)
+    session_list = sessions_commands.add_parser("list", help="List saved calls, newest first")
+    session_export = sessions_commands.add_parser(
+        "export", help="Write calls as ZIPs that Import session accepts",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  finchvox sessions export <session-id> --output ./calls
+  finchvox sessions export --all --output ./calls --data-dir ./.finchvox-data
+        """,
+    )
+    session_export.add_argument("session_ids", nargs="*", metavar="session-id")
+    session_export.add_argument("--all", action="store_true", help="Export every saved call")
+    session_export.add_argument("--output", type=Path, default=Path("."), help="Folder for the ZIPs (default: here)")
+    for command in (session_list, session_export):
+        _add_config_arguments(command)
+        command.set_defaults(func=cmd_sessions)
 
     # Parse arguments and dispatch to handler
     args = parser.parse_args(argv)

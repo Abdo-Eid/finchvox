@@ -1,11 +1,27 @@
-{#- A timing credential for unattended scripts (FINCHVOX_TIMING_TOKEN). -#}
+{#- Keys for scripts and AI agents: a timing key and a content key, one of each per account. -#}
 {% extends "base.html" %}
 {% from "parts.html" import copy_line %}
-{% block intro %}<p>For scripts that query timings without a browser, as <code>FINCHVOX_TIMING_TOKEN</code>. People at a terminal can run <code>finchvox login</code> instead.</p>{% endblock %}
+{% block intro %}<p>Keys let a script or an AI agent read Finchvox without a browser. Each belongs to your account, lasts 30 days, and issuing a new one revokes the previous one.</p>{% endblock %}
 {% block body %}
-{% if token %}<div class="account-notice"><p>Shown once. Copy it now:</p>{{ copy_line(token) }}</div>
-{% elif revoked %}<p class="account-notice">Script credential revoked.</p>
+<section class="account-add">
+<h2>Timing key</h2>
+<p class="account-hint">Reads reply timings and trace steps through the analysis API, as <code>FINCHVOX_TIMING_TOKEN</code>. It can't read transcripts, logs, tool payloads or audio. People at a terminal can run <code>finchvox login</code> instead.</p>
+{% if notice.kind == "script" %}
+{% if notice.token %}<div class="account-notice"><p>Shown once. Copy it now:</p>{{ copy_line(notice.token) }}</div>
+{% else %}<p class="account-notice">Timing key revoked.</p>
 {% endif %}
-<p class="account-hint">The credential lasts 30 days. Issuing a new one revokes the previous one.</p>
-<form method="post" action="/settings/timing"><div class="account-actions"><button class="sessions-primary-button" name="action" value="issue">Issue credential</button><button class="chrome-button chrome-button-danger" name="action" value="revoke">Revoke</button></div></form>
+{% endif %}
+<form method="post" action="/settings/timing"><div class="account-actions"><button class="sessions-primary-button" name="action" value="issue">Create timing key</button><button class="chrome-button chrome-button-danger" name="action" value="revoke">Revoke</button></div></form>
+</section>
+<section class="account-add">
+<h2>Content key</h2>
+<p class="account-hint">Reads a call the way your replay page does: trace, transcript, logs, metrics, audio and the session download, through <code>/api/sessions</code>. Use it for an AI agent that reviews calls. It can't change anything, open account pages, or invite anyone. Its reads are audited under your name, marked <code>(content key)</code>. Removing your account or resetting your password revokes it.</p>
+{% if notice.kind == "reader" %}
+{% if notice.token %}<div class="account-notice"><p>Shown once. Copy it now and give it only to the agent:</p>{{ copy_line(notice.token) }}
+<p class="account-hint">For example:</p>{{ copy_line('curl -H "Authorization: Bearer ' ~ notice.token ~ '" ' ~ origin ~ '/api/sessions') }}</div>
+{% else %}<p class="account-notice">Content key revoked.</p>
+{% endif %}
+{% endif %}
+<form method="post" action="/settings/timing"><div class="account-actions"><button class="sessions-primary-button" name="action" value="issue-reader" data-confirm="Create a content key? It can read every call's transcript and audio for 30 days.">Create content key</button><button class="chrome-button chrome-button-danger" name="action" value="revoke-reader">Revoke</button></div></form>
+</section>
 {% endblock %}

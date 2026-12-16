@@ -833,7 +833,7 @@ function traceViewMixin() {
             const entries = [
                 ['e2e', 'E2E', timing.reply_latency_ms],
                 ['transcription', 'STT', timing.transcription_delay_ms],
-                ['endpointing', 'EOU', timing.end_of_turn_delay_ms],
+                ['endpointing', 'EOU (incl. STT)', timing.end_of_turn_delay_ms],
                 ['turn_hook', 'Turn hook', timing.turn_hook_ms],
                 ['queue', 'Queue', timing.queue_wait_ms],
                 ['llm_ttft', 'LLM TTFT', category === 'llm' ? timing.first_output_ms : null],
@@ -842,8 +842,13 @@ function traceViewMixin() {
             ];
             return entries.flatMap(([key, label, ms]) => {
                 if (!Number.isFinite(ms)) return [];
-                return [{ key, label, value: `${Math.round(ms)} ms` }];
+                return [{ key, label, value: this.formatStageMs(key, ms) }];
             });
+        },
+
+        // Only tts_request carries the text sent to speech; its wrappers never do.
+        isSpeechRequestWithoutText(span) {
+            return span?.name === 'tts_request' && !this.getPrimarySpanText(span);
         },
 
         getPrimarySpanText(span) {

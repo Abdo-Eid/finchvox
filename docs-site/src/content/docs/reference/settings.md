@@ -136,12 +136,24 @@ Finchvox checks the caller before it routes a request or reads an upload body. A
 | Caller | Routes |
 | --- | --- |
 | Browser account | `GET /api/sessions`, the replay pages and their read routes, `GET` or `HEAD` for recording audio, and `GET /openapi.json`. |
+| Content key (an account's, for an agent) | The browser account's `GET` and `HEAD` routes under `/api/`: the sessions list, each call's read routes, recording audio, and the download. Not the replay pages, timing routes, operator routes or any write. |
 | Timing credential | The four [analysis operations](../analysis/#operations), including the read-only `POST /api/v1/query`. |
 | Upload credential (deployment) | Everything under `/ingest`: `POST /ingest/otlp/v1/{traces,logs,metrics}`, `PUT /ingest/v1/calls/{trace_id}/environment`, `PUT /ingest/v1/calls/{trace_id}/recording`, `PUT /ingest/v1/calls/{trace_id}/recording/parts/{n}`, `POST /ingest/v1/calls/{trace_id}/recording/complete`, `GET /ingest/v1/whoami`, `POST /ingest/livekit/session-report`, and the LiveKit SDK routes under `/ingest/livekit/<token>/observability/`. |
 | Operator's browser | Team settings and the server configuration summary, `POST /api/sessions/upload`, and `DELETE /api/sessions/{session_id}`. |
 | No credential | `GET /health`, the sign-in, setup, invite and reset pages, and static files. |
 
 For the routes in detail, see [LiveKit capture and uploads](../livekit-capture/#send-calls-to-finchvox). For staff who need timing from a shell, see [timing access](../analysis/#timing-access).
+
+### Let an AI agent read calls
+
+An AI agent that reviews calls needs what you see in replay: transcripts, logs, the trace and audio. A timing key can't read those. Instead, sign in as the person responsible for the agent, open **Settings → Script and agent access**, and choose **Create content key**. Finchvox shows the key once, with an example:
+
+```sh
+curl -H "Authorization: Bearer <content key>" http://127.0.0.1:3000/api/sessions
+curl -H "Authorization: Bearer <content key>" http://127.0.0.1:3000/api/sessions/<session-id>/conversation
+```
+
+The agent sends the key in the `Authorization` header and needs no cookie, form or `Origin` header. It can make the same reads as your replay page and the session download, and nothing else. It can't open pages, change or delete anything, create keys, or invite anyone. Inviting stays in the browser on purpose, so an agent can't add an account for itself. The audit log records its reads under your name, marked `(content key)`, for example `"identity": "maya (content key)"`. The key lasts 30 days; creating a new one, **Revoke**, a password reset, or removing the account ends it. Give the agent its own account if you want its reads listed separately from yours.
 
 ## Display preferences
 

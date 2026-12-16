@@ -264,8 +264,10 @@ function audioPlayerMixin() {
             const reveal = (selector) => setTimeout(() => this.centerInView(document.querySelector(selector)), 0);
 
             if (this.selectedView === 'conversation') {
+                // A dropped draft never played, so a moment in the audio can't point at it.
                 const index = lastAtOrBefore(
-                    this.getTranscriptFeedItems(), item => Number(item.timestamp) / 1_000_000,
+                    this.getTranscriptFeedItems(),
+                    item => item.message?.turn_status === 'abandoned' ? NaN : Number(item.timestamp) / 1_000_000,
                 );
                 this.revealedFeedIndex = index >= 0 ? index : null;
                 if (index >= 0) reveal(`[data-feed-index="${index}"]`);

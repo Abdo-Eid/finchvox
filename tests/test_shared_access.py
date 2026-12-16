@@ -527,6 +527,51 @@ def test_reading_a_call_through_the_api_is_audited_once_per_window(shared, monke
     assert entries("operator") == [("content_read", call), ("content_read", call)]
 
 
+def test_content_key_reads_calls_like_its_owner_and_nothing_else(shared):
+    server, operator = shared
+    with closing(TestClient(server.app, base_url=ORIGIN, follow_redirects=False)) as uploader:
+        traces((uploader, bearer(server.accounts.deployment("bot-a"))), job=None, name="pipeline")
+    call = deployment_storage_id("upload:bot-a", TRACE_ID)
+    with closing(TestClient(server.app, base_url=ORIGIN, follow_redirects=False)) as teammate:
+        join(operator, teammate, "maya")
+        page = post(teammate, "/settings/timing", action="issue-reader")
+        assert page.status_code == 200 and "Content key" in page.text
+        key = bearer(issued(page.text))
+
+    # Even the operator's own key reads as a teammate, never with operator rights.
+    operator_key = bearer(issued(post(operator, "/settings/timing", action="issue-reader").text))
+    with closing(TestClient(server.app, base_url=ORIGIN, follow_redirects=False)) as agent:
+        assert agent.get("/api/access", headers=operator_key).json() == {"operator": False}
+        assert agent.get("/api/settings/server", headers=operator_key).status_code == 401
+
+    # No cookie and no Origin header: just the key, as an AI agent would call.
+    with closing(TestClient(server.app, base_url=ORIGIN, follow_redirects=False)) as agent:
+        assert agent.get("/api/sessions", headers=key).status_code == 200
+        for route in ("conversation", "trace", "logs", "audio/status", "download"):
+            assert agent.get(f"/api/sessions/{call}/{route}", headers=key).status_code == 200, route
+        # Not a timing key, not a browser session, not an operator.
+        assert agent.get("/api/v1/catalog", headers=key).status_code == 401
+        assert agent.get(f"/sessions/{call}", headers=key).status_code == 303
+        assert agent.get("/api/settings/server", headers=key).status_code == 401
+        assert agent.delete(f"/api/sessions/{call}", headers={**key, **ORIGIN_HEADER}).status_code == 401
+        # It can't make keys or invite anyone, even with a same-origin header.
+        assert agent.post("/settings/timing", data={"action": "issue-reader"},
+                          headers={**key, **ORIGIN_HEADER}).status_code == 401
+        assert agent.post("/settings/team", data={"action": "invite", "username": "bot"},
+                          headers={**key, **ORIGIN_HEADER}).status_code == 401
+
+    lines = [json.loads(line) for path in server.audit.directory.glob("*.jsonl")
+             for line in path.read_text().splitlines()]
+    assert {(entry["identity"], entry["action"]) for entry in lines if entry["call_id"] == call} >= {
+        ("maya (content key)", "content_read"), ("maya (content key)", "zip_download"),
+    }
+
+    # Revoking it, or removing the account, ends it at once.
+    with closing(TestClient(server.app, base_url=ORIGIN, follow_redirects=False)) as agent:
+        assert post(operator, "/settings/team", username="maya", action="remove").status_code == 303
+        assert agent.get("/api/sessions", headers=key).status_code == 401
+
+
 def test_access_log_never_shows_credentials_or_codes():
     import logging
 

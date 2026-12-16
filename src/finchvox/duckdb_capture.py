@@ -60,7 +60,8 @@ from finchvox.session_lock import session_write_lock
 from finchvox.trace_fields import timestamp_nano
 
 DEPLOYMENT = LOCAL_DEPLOYMENT
-SCHEMA_VERSION = 1
+# Version 2 added reply coverage and estimate columns to the analysis sessions table.
+SCHEMA_VERSION = 2
 _recording_locks = tuple(Lock() for _ in range(64))
 
 
@@ -507,8 +508,10 @@ class DuckDBCapture:
     def _publish_report(self, trace: TraceKey, report: object) -> None:
         if self.documents.append(trace, "report", report) == "accepted":
             link = self.catalog.link_related_trace(trace)
-            # Reports only contribute timings when the trace has no span measurements.
-            if link is not None and not self.analysis.uses_span_reply_timings(link.session_id):
+            # A report adds reply timings when the spans have none, and estimates
+            # for replies LiveKit did not time. Every session field it affects
+            # comes from the reply rows, so unchanged rows need no new revision.
+            if link is not None:
                 spans = [span.payload for span in self.spans.read(trace)]
                 if self.analysis.replace(link.session_id, spans, report, only_if_reply_changed=True):
                     self.analysis.advance()

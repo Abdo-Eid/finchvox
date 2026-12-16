@@ -117,3 +117,23 @@ def test_livekit_conversation_falls_back_to_child_text_when_turn_has_no_content(
     assert "stt-child" in messages[0]["span_ids"]
     assert messages[1]["span_ids"][0] == "agent-turn"
     assert "llm-child" in messages[1]["span_ids"]
+
+
+def test_interrupted_agent_turn_shows_only_its_latest_draft():
+    def draft(span_id, at, text):
+        return {"name": "llm_request", "span_id_hex": span_id, "parent_span_id_hex": "turn",
+                "start_time_unix_nano": at, "_normalized": {"category": "llm", "output_text": text}}
+
+    def turn(**normalized):
+        return {"name": "agent_turn", "span_id_hex": "turn", "start_time_unix_nano": 10,
+                "_normalized": {"category": "turn", "output_text": None, **normalized}}
+
+    # Listed out of time order, as a span tree walk can return them.
+    drafts = [draft("third", 40, "Sure. 0175799380"), draft("first", 20, "Go on. 01757"), draft("second", 30, "Go on. 0175799")]
+
+    cut_off = Conversation([turn(interrupted=True, playout_position_seconds=0.17), *drafts]).get_messages()[0]
+    spoken = Conversation([turn(), *drafts]).get_messages()[0]
+
+    assert (cut_off.content, cut_off.turn_status) == ("Sure. 0175799380", "partly_played")
+    assert cut_off.span_ids == ["turn", "third"]
+    assert spoken.content == "Go on. 01757 Go on. 0175799 Sure. 0175799380"

@@ -21,6 +21,8 @@ from finchvox.livekit_report import (
     report_events,
     report_messages,
     report_usage,
+    with_caller_turns_missing_from_history,
+    with_unheard_agent_turns,
 )
 from finchvox.metrics import Metrics
 from finchvox.recording_response import recording_response
@@ -190,9 +192,10 @@ def _read_session_conversation(
     if report:
         enriched_messages = report_messages(report, trace_messages)
         if enriched_messages:
+            messages = with_caller_turns_missing_from_history(enriched_messages, trace_messages)
             return JSONResponse(
                 {
-                    "messages": enriched_messages,
+                    "messages": with_unheard_agent_turns(messages, trace_messages),
                     "events": report_events(report),
                     "source": "livekit_session_report",
                 }
@@ -451,6 +454,18 @@ def register_ui_routes(
     @app.get("/api/sessions/{session_id}/conversation")
     @_explains_damaged_session
     async def get_session_conversation(session_id: str) -> JSONResponse:
+        """Read the call's transcript.
+
+        For LiveKit, `messages` come from the session report's history when it
+        has any, plus turns from the trace that the history leaves out:
+        `turn_status` is `abandoned` for a draft dropped before it played,
+        `partly_played` for a reply cut off after it started, and
+        `not_in_history` for a caller turn LiveKit committed but left out of
+        its history, so the agent's model did not receive it. Caller turns are
+        added only when every caller message in the history is linked to its
+        trace turn. Added turns carry `source: "opentelemetry"`. `span_ids`
+        link a message to its trace steps.
+        """
         return await run_in_threadpool(_read_session_conversation, repository, session_id)
 
     @app.get("/api/sessions/{session_id}/exceptions")
@@ -478,7 +493,17 @@ def register_ui_routes(
         """Read per-session timings derived from spans and the session report.
 
         `user_bot_latency.data_points[].latency_ms` is the reported end-to-end
-        reply timing. This is not measured from the recording. `series` holds
+        reply timing. This is not measured from the recording. For LiveKit,
+        `user_bot_latency.reply_count` is the number of agent replies the caller
+        heard in full after first speaking, and `timed_reply_count` how many
+        of those LiveKit timed; it leaves out replies restarted by more caller
+        speech. `stats.count` counts every LiveKit timing, including a reply
+        that was cut off, like the analysis API's `measured_reply_count`.
+        `estimated_data_points` estimate the untimed replies from the report's
+        speech times (caller stop to agent start); they are not in `stats`.
+        `turn_counts` splits caller and agent turns by what the caller heard:
+        `spoken`, `partly_played`, `abandoned`, `without_speech`.
+        `series` holds
         available speech recognition (`stt`), language model (`llm`), and
         speech synthesis (`tts`) points in `ttfb_ms`: transcription delay
         for LiveKit STT, time to first model output for LLM, and time to first

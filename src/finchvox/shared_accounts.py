@@ -224,13 +224,17 @@ class SharedAccounts:
                 SELECT owner FROM shared.credentials WHERE purpose = 'upload' AND expires > ? ORDER BY owner
             """, [int(time.time())]).fetchall()]
 
-    def script_credential(self, name: str, *, revoke: bool) -> str | None:
+    def script_credential(self, name: str, *, revoke: bool, purpose: str = "script") -> str | None:
+        """One key per account for scripts: ``script`` reads timings, ``reader``
+        also reads call content the way the account's own replay page does."""
+        if purpose not in {"script", "reader"}:
+            raise AccountError("Unknown key type.")
         with self.capture.write():
             db = self.capture.db
             if not db.execute("SELECT 1 FROM shared.accounts WHERE name = ?", [name]).fetchone():
                 raise AccountError("Sign in again.")
-            db.execute("DELETE FROM shared.credentials WHERE purpose = 'script' AND owner = ?", [name])
-            return None if revoke else self._issue("script", name, 30 * _DAY)
+            db.execute("DELETE FROM shared.credentials WHERE purpose = ? AND owner = ?", [purpose, name])
+            return None if revoke else self._issue(purpose, name, 30 * _DAY)
 
     def reset_restored_access(self) -> None:
         """An older evidence copy must not reactivate old accounts or grants."""

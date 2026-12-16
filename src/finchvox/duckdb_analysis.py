@@ -28,7 +28,9 @@ class DuckDBAnalysis:
                 session_id VARCHAR PRIMARY KEY, start_time BIGINT, duration_ms DOUBLE,
                 service_name VARCHAR, service_version VARCHAR, deployment_id VARCHAR,
                 agent_turn_count BIGINT, measured_reply_count BIGINT, reply_timing_source VARCHAR,
-                max_reply_latency_ms DOUBLE, max_reply_span_id VARCHAR, tool_error_count BIGINT
+                max_reply_latency_ms DOUBLE, max_reply_span_id VARCHAR, tool_error_count BIGINT,
+                heard_reply_count BIGINT, timed_reply_count BIGINT, estimated_reply_count BIGINT,
+                max_estimated_reply_latency_ms DOUBLE, max_estimated_reply_span_id VARCHAR
             );
             CREATE TABLE IF NOT EXISTS replies (
                 session_id VARCHAR, reply_index BIGINT, measured_at BIGINT, reply_latency_ms DOUBLE,
@@ -75,11 +77,6 @@ class DuckDBAnalysis:
         self._insert("replies", f"session_id, {_REPLY_FIELDS}", [(session_id, *row) for row in replies])
         self._insert("spans", f"session_id, {_SPAN_FIELDS}", [(session_id, *astuple(row)) for row in records.spans])
         return True
-
-    def uses_span_reply_timings(self, session_id: str) -> bool:
-        return self.db.execute(
-            "SELECT reply_timing_source FROM sessions WHERE session_id = ?", [session_id],
-        ).fetchone() == ("span",)
 
     def _insert(self, table: str, columns: str, rows: list[tuple]) -> None:
         if rows:

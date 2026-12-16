@@ -17,7 +17,7 @@ Stop it with Ctrl+C in the terminal where it runs, or run: Stop-Process -Id 2340
 To run a second Finchvox at the same time, give it its own --data-dir and --port.
 ```
 
-- **Already running with this data folder:** only one Finchvox can open a data folder's database at a time. Use the running one at the address shown, or stop it first. The `finchvox accounts` commands need it stopped too.
+- **Already running with this data folder:** only one Finchvox can open a data folder's database at a time. Use the running one at the address shown, or stop it first. The `finchvox accounts` and `finchvox sessions` commands need it stopped too.
 - **Another Finchvox is already running at… with a different data folder,** or **Port 3000 is already in use by another program:** the folder is free but the port isn't. Stop whatever holds the port, or start on another one, for example `finchvox start --port 3001`. Agents send calls to an address that includes the port, so update their upload address too.
 
 Two Finchvox servers can run side by side when each has its own data folder and port, for example `finchvox start --data-dir D:\demo-data --port 3001`. They share nothing: separate calls, accounts and agent keys. While it runs, Finchvox keeps its process ID and address in `running.json` in its data folder, so a second start can point to it. The file is removed when Finchvox stops.

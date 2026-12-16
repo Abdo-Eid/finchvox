@@ -1,10 +1,12 @@
 import statistics
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from functools import cached_property
 from math import isfinite
 from typing import Any, Literal
 
 from finchvox.adapters import get_adapter
+from finchvox.conversation import ABANDONED, PARTLY_PLAYED, SPOKEN, Conversation
+from finchvox.livekit_report import timestamp_to_unix_nano
 from finchvox.trace_fields import (
     TURN_STAGE_FIELDS,
     milliseconds,
@@ -67,11 +69,19 @@ class UserBotLatencyDataPoint:
 class UserBotLatencySeries:
     data_points: list[UserBotLatencyDataPoint]
     stats: TTFBStats
+    reply_count: int | None = None
+    # Not the analysis API's measured_reply_count, which counts every LiveKit
+    # timing (stats.count here), including a reply that was cut off.
+    timed_reply_count: int | None = None
+    estimated_points: list[UserBotLatencyDataPoint] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
             "data_points": [dp.to_dict() for dp in self.data_points],
             "stats": self.stats.to_dict(),
+            "reply_count": self.reply_count,
+            "timed_reply_count": self.timed_reply_count,
+            "estimated_data_points": [dp.to_dict() for dp in self.estimated_points],
         }
 
 
@@ -80,7 +90,8 @@ class ReplyMeasurement:
     timestamp_nano: int | None
     latency_ms: float
     span_id: str
-    source: Literal["span", "livekit_session_report"]
+    # "estimate" is not a LiveKit measurement; see estimated_reply_measurements().
+    source: Literal["span", "livekit_session_report", "estimate"]
 
 
 class Metrics:
@@ -296,26 +307,103 @@ class Metrics:
         if self._user_bot_latency_series is not None:
             return self._user_bot_latency_series
 
-        data_points = []
         measurements = self.reply_measurements()
-        if not measurements:
+        estimated = self._chart_points(self.estimated_reply_measurements())
+        if not measurements and not estimated:
             return None
-        origin = self._session_start_nano
-        for measurement in measurements:
-            start = measurement.timestamp_nano
-            if start is None or origin is None:
-                continue
-            data_points.append(UserBotLatencyDataPoint(
-                timestamp_ms=start / 1_000_000,
-                relative_time_ms=(start - origin) / 1_000_000,
-                latency_ms=measurement.latency_ms,
-                span_id=measurement.span_id,
-            ))
+        data_points = self._chart_points(measurements)
         stats = self._compute_stats([point.latency_ms for point in measurements])
+        counts = self.livekit_turn_counts()
         self._user_bot_latency_series = UserBotLatencySeries(
-            data_points=data_points, stats=stats
+            data_points=data_points,
+            stats=stats,
+            reply_count=counts["replies"] if counts else None,
+            timed_reply_count=counts["timed_replies"] if counts else None,
+            estimated_points=estimated,
         )
         return self._user_bot_latency_series
+
+    def _chart_points(self, measurements: list[ReplyMeasurement]) -> list[UserBotLatencyDataPoint]:
+        """Measurements that can be placed on the chart; those without a time are left out."""
+        origin = self._session_start_nano
+        if origin is None:
+            return []
+        return [
+            UserBotLatencyDataPoint(
+                timestamp_ms=measurement.timestamp_nano / 1_000_000,
+                relative_time_ms=(measurement.timestamp_nano - origin) / 1_000_000,
+                latency_ms=measurement.latency_ms,
+                span_id=measurement.span_id,
+            )
+            for measurement in measurements
+            if measurement.timestamp_nano is not None
+        ]
+
+    def livekit_turn_counts(self) -> dict[str, int] | None:
+        """Caller and agent turns by what the caller heard, from the LiveKit turn spans.
+
+        A *reply* is a spoken agent turn after the caller first spoke, so the
+        greeting is not one. ``timed_replies`` counts the replies that carry
+        LiveKit's end-to-end timing, over the same set, so the two can be
+        compared. LiveKit leaves the timing out when a reply restarted because
+        more caller speech arrived. ``None`` without LiveKit turn spans.
+        """
+        spans = unique_spans(self.spans)
+        agent_turns = {span.get("span_id_hex"): span for span in spans if span.get("name") == "agent_turn"}
+        if not agent_turns:
+            return None
+        counts = {"caller": 0, SPOKEN: 0, PARTLY_PLAYED: 0, ABANDONED: 0,
+                  "without_speech": 0, "replies": 0, "timed_replies": 0}
+        caller_spoke = False
+        spoken_turns = set()
+        for message in Conversation(spans).get_messages():
+            if message.role == "user":
+                counts["caller"] += 1
+                caller_spoke = True
+                continue
+            turn = agent_turns.get(message.span_ids[0] if message.span_ids else None)
+            if turn is None:
+                continue
+            spoken_turns.add(turn.get("span_id_hex"))
+            counts[message.turn_status] += 1
+            if caller_spoke and message.turn_status == SPOKEN:
+                counts["replies"] += 1
+                if span_reply_latency_ms(turn) is not None:
+                    counts["timed_replies"] += 1
+        counts["without_speech"] = len(agent_turns) - len(spoken_turns)
+        return counts
+
+    def estimated_reply_measurements(self) -> list[ReplyMeasurement]:
+        """Reply times LiveKit left out, estimated from its speech timestamps.
+
+        For a spoken reply with no ``e2e_latency``, the estimate runs from the
+        last moment the caller stopped speaking since the previous reply to when
+        the agent started speaking. Both times come from the session report.
+        Replay and analysis keep the estimates apart from the measured series
+        and its stats.
+        """
+        estimates = []
+        caller_stops: list[int] = []
+        for message in self.report_messages:
+            metrics = message.get("metrics") or {}
+            if message.get("role") == "user":
+                if stopped := timestamp_to_unix_nano(metrics.get("stopped_speaking_at")):
+                    caller_stops.append(stopped)
+                continue
+            last_stop = max(caller_stops, default=None)
+            caller_stops = []
+            if last_stop is None or milliseconds(metrics.get("e2e_latency")) is not None:
+                continue
+            started = timestamp_to_unix_nano(metrics.get("started_speaking_at"))
+            if started <= last_stop:
+                continue
+            estimates.append(ReplyMeasurement(
+                timestamp_nano=timestamp_nano(message.get("timestamp")),
+                latency_ms=(started - last_stop) / 1_000_000,
+                span_id=self._report_span_id(message),
+                source="estimate",
+            ))
+        return estimates
 
     def _turn_delay_spans(self, normalized_key: str) -> list[dict]:
         """Spans carrying ``normalized_key``, one per user turn.
@@ -440,6 +528,7 @@ class Metrics:
             "services": list(series.keys()),
             "user_bot_latency": user_bot_latency.to_dict() if user_bot_latency else None,
             "turn_breakdown": self._livekit_turn_breakdown(),
+            "turn_counts": self.livekit_turn_counts(),
             "event_loop_blocks": self.get_event_loop_blocks(),
             "job_dispatch": self.get_job_dispatch(),
             "usage": self.usage,

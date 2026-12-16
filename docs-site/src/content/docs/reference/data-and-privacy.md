@@ -53,7 +53,17 @@ Do not assume `record=True` is local-only with LiveKit Cloud. Review your LiveKi
 
 ## Move or remove a session
 
-Download a saved session from its session page. To load that zip elsewhere, use **Import session** on the destination Finchvox's **Sessions** list. An import with the same session ID replaces the saved copy. An exact retry of an already attached redirected upload leaves the imported report and audio in place. New uploads can still add evidence, so end the call first if you want the archive to be the only evidence in the replacement. Check it for sensitive data before sharing.
+Download a saved session from its session page. To save several calls at once, or from a script, stop Finchvox and export them from the data directory:
+
+```sh
+finchvox sessions list --data-dir ./.finchvox-data
+finchvox sessions export <session-id> <session-id> --output ./calls --data-dir ./.finchvox-data
+finchvox sessions export --all --output ./calls --data-dir ./.finchvox-data
+```
+
+Each call becomes `finchvox_session_<session-id>.zip`, the same archive as the session page's download, and the audit log records it as a `zip_download` by `offline-cli`. It needs no account: anyone who can read the data directory already has every call. While Finchvox runs, the database is locked, so the command stops and says so; download from the session page instead.
+
+To load that zip elsewhere, use **Import session** on the destination Finchvox's **Sessions** list. An import with the same session ID replaces the saved copy. An exact retry of an already attached redirected upload leaves the imported report and audio in place. New uploads can still add evidence, so end the call first if you want the archive to be the only evidence in the replacement. Check it for sensitive data before sharing.
 
 Use **Delete session** on the session page. Only the operator can import, replace or delete a session. Replay and analysis hide the call together, and later uploads for the deleted trace cannot recreate it. Deletion does not remove copies in LiveKit Cloud, backups, `console-recordings/`, or exported ZIPs.
 

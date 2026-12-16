@@ -23,6 +23,7 @@ from finchvox.collector.ingest_routes import connection_settings
 from finchvox.shared_accounts import (
     BROWSER_SESSION_SECONDS,
     AccountError,
+    Identity,
     account_name,
     secret_digest,
 )
@@ -246,10 +247,21 @@ class SharedAccess:
         role, action, call_id = _operation(method, path)
         identity = None
         response = None
+        via_key = False
         if role == "closed":
             response = JSONResponse({"detail": "Not found"}, 404)
         elif role in {"browser", "operator"}:
             identity = await run_in_threadpool(self.accounts.identify, request.cookies.get(self.cookie, ""), "browser")
+            # A content key reads what its account's replay page reads, and nothing else:
+            # no pages, no writes, no operator routes. It needs no Origin header or cookie.
+            if identity is None and role == "browser" and method in _READ and path.startswith("/api/") and (
+                key := bearer(request)
+            ):
+                identity = await run_in_threadpool(self.accounts.identify, key, "reader")
+                via_key = identity is not None
+                if via_key:
+                    # Even an operator's key reads as a teammate: it never gets operator-only data.
+                    identity = Identity(identity.name, False)
             if identity is None:
                 if method == "GET" and not path.startswith("/api/"):
                     setup = await run_in_threadpool(self.accounts.needs_setup)
@@ -284,7 +296,11 @@ class SharedAccess:
         request.state.identity = identity
         if role == "timing":
             request.state.analysis_scope = secret_digest(bearer(request))
-        if action in {"replay_open", "content_read"} and not self._first_read(action, identity.name, call_id):
+        # The audit names the account either way and says when a key, not the browser, read the call.
+        audit_name = f"{identity.name} (content key)" if via_key else None
+        if action in {"replay_open", "content_read"} and not self._first_read(
+            action, audit_name or identity.name, call_id,
+        ):
             action = None
 
         async def send_response(message):
@@ -299,7 +315,9 @@ class SharedAccess:
                     ])
                     message["headers"] = headers
                 if action:
-                    name = getattr(request.state, "signed_in", None) or (identity.name if identity else None)
+                    name = getattr(request.state, "signed_in", None) or audit_name or (
+                        identity.name if identity else None
+                    )
                     await run_in_threadpool(self.audit.record, name, action, call_id, message["status"])
             await send(message)
 
@@ -513,20 +531,27 @@ def register_shared_routes(app, accounts, audit, origin):
             return connect_page()
         return connect_page(connection_settings(origin, accounts.deployment(first_deployment)))
 
-    def timing_page(token=None, *, revoked=False):
-        return _page("timing.html", "Script timing access", eyebrow="Settings", signed_in=True,
-                     script="/js/connect.js", token=token, revoked=revoked)
+    def timing_page(notice=None):
+        """`notice` is {"kind": "script"|"reader", "token": str|None}: a new key, or a revoked one."""
+        return _page("timing.html", "Script and agent access", eyebrow="Settings", signed_in=True,
+                     script="/js/connect.js", notice=notice or {}, origin=origin)
 
     @app.get("/settings/timing")
     def script_page():
         return timing_page()
 
+    # A browser session, not a key, issues keys: a content key cannot create another key.
     @app.post("/settings/timing", max_body_size=4096)
     def script_credential(request: Request, action: _TEXT):
-        if action not in {"issue", "revoke"}:
+        actions = {
+            "issue": ("script", False), "revoke": ("script", True),
+            "issue-reader": ("reader", False), "revoke-reader": ("reader", True),
+        }
+        if action not in actions:
             raise HTTPException(400)
+        purpose, revoke = actions[action]
         try:
-            token = accounts.script_credential(request.state.identity.name, revoke=action == "revoke")
+            token = accounts.script_credential(request.state.identity.name, revoke=revoke, purpose=purpose)
         except AccountError as error:
             raise HTTPException(401, str(error)) from error
-        return timing_page(token, revoked=not token)
+        return timing_page({"kind": purpose, "token": token})

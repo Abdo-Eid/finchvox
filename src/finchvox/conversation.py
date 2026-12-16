@@ -2,6 +2,25 @@ from dataclasses import asdict, dataclass
 
 from finchvox.trace_fields import timestamp_nano
 
+SPOKEN = "spoken"
+PARTLY_PLAYED = "partly_played"
+ABANDONED = "abandoned"
+
+
+def agent_turn_status(span: dict) -> str:
+    """What the caller heard of a LiveKit agent turn.
+
+    LiveKit marks a turn ``lk.interrupted`` both when the caller cut the agent
+    off mid-sentence and when the agent dropped a draft because more caller
+    speech arrived. ``lk.playout.position`` separates the two: how many seconds
+    had played when it stopped. Only spoken turns reach LiveKit's chat history.
+    """
+    normalized = span.get("_normalized", {})
+    if not normalized.get("interrupted"):
+        return SPOKEN
+    played = normalized.get("playout_position_seconds")
+    return PARTLY_PLAYED if played and played > 0 else ABANDONED
+
 
 @dataclass
 class Message:
@@ -10,6 +29,8 @@ class Message:
     timestamp: int
     was_interrupted: bool
     span_ids: list[str]
+    # For LiveKit agent turns: spoken, partly_played or abandoned.
+    turn_status: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -186,13 +207,18 @@ class Conversation:
         descendants = self._get_descendants(turn)
         preferred_categories = ("stt",) if role == "user" else ("tts", "llm")
         for category in preferred_categories:
-            matching = [
-                span
-                for span in descendants
-                if span.get("_normalized", {}).get("category") == category
-            ]
+            matching = sorted(
+                (span for span in descendants
+                 if span.get("_normalized", {}).get("category") == category
+                 and self._get_span_text(span)),
+                key=lambda span: timestamp_nano(span.get("start_time_unix_nano")) or 0,
+            )
+            # An interrupted LiveKit turn can hold several model drafts, each
+            # replacing the last as more caller speech arrived. Only the latest
+            # could have played, so joining them would misstate what was said.
+            if matching and turn.get("name") == "agent_turn" and agent_turn_status(turn) != SPOKEN:
+                matching = matching[-1:]
             texts = [self._get_span_text(span) for span in matching]
-            texts = [text for text in texts if text]
             if texts:
                 return " ".join(dict.fromkeys(texts)), [
                     turn.get("span_id_hex"),
@@ -225,6 +251,7 @@ class Conversation:
                         and bool(turn.get("_normalized", {}).get("interrupted"))
                     ),
                     span_ids=[span_id for span_id in span_ids if span_id],
+                    turn_status=agent_turn_status(turn) if turn.get("name") == "agent_turn" else None,
                 )
             )
         return messages

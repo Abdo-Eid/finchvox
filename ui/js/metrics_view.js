@@ -225,11 +225,9 @@ function metricsViewMixin() {
 
         createLatencyChartConfig(seriesData) {
             const color = window.FinchvoxPreferences.cssToken('--chart-latency', '#10b981');
-            const dataPoints = seriesData.data_points.map(p => ({
-                x: p.relative_time_ms / 1000,
-                y: p.latency_ms,
-                span_id: p.span_id
-            }));
+            const toPoint = p => ({ x: p.relative_time_ms / 1000, y: p.latency_ms, span_id: p.span_id });
+            const dataPoints = seriesData.data_points.map(toPoint);
+            const estimatedPoints = (seriesData.estimated_data_points || []).map(toPoint);
 
             return {
                 type: 'line',
@@ -247,6 +245,16 @@ function metricsViewMixin() {
                         pointBorderWidth: 1,
                         tension: 0.1,
                         fill: true
+                    }, {
+                        // Estimates are separate hollow points, never joined into the measured line.
+                        label: 'Estimated',
+                        data: estimatedPoints,
+                        showLine: false,
+                        pointRadius: 4,
+                        pointHoverRadius: 5,
+                        pointBackgroundColor: 'transparent',
+                        pointBorderColor: color,
+                        pointBorderWidth: 2
                     }]
                 },
                 options: this.createLatencyChartOptions(color)
@@ -285,16 +293,24 @@ function metricsViewMixin() {
                         if (!items.length) return '';
                         return `Time: ${this.formatMetricsTime(items[0].parsed.x)}`;
                     },
-                    label: (context) => `Latency: ${context.parsed.y.toFixed(1)}ms`
+                    label: (context) => context.datasetIndex === 1
+                        ? `Estimated: ${context.parsed.y.toFixed(1)}ms (not measured by LiveKit)`
+                        : `Latency: ${context.parsed.y.toFixed(1)}ms`
                 }
             };
         },
 
-        handleLatencyChartClick(elements) {
-            if (!elements || elements.length === 0) return;
+        // Dataset 0 is LiveKit's measured replies; dataset 1 holds the estimates.
+        latencyChartPoint(elements) {
+            if (!elements || elements.length === 0) return null;
+            const { datasetIndex, index } = elements[0];
+            const latency = this.metricsData.user_bot_latency;
+            const points = datasetIndex === 1 ? latency.estimated_data_points : latency.data_points;
+            return points?.[index] || null;
+        },
 
-            const dataIndex = elements[0].index;
-            const dataPoint = this.metricsData.user_bot_latency.data_points[dataIndex];
+        handleLatencyChartClick(elements) {
+            const dataPoint = this.latencyChartPoint(elements);
             if (!dataPoint) return;
 
             const span = this.spans.find(s => s.span_id_hex === dataPoint.span_id);
@@ -304,12 +320,7 @@ function metricsViewMixin() {
         },
 
         handleLatencyChartHover(elements) {
-            if (!elements || elements.length === 0) {
-                return;
-            }
-
-            const dataIndex = elements[0].index;
-            const dataPoint = this.metricsData.user_bot_latency.data_points[dataIndex];
+            const dataPoint = this.latencyChartPoint(elements);
             if (!dataPoint) return;
 
             this.showMarkerFromMetrics(dataPoint.relative_time_ms / 1000);
@@ -320,6 +331,52 @@ function metricsViewMixin() {
                 return null;
             }
             return this.metricsData.user_bot_latency.stats;
+        },
+
+        // Replies LiveKit timed out of those the caller heard in full, shown only when some are missing.
+        getReplyCoverage() {
+            const latency = this.metricsData?.user_bot_latency;
+            const replies = latency?.reply_count;
+            const measured = latency?.timed_reply_count;
+            if (!Number.isInteger(replies) || !Number.isInteger(measured) || measured >= replies) return '';
+            const estimated = latency.estimated_data_points?.length || 0;
+            const estimates = estimated
+                ? ` ${estimated} of the others ${estimated === 1 ? 'is' : 'are'} estimated from when the caller stopped and the agent started speaking (hollow points, not in p95).`
+                : '';
+            return `LiveKit timed ${measured} of the ${replies} replies the caller heard in full. It doesn't time a reply that restarted because the caller kept talking.${estimates}`;
+        },
+
+        // LiveKit's STT series is the wait for the final transcript (lk.transcription_delay),
+        // not a first-byte time; Pipecat's is the STT service's TTFB.
+        serviceKicker(service) {
+            if (service === 'llm') return 'TTFT';
+            if (service === 'stt' && this.platform === 'livekit') return 'Wait for final transcript';
+            return 'TTFB';
+        },
+
+        // Agent turns split by what the caller heard, so "turns" never stands in for "replies".
+        getTurnCountRows() {
+            const counts = this.metricsData?.turn_counts;
+            if (!counts) return [];
+            return [
+                ['Caller turns', counts.caller],
+                ['Agent turns spoken', counts.spoken],
+                ['Cut off after starting to play', counts.partly_played],
+                ['Drafts dropped before playing', counts.abandoned],
+                ['Agent turns with no speech (tool calls, closing)', counts.without_speech],
+            ].map(([label, value]) => ({ label, value }));
+        },
+
+        // End of turn already includes the wait for the final transcript, so the two are never added.
+        turnStageLabel(name) {
+            const labels = {
+                transcription: 'Wait for final transcript',
+                endpointing: 'End of turn (includes transcript wait)',
+                turn_hook: 'Turn hook',
+                queue_wait: 'Queue wait',
+                playback: 'Playback',
+            };
+            return labels[name] || name.replaceAll('_', ' ');
         },
 
         selectMetricsSpan(spanId) {

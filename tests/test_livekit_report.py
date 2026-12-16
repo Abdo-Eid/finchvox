@@ -2,6 +2,8 @@ from finchvox.livekit_report import (
     report_events,
     report_messages,
     timestamp_to_unix_nano,
+    with_caller_turns_missing_from_history,
+    with_unheard_agent_turns,
 )
 
 
@@ -63,6 +65,73 @@ def test_report_messages_preserve_metrics_and_pair_span_ids():
 
     assert report_messages(report, trace_messages[1:])[0]["span_ids"] == []
     assert report_messages(report, trace_messages + trace_messages)[1]["span_ids"] == []
+
+
+def test_repeated_caller_text_pairs_in_time_order():
+    def said(item_id: str, at: float) -> dict:
+        return {"id": item_id, "type": "message", "role": "user", "content": ["zero 17"], "created_at": at}
+
+    report = {"chat_history": {"items": [said("second", 1_700_000_090.0), said("first", 1_700_000_036.0)]}}
+    trace_messages = [
+        {"role": "user", "content": "zero 17", "span_ids": ["turn-a"]},
+        {"role": "user", "content": "zero 17", "span_ids": ["turn-d"]},
+    ]
+
+    messages = report_messages(report, trace_messages)
+
+    assert [(m["id"], m["span_ids"]) for m in messages] == [("first", ["turn-a"]), ("second", ["turn-d"])]
+    assert all(m["span_ids"] == [] for m in report_messages(report, trace_messages[:1]))
+
+
+def test_unheard_agent_turns_join_the_history_once_in_time_order():
+    history = [
+        {"role": "user", "content": "zero 17", "timestamp": 10, "span_ids": ["caller"]},
+        {"role": "assistant", "content": "Got it", "timestamp": 30, "span_ids": ["reply"]},
+    ]
+    trace = [
+        {"role": "user", "content": "zero 17", "timestamp": 10, "span_ids": ["caller"], "turn_status": None},
+        {"role": "assistant", "content": "017", "timestamp": 20, "span_ids": ["draft"], "turn_status": "abandoned"},
+        {"role": "assistant", "content": "Got it", "timestamp": 30, "span_ids": ["reply"], "turn_status": "spoken"},
+        # Already linked to a history message, so it isn't added a second time.
+        {"role": "assistant", "content": "Got it", "timestamp": 30, "span_ids": ["reply"], "turn_status": "partly_played"},
+    ]
+
+    merged = with_unheard_agent_turns(history, trace)
+
+    assert [(m["span_ids"][0], m.get("turn_status")) for m in merged] == [
+        ("caller", None), ("draft", "abandoned"), ("reply", None),
+    ]
+    assert merged[1]["source"] == "opentelemetry"
+    assert with_unheard_agent_turns(history, trace[:1]) is history
+
+
+def test_caller_turn_left_out_of_the_history_is_added_only_when_every_history_turn_is_linked():
+    # A history message's time is its creation, after the caller stopped; its speech start is earlier.
+    history = [
+        {"role": "user", "content": "All good", "timestamp": 30, "speech_start_time_unix_nano": 10,
+         "span_ids": ["confirm"]},
+        {"role": "assistant", "content": "Order placed", "timestamp": 50, "speech_start_time_unix_nano": 60,
+         "span_ids": ["reply"]},
+    ]
+    trace = [
+        {"role": "user", "content": "All good", "timestamp": 10, "span_ids": ["confirm"]},
+        # Said while the reply in progress couldn't be interrupted, so LiveKit dropped it.
+        {"role": "user", "content": "Like that", "timestamp": 25, "span_ids": ["dropped"]},
+        {"role": "assistant", "content": "Order placed", "timestamp": 35, "span_ids": ["reply"],
+         "turn_status": "spoken"},
+    ]
+
+    merged = with_caller_turns_missing_from_history(history, trace)
+
+    assert [(m["content"], m.get("turn_status"), m.get("source")) for m in merged] == [
+        ("All good", None, None),
+        ("Like that", "not_in_history", "opentelemetry"),
+        ("Order placed", None, None),
+    ]
+    # An unlinked history message might be the same turn under other text, so nothing is added.
+    unlinked = [{**history[0], "content": "All good, thanks", "span_ids": []}, history[1]]
+    assert with_caller_turns_missing_from_history(unlinked, trace) is unlinked
+    assert with_caller_turns_missing_from_history(history, trace[:1] + trace[2:]) is history
 
 
 def test_report_events_combine_tool_output_and_handoff():

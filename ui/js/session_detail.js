@@ -350,6 +350,8 @@ function sessionDetailApp() {
 
             if (this.platform === 'livekit' && this.conversationMessages?.length) {
                 return this.conversationMessages.map((message, index) => {
+                    // A dropped draft never played, so it has no place on the audio lanes.
+                    if (message.turn_status === 'abandoned') return null;
                     const span = this.getMessageSpan(message);
                     if (!span) return null;
                     const startMs = Number(this.getMessageTimestamp(message)) / 1_000_000;
@@ -458,21 +460,52 @@ function sessionDetailApp() {
                 ['llm_node_ttft', 'LLM TTFT'],
                 ['tts_node_ttfb', 'TTS TTFB'],
                 ['transcription_delay', 'STT'],
-                ['end_of_turn_delay', 'EOU'],
+                ['end_of_turn_delay', 'EOU (incl. STT)'],
                 ['playback_latency', 'Playback'],
             ];
             return definitions.flatMap(([key, label]) => {
                 const raw = metrics[key];
                 const seconds = Number(raw);
                 if (raw === null || raw === undefined || !Number.isFinite(seconds)) return [];
-                return [{ key, label, value: `${Math.round(seconds * 1000)} ms` }];
+                return [{ key, label, value: this.formatStageMs(key, seconds * 1000) }];
             });
+        },
+
+        // LiveKit reports max(final transcript - caller stop, 0): an exact 0 means the
+        // final transcript was ready before the caller was judged to have stopped.
+        formatStageMs(key, ms) {
+            const early = ['transcription_delay', 'transcription'].includes(key) && ms === 0;
+            return early ? '0 ms (ready before stop)' : `${Math.round(ms)} ms`;
+        },
+
+        // LiveKit agent turns, and caller turns missing from the history, carry turn_status;
+        // other messages only know they were interrupted.
+        messageStatusLabel(message) {
+            if (message?.turn_status === 'abandoned') return 'draft, not played';
+            if (message?.turn_status === 'partly_played') return 'cut off';
+            if (message?.turn_status === 'not_in_history') return 'not in chat history';
+            return message?.was_interrupted ? 'interrupted' : '';
+        },
+
+        messageStatusTitle(message) {
+            if (message?.turn_status === 'abandoned') {
+                return 'The agent dropped this draft before any of it played, usually because the caller kept talking. It is not in LiveKit\'s chat history.';
+            }
+            if (message?.turn_status === 'partly_played') {
+                return 'This reply started playing and was interrupted, so the caller heard only its start. It is not in LiveKit\'s chat history.';
+            }
+            if (message?.turn_status === 'not_in_history') {
+                return 'LiveKit transcribed this caller turn but left it out of its chat history, so the agent\'s model did not receive these words. The text comes from the trace.';
+            }
+            return '';
         },
 
         formatTranscriptConfidence(message) {
             const raw = message?.transcript_confidence;
             const confidence = Number(raw);
             if (raw === null || raw === undefined || !Number.isFinite(confidence)) return '';
+            // Some speech providers report 1.0 for every transcript; a constant 100% says nothing.
+            if (confidence >= 1) return '';
             return `${(confidence * 100).toFixed(confidence >= 0.995 ? 0 : 1)}%`;
         },
 

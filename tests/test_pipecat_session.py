@@ -238,7 +238,11 @@ def eventually(read, done, seconds=10):
 
 def test_a_pipecat_session_sent_by_the_client_replays_end_to_end(listening_server):
     """Traces, logs, audio parts and environment, sent by finchvox.pipecat's own
-    client code with an upload credential, then read back through the UI API."""
+    client code with an upload credential, then read back through the UI API.
+
+    Needs the real Pipecat SDK, so it runs with the release-time Pipecat checks
+    in docs/DEVELOPMENT.md; the rest of this file needs no Pipecat install."""
+    pytest.importorskip("pipecat")
     from finchvox.environment import EnvironmentSpanProcessor, capture_environment
     from finchvox.pipecat import FinchvoxProcessor
 

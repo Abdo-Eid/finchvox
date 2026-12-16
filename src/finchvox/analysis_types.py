@@ -22,7 +22,7 @@ _TIMESTAMP = re.compile(
 DatasetName = Literal["sessions", "replies", "spans"]
 FilterOperator = Literal["eq", "ne", "gt", "gte", "lt", "lte", "is_null", "not_null"]
 Cursor = Annotated[str, Field(pattern=CURSOR_PATTERN)]
-ReplySource = Literal["span", "livekit_session_report"]
+ReplySource = Literal["span", "livekit_session_report", "estimate"]
 Timestamp = Annotated[str, Field(pattern=f"^{_TIMESTAMP.pattern}$", max_length=35)]
 
 
@@ -109,12 +109,18 @@ class SessionRow(Labels):
     duration_ms: float | None
     agent_turn_count: int
     measured_reply_count: int
-    reply_timing_source: ReplySource | None
+    reply_timing_source: Literal["span", "livekit_session_report"] | None
     max_reply_latency_ms: float | None
     max_reply_span_id: str | None
     tool_error_count: int
+    heard_reply_count: int | None
+    timed_reply_count: int | None
+    estimated_reply_count: int
+    max_estimated_reply_latency_ms: float | None
+    max_estimated_reply_span_id: str | None
     session_url: str
     max_reply_trace_url: str | None
+    max_estimated_reply_trace_url: str | None
 
 
 class ReplyRow(Labels):

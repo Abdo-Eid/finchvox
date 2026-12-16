@@ -30,6 +30,12 @@ To find saved sessions with a measured reply over three seconds, save this examp
 
 For a small window, use `examples.reply_overview` from the catalog. If there is no `next_cursor`, one page has the measured, missing, and slow sessions. Read only the slowest cited turn to see its model and speech timings.
 
+### Replies LiveKit didn't time
+
+LiveKit doesn't time a reply that restarted because the caller kept talking, and those are often the slowest replies. `max_reply_latency_ms` only covers measured replies, so a slow restart doesn't show there. Each session row says how complete its timings are: `heard_reply_count` is the number of replies the caller heard in full, and `timed_reply_count` is how many of those LiveKit timed. For the untimed ones, Finchvox estimates the wait from the session report: the agent's speech start minus the caller's last speech stop since the previous reply. That's the same estimate as the hollow points on the replay chart. To find sessions with a slow untimed reply, repeat the query with `max_estimated_reply_latency_ms` in place of `max_reply_latency_ms` (`examples.slow_untimed_replies`). Report an estimate as an estimate, for example: "LiveKit timed 13 of 17 replies, the slowest at 2.8 s; one untimed reply took about 4.9 s by the speech times."
+
+`measured_reply_count` counts every LiveKit timing, which can include a reply that was cut off after it started playing. That's why it can be larger than `timed_reply_count`. In the `replies` dataset, estimates are rows with `source` set to `estimate`. Filter on `source` `ne` `estimate` to count measurements only.
+
 ## Find a failed tool step
 
 Use `examples.tool_errors` from the catalog or query the `spans` dataset for `category` equal to `"tool"` and `is_error` equal to `true`. Open the result’s `trace_url` on your Finchvox server for the exact failed step. For a small window, `examples.tool_context` can show failed steps, their parent steps, and later attempts in one page. A later attempt without an error flag can suggest a retry.
@@ -39,12 +45,12 @@ Use `examples.tool_errors` from the catalog or query the `spans` dataset for `ca
 | Dataset | One row represents | Time used by queries |
 | --- | --- | --- |
 | `sessions` | One saved trace archive. A LiveKit call can produce more than one trace. | Earliest recorded span start |
-| `replies` | One recorded end-to-end reply measurement. A measured zero counts. | Reply span start or report message creation time |
+| `replies` | One end-to-end reply timing: a LiveKit measurement (a measured zero counts) or, with `source` `estimate`, an estimate for a reply LiveKit didn't time. | Reply span start or report message creation time |
 | `spans` | One saved step, such as `llm_request` or `function_tool`. | Recorded span start |
 
 Reply latency describes what the SDK measured rather than what the caller heard. Model, speech, and tool timings can overlap. A report measurement can link to a saved turn, but `turn.timings` contains only measurements recorded on the turn span itself.
 
-For comparisons, use `service_name`, `service_version`, or `deployment_id`. Spans and replies measured on those spans use the emitting service’s labels. Report measurements have no service label. Sessions use labels from `agent_session`, or from the trace when the service and its labels can be identified without ambiguity.
+For comparisons, use `service_name`, `service_version`, or `deployment_id`. Spans and replies measured on those spans use the emitting service’s labels. Report measurements and estimates have no service label. Sessions use labels from `agent_session`, or from the trace when the service and its labels can be identified without ambiguity.
 
 Check `index` for counts of saved sessions, replies, and spans without the timestamps the query needs. A reply without a timestamp still counts toward its session’s reply statistics, but it cannot match a `replies` time window. For missing results, see [Troubleshooting](../../guides/troubleshooting/#replay-works-but-analysis-results-are-missing).
 
@@ -75,7 +81,7 @@ finchvox logout --url http://127.0.0.1:3000
 
 For a network instance, use its HTTPS origin, for example `https://127.0.0.1:3443`. The browser asks you to allow timing access, then hands a one-time code to the CLI on the same computer. The CLI stores its own credential in the OS credential store for that origin, which needs the CLI extra: install `finchvox[cli]` (the server and its container image leave it out). Scripts can skip sign-in and set `FINCHVOX_TIMING_TOKEN` instead. The credential expires after 30 days. Logout revokes that device's CLI credential and keeps the browser signed in. Pass `--ca-file /path/to/company-ca.pem` on each command if your Python environment does not trust the issuing certificate.
 
-For unattended scripts, use **Settings → Script timing access** in a signed-in browser. Supply the credential as an `Authorization: Bearer …` header or give it to the bundled CLI through `FINCHVOX_TIMING_TOKEN`. Issuing a replacement or pressing **Revoke script credential** invalidates the previous script credential. Use HTTPS when the address is not loopback. A timing credential can read the four versioned analysis operations; evidence links open under a separate browser session. It cannot fetch recordings, raw traces, transcripts, tool payloads, or archives.
+For unattended scripts, use **Settings → Script and agent access** in a signed-in browser and choose **Create timing key**. Supply the credential as an `Authorization: Bearer …` header or give it to the bundled CLI through `FINCHVOX_TIMING_TOKEN`. Creating a replacement or pressing **Revoke** invalidates the previous one. An AI agent that also needs transcripts and audio uses a [content key](../settings/#let-an-ai-agent-read-calls) from the same page instead. Use HTTPS when the address is not loopback. A timing credential can read the four versioned analysis operations; evidence links open under a separate browser session. It cannot fetch recordings, raw traces, transcripts, tool payloads, or archives.
 
 ## Send a query from Python
 

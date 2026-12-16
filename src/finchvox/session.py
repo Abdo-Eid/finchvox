@@ -108,12 +108,15 @@ class Session:
             min_start, max_end = trace_bounds(spans)
             adapter = get_adapter(spans)
             turn_span_names = adapter.get_turn_span_names()
-            for span in spans:
+            # Normalize copies: normalize_span writes `_normalized` into the dict it
+            # gets, and these are the stored records that /raw and the ZIP return.
+            normalized = [adapter.normalize_span(dict(span)) for span in spans]
+            for span in normalized:
                 if span.get("name") in turn_span_names:
                     turn_count += 1
-                if adapter.normalize_span(span).get("_normalized", {}).get("is_error"):
+                if span["_normalized"].get("is_error"):
                     self._error_count += 1
-            service_name = session_labels(spans)["service_name"]
+            service_name = session_labels(normalized)["service_name"]
             self._platform = adapter.get_platform()
         except MALFORMED_SESSION_ERRORS as e:
             self.load_error = str(e) or type(e).__name__

@@ -32,6 +32,12 @@ class SessionRecord:
     max_reply_latency_ms: float | None
     max_reply_span_id: str | None
     tool_error_count: int
+    # Replay's reply_count and timed_reply_count; None without LiveKit turn spans.
+    heard_reply_count: int | None
+    timed_reply_count: int | None
+    estimated_reply_count: int
+    max_estimated_reply_latency_ms: float | None
+    max_estimated_reply_span_id: str | None
 
 
 @dataclass(frozen=True)
@@ -128,11 +134,12 @@ def build_analysis_records(
             turn_timings=turn_timings,
         ))
 
-    metrics = Metrics(unique)
-    measurements = metrics.reply_measurements()
-    if not measurements and report:
-        messages = report_messages(report, Conversation(unique).to_dict_list())
-        measurements = Metrics(unique, report_messages=messages).reply_measurements()
+    # The same inputs as replay's /metrics, so both report the same timings.
+    messages = report_messages(report, Conversation(unique).to_dict_list()) if report else []
+    metrics = Metrics(unique, report_messages=messages)
+    measurements = metrics.reply_measurements() + metrics.estimated_reply_measurements()
+    measurements.sort(key=lambda point: (point.timestamp_nano is None, point.timestamp_nano or 0))
+    counts = metrics.livekit_turn_counts() or {}
 
     replies = [
         ReplyRecord(
@@ -146,17 +153,25 @@ def build_analysis_records(
         )
         for index, point in enumerate(measurements)
     ]
-    slowest = max(replies, key=lambda reply: reply.reply_latency_ms, default=None)
+    measured = [reply for reply in replies if reply.source != "estimate"]
+    estimated = [reply for reply in replies if reply.source == "estimate"]
+    slowest = max(measured, key=lambda reply: reply.reply_latency_ms, default=None)
+    slowest_estimate = max(estimated, key=lambda reply: reply.reply_latency_ms, default=None)
     session = SessionRecord(
         session_id=session_id,
         start_time=origin,
         duration_ms=elapsed_ms(origin, end),
         **{key: _text(value) for key, value in session_labels(unique).items()},
         agent_turn_count=sum(span.get("name") == "agent_turn" for span in unique),
-        measured_reply_count=len(replies),
+        measured_reply_count=len(measured),
         reply_timing_source=slowest.source if slowest else None,
         max_reply_latency_ms=slowest.reply_latency_ms if slowest else None,
         max_reply_span_id=slowest.span_id if slowest else None,
         tool_error_count=sum(row.category == "tool" and row.is_error for row in span_rows),
+        heard_reply_count=counts.get("replies"),
+        timed_reply_count=counts.get("timed_replies"),
+        estimated_reply_count=len(estimated),
+        max_estimated_reply_latency_ms=slowest_estimate.reply_latency_ms if slowest_estimate else None,
+        max_estimated_reply_span_id=slowest_estimate.span_id if slowest_estimate else None,
     )
     return AnalysisRecords(session, replies, span_rows)

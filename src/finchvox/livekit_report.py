@@ -97,17 +97,27 @@ def _chat_items(report: dict[str, Any]) -> list[dict[str, Any]]:
 def _pair_span_ids(
     report_messages: list[dict[str, Any]], trace_messages: list[dict[str, Any]]
 ) -> None:
-    """Link only text that occurs once for that speaker in each stream."""
+    """Link text that occurs the same number of times for that speaker in each stream.
+
+    Both lists are in time order, so the nth report message with a given text
+    pairs with the nth trace message with that text. A caller can say the same
+    words twice, such as the start of a phone number. When the counts differ,
+    a message was merged or dropped in one stream, and a link could point at
+    the wrong turn, so those messages stay unlinked.
+    """
     matches = defaultdict(list)
     for message in trace_messages:
         if content := message.get("content"):
             matches[message.get("role"), content].append(message)
     counts = Counter((message["role"], message["content"]) for message in report_messages)
+    seen = Counter()
     for message in report_messages:
         key = (message["role"], message["content"])
         candidates = matches.get(key, [])
-        if counts[key] == len(candidates) == 1:
-            message["span_ids"] = list(candidates[0].get("span_ids") or [])
+        if counts[key] != len(candidates):
+            continue
+        message["span_ids"] = list(candidates[seen[key]].get("span_ids") or [])
+        seen[key] += 1
 
 
 def report_messages(
@@ -145,6 +155,73 @@ def report_messages(
     if trace_messages:
         _pair_span_ids(messages, trace_messages)
     return messages
+
+
+NOT_IN_HISTORY = "not_in_history"
+
+
+def _in_spoken_order(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order by speech start, else message time, as the transcript view does.
+
+    A history message's time is when LiveKit created it, near the end of the
+    turn; a trace turn's time is when the turn started. Speech start is the
+    time both have in common.
+    """
+    return sorted(
+        messages,
+        key=lambda message: int(message.get("speech_start_time_unix_nano") or message.get("timestamp") or 0),
+    )
+
+
+def with_caller_turns_missing_from_history(
+    report_messages: list[dict[str, Any]], trace_messages: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Add caller turns that LiveKit committed but left out of its chat history.
+
+    LiveKit can drop a caller turn after committing it, for example when the
+    reply in progress can't be interrupted and the session discards that
+    speech (``discard_audio_if_uninterruptible``). The agent's model never
+    receives those words; only the trace keeps them. A history message can
+    hold different text from its trace turn, for example when an
+    ``on_user_turn_completed`` hook edits it, so a trace turn is added only
+    when every caller message in the history is linked to its trace turn. An
+    unlinked trace turn then cannot be a history message under other text.
+    """
+    callers = [message for message in report_messages if message.get("role") == "user"]
+    if not all(message.get("span_ids") for message in callers):
+        return report_messages
+    linked = {span_id for message in callers for span_id in message["span_ids"]}
+    missing = [
+        {**message, "source": "opentelemetry", "turn_status": NOT_IN_HISTORY}
+        for message in trace_messages
+        if message.get("role") == "user" and not linked.intersection(message.get("span_ids") or [])
+    ]
+    if not missing:
+        return report_messages
+    return _in_spoken_order(report_messages + missing)
+
+
+def with_unheard_agent_turns(
+    report_messages: list[dict[str, Any]], trace_messages: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Add the agent turns LiveKit left out of its chat history.
+
+    The history holds only replies that played. A draft dropped because the
+    caller kept talking, or a reply cut off after a syllable, exists only in
+    the trace. Adding them shows what the agent was about to say and why the
+    caller heard a false start. A trace turn already linked to a history
+    message is not added twice.
+    """
+    linked = {span_id for message in report_messages for span_id in message.get("span_ids") or []}
+    unheard = [
+        {**message, "source": "opentelemetry"}
+        for message in trace_messages
+        if message.get("turn_status") not in (None, "spoken")
+        and not linked.intersection(message.get("span_ids") or [])
+    ]
+    if not unheard:
+        return report_messages
+    return _in_spoken_order(report_messages + unheard)
 
 
 def _report_span(

@@ -17,7 +17,11 @@ GOOD_SPAN = {"name": "agent_turn", "start_time_unix_nano": "1000000000"}
 SESSION_DATA_ROUTES = ["trace", "raw", "logs", "conversation", "exceptions", "metrics"]
 
 # A nested value deep enough to exhaust Python's recursion limit when decoded.
-_DEEP_VALUE = '{"array_value": {"values": [' * 2000 + "{}" + "]}}" * 2000
+# Each level nests twice (an object and a list). The C decoder's limit differs
+# by platform: 2,000 levels failed on Windows but decoded on Linux, where
+# Python 3.13 allows 10,000, so use far more than any platform allows.
+_DEEP_LEVELS = 20_000
+_DEEP_VALUE = '{"array_value": {"values": [' * _DEEP_LEVELS + "{}" + "]}}" * _DEEP_LEVELS
 
 MALFORMED_TRACE_LINES = [
     pytest.param(b"not json", id="not-json"),
