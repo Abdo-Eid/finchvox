@@ -498,7 +498,7 @@ def register_ui_routes(
         heard in full after first speaking, and `timed_reply_count` how many
         of those LiveKit timed; it leaves out replies restarted by more caller
         speech. `stats.count` counts every LiveKit timing, including a reply
-        that was cut off, like the analysis API's `measured_reply_count`.
+        that was cut off: the analysis API's turns with a `reply_latency_ms`.
         `estimated_data_points` estimate the untimed replies from the report's
         speech times (caller stop to agent start); they are not in `stats`.
         `turn_counts` splits caller and agent turns by what the caller heard:

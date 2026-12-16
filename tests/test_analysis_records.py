@@ -19,6 +19,8 @@ from tests.auth_helpers import client_for
 
 ORIGIN = 1_790_000_000_000_000_000
 PREFIX = "/api/v1"
+TIMED = [{"field": "reply_latency_ms", "op": "not_null"}]
+COUNT = [{"function": "count"}]
 WINDOW = {"from": "2026-09-21T14:13:20Z", "to": "2026-09-21T14:13:25Z"}
 
 
@@ -65,17 +67,18 @@ def test_records_match_replay_and_count_each_saved_step_once():
     records = build_analysis_records("demo-a", saved, report_reply(8))
     replay = Metrics(LiveKitAdapter().normalize_spans(saved)).get_user_bot_latency_series()
 
-    assert records.session.service_name == "test-agent"
-    assert records.session.service_version == "0.5.0"
-    assert records.session.start_time == ORIGIN
-    assert records.session.duration_ms == 1.000005
-    assert records.session.measured_reply_count == replay.stats.count == 2
-    assert records.session.max_reply_latency_ms == replay.stats.max_ms == 3520
-    assert records.session.max_reply_span_id == "slow"
-    assert records.session.tool_error_count == 1
-    assert [row.reply_latency_ms for row in records.replies] == [0, 3520]
-    assert records.replies[0].measured_at == ORIGIN + 1
-    assert {row.source for row in records.replies} == {"span"}
+    assert records.trace.service_name == "test-agent"
+    assert records.trace.service_version == "0.5.0"
+    assert records.trace.start_time == ORIGIN
+    assert records.trace.duration_ms == 1.000005
+    # Every agent turn is a row, timed or not; each saved step once.
+    assert [row.span_id for row in records.turns] == ["zero", "slow", "unmeasured"]
+    timed = [row for row in records.turns if row.reply_latency_ms is not None]
+    assert len(timed) == replay.stats.count == 2
+    assert max(row.reply_latency_ms for row in timed) == replay.stats.max_ms == 3520
+    assert [row.reply_latency_ms for row in timed] == [0, 3520]
+    assert timed[0].started_at == ORIGIN + 1
+    assert {row.reply_latency_source for row in timed} == {"span"}
     assert [row.name for row in records.spans if row.is_error] == ["function_tool"]
     assert "private arguments" not in repr(records)
 
@@ -176,18 +179,16 @@ def test_untimed_reply_is_estimated_and_counted_apart_from_measurements():
     ]
 
     records = build_analysis_records("restart", spans, restarted_reply_report(ORIGIN // second))
-    session = records.session
 
-    # The estimate stays out of every measured field.
-    assert (session.measured_reply_count, session.max_reply_latency_ms) == (1, 1500)
-    assert (session.reply_timing_source, session.max_reply_span_id) == ("span", "timed")
-    assert (session.heard_reply_count, session.timed_reply_count, session.estimated_reply_count) == (2, 1, 1)
-    assert round(session.max_estimated_reply_latency_ms) == 2500
-    assert session.max_estimated_reply_span_id == "restarted"
-    assert [(row.source, round(row.reply_latency_ms), row.span_id) for row in records.replies] == [
-        ("span", 1500, "timed"), ("estimate", 2500, "restarted"),
+    assert [row.role for row in records.turns] == ["caller", "agent", "caller", "agent"]
+    heard = [row for row in records.turns
+             if row.role == "agent" and row.status == "spoken" and row.after_caller_spoke]
+    # Two replies heard, one timed; the estimate stays in its own column.
+    assert [(row.span_id, row.reply_latency_ms, row.reply_latency_source) for row in heard] == [
+        ("timed", 1500, "span"), ("restarted", None, None),
     ]
-    assert records.replies[1].service_name is None
+    assert heard[0].estimated_reply_latency_ms is None
+    assert round(heard[1].estimated_reply_latency_ms) == 2500
 
 
 def test_report_fallback_counts_without_inventing_a_saved_turn():
@@ -198,17 +199,15 @@ def test_report_fallback_counts_without_inventing_a_saved_turn():
         ]),
     ]
     records = build_analysis_records("demo-b", spans, report_reply(0))
-    assert records.session.measured_reply_count == 1
-    assert records.session.max_reply_latency_ms == 0
-    assert records.session.max_reply_span_id is None
-    assert records.replies[0].source == "livekit_session_report"
-    assert records.replies[0].span_id is None
-    assert records.replies[0].measured_at == ORIGIN + 2_000_000_000
+    [unmeasured, unlinked] = records.turns
+    assert (unmeasured.span_id, unmeasured.reply_latency_ms) == ("unmeasured", None)
+    # The report timing could not be paired with a turn: kept as its own row, a measured zero.
+    assert (unlinked.span_id, unlinked.role, unlinked.status) == (None, "agent", None)
+    assert (unlinked.reply_latency_ms, unlinked.reply_latency_source) == (0, "livekit_session_report")
+    assert unlinked.started_at == ORIGIN + 2_000_000_000
 
     records = build_analysis_records("demo-b", spans, None)
-    assert records.session.measured_reply_count == 0
-    assert records.session.max_reply_latency_ms is None
-    assert records.replies == []
+    assert [(row.span_id, row.reply_latency_ms) for row in records.turns] == [("unmeasured", None)]
 
 
 @pytest.mark.parametrize("name", ["agent_turn", "turn"])
@@ -220,18 +219,21 @@ def test_report_measurement_can_cite_an_unambiguously_matched_reply_span(name):
         ], service="voice-agent"),
     ]
     records = build_analysis_records("demo-c", spans, report_reply(1.5))
-    assert records.replies[0].span_id == records.session.max_reply_span_id == "reply"
-    assert records.replies[0].service_name is None
+    [reply] = records.turns
+    assert (reply.span_id, reply.reply_latency_ms, reply.reply_latency_source) == (
+        "reply", 1500, "livekit_session_report",
+    )
+    assert reply.service_name == "voice-agent"  # The turn's own service, now that the timing is on its row.
 
 
 def test_missing_timestamp_and_unsupported_trace_are_distinct():
     turn = span("agent_turn", "reply", attributes=[("lk.e2e_latency", {"double_value": 2.0})])
     del turn["start_time_unix_nano"]
     records = build_analysis_records("untimed", [turn], None)
-    assert records.session.start_time is None
-    assert records.session.duration_ms is None
-    assert records.session.measured_reply_count == 1
-    assert records.replies[0].measured_at is None
+    assert records.trace.start_time is None
+    assert records.trace.duration_ms is None
+    [row] = records.turns
+    assert (row.reply_latency_ms, row.started_at) == (2000, None)
     assert records.spans[0].start_time is None
     chart = Metrics(LiveKitAdapter().normalize_spans([turn])).get_user_bot_latency_series()
     assert chart.stats.count == 1
@@ -284,12 +286,12 @@ def test_malformed_archive_cannot_replace_committed_evidence(tmp_path):
         assert ready_catalog(client)
         assert upload_trace(client, "healthy", span("agent_session", "root")).is_success
         assert upload_trace(client, "replaced", span("agent_session", "root")).is_success
-        assert query_api(client, "sessions")["total_count"] == 2
+        assert query_api(client, "calls")["total_count"] == 2
         assert upload_trace(client, "replaced", span("agent_session", "root"),
                             span(None, "bad")).status_code == 400
-        assert {row["session_id"] for row in query_api(client, "sessions")["rows"]} == {"healthy", "replaced"}
+        assert {row["session_id"] for row in query_api(client, "calls")["rows"]} == {"healthy", "replaced"}
         assert upload_trace(client, "replaced", span("agent_session", "fixed")).status_code == 200
-        assert query_api(client, "sessions")["total_count"] == 2
+        assert query_api(client, "calls")["total_count"] == 2
 
 
 def test_report_targets_exact_trace_even_if_an_alias_differs_only_in_case(tmp_path):
@@ -305,17 +307,17 @@ def test_report_targets_exact_trace_even_if_an_alias_differs_only_in_case(tmp_pa
         response = upload_trace(client, lower, span("agent_session", "root"), turn, report=report_reply(1.5))
         assert response.status_code == 200
         ready_catalog(client, lambda status: status["revision"] != initial)
-        current = query_api(client, "sessions")
+        current = query_api(client, "calls")
         assert current["total_count"] == 2
-        [reply] = query_api(client, "replies")["rows"]
+        [reply] = query_api(client, "turns", filters=TIMED)["rows"]
         assert reply["session_id"] == lower
         assert reply["trace_url"] == f"/sessions/{reply['session_id']}#trace?span=reply"
         assert query_api(client, "spans")["total_count"] == 4
         assert client.get(reply["trace_url"].split("#")[0]).status_code == 200
         assert client.delete(f"/api/sessions/{lower}").status_code == 204
         ready_catalog(client, lambda status: status["revision"] != current["index"]["revision"])
-        assert query_api(client, "replies")["total_count"] == 0
-        assert query_api(client, "sessions")["total_count"] == 1
+        assert query_api(client, "turns", filters=TIMED)["total_count"] == 0
+        assert query_api(client, "calls")["total_count"] == 1
 
 
 def test_partial_session_does_not_borrow_labels_and_legacy_reply_can_cite_its_span():
@@ -326,10 +328,10 @@ def test_partial_session_does_not_borrow_labels_and_legacy_reply_can_cite_its_sp
         ("lk.deployment_id", {"string_value": "another-deployment"}),
     ])
     records = build_analysis_records("partial", [legacy_turn, tool], None)
-    assert records.session.service_name == "voice"
-    assert records.session.deployment_id is None
-    assert records.session.max_reply_span_id == "reply"
-    assert records.replies[0].service_name == "voice"
+    assert records.trace.service_name == "voice"
+    assert records.trace.deployment_id is None
+    [reply] = records.turns
+    assert (reply.span_id, reply.reply_latency_ms, reply.service_name) == ("reply", 1500, "voice")
 
 
 def test_discover_search_count_compare_and_open_evidence(tmp_path):
@@ -350,27 +352,32 @@ def test_discover_search_count_compare_and_open_evidence(tmp_path):
         assert upload_trace(client, "demo-c", span("agent_session", "root", service="support")).is_success
         assert upload_trace(client, "pipecat", span("conversation", "root")).is_success
         catalog = ready_catalog(client)
-        assert catalog["datasets"]["sessions"]["row_unit"] == "saved trace archive"
-        assert catalog["datasets"]["replies"]["fields"]["reply_latency_ms"]["unit"] == "ms"
+        assert catalog["datasets"]["calls"]["row_unit"].startswith("call:")
+        assert catalog["datasets"]["turns"]["fields"]["reply_latency_ms"]["unit"] == "ms"
+        assert catalog["datasets"]["turns"]["fields"]["call_id"]["returned"] is False
         assert len([route for route in client.get("/openapi.json").json()["paths"]
                     if route.startswith(PREFIX)]) == 4
-        rows = query_api(client, "sessions", filters=[
-            {"field": "max_reply_latency_ms", "op": "gt", "value": 3000},
+        assert query_api(client, "calls")["total_count"] == 3  # The Pipecat trace is outside analysis.
+        rows = query_api(client, "turns", filters=[
+            {"field": "reply_latency_ms", "op": "gt", "value": 3000},
         ])
         assert rows["total_count"] == 1
-        assert rows["rows"][0]["max_reply_trace_url"] == "/sessions/demo-a#trace?span=reply"
-        coverage = query_api(client, "sessions", mode="count", group_by=["reply_timing_source"])
-        assert coverage["total_count"] == 3
-        assert coverage["groups"] == [
-            {"values": {"reply_timing_source": None}, "count": 1},
-            {"values": {"reply_timing_source": "span"}, "count": 2},
+        assert rows["rows"][0]["trace_url"] == "/sessions/demo-a#trace?span=reply"
+        assert "call_id" not in rows["rows"][0]
+        coverage = query_api(client, "turns", metrics=COUNT, group_by=["reply_latency_source"],
+                             filters=[{"field": "role", "op": "eq", "value": "agent"}])
+        assert [(group["values"], group["metrics"]) for group in coverage["groups"]] == [
+            ({"reply_latency_source": "span"}, {"count": 2}),
         ]
-        grouped = query_api(client, "replies", mode="count", group_by=["service_name", "service_version"])
-        assert grouped["groups"] == [
-            {"values": {"service_name": "booking", "service_version": "0.5.0"}, "count": 1},
-            {"values": {"service_name": "support", "service_version": "0.5.0"}, "count": 1},
+        assert coverage["coverage"] == {"calls_active": 3, "calls_with_rows": 2}
+        grouped = query_api(client, "turns", metrics=COUNT, group_by=["service_name", "service_version"],
+                            filters=TIMED)
+        assert [(group["values"], group["metrics"]["count"], group["coverage"]) for group in grouped["groups"]] == [
+            ({"service_name": "booking", "service_version": "0.5.0"}, 1, {"calls_with_rows": 1, "calls_active": 1}),
+            # demo-c is a support call with no reply: active, but without a timed row.
+            ({"service_name": "support", "service_version": "0.5.0"}, 1, {"calls_with_rows": 1, "calls_active": 2}),
         ]
-        support = query_api(client, "replies", filters=[
+        support = query_api(client, "turns", filters=[
             {"field": "service_name", "op": "eq", "value": "support"},
         ])
         assert [row["reply_latency_ms"] for row in support["rows"]] == [0]
@@ -407,9 +414,9 @@ def test_replay_and_analysis_use_the_same_span_timing_and_emitting_service(tmp_p
         assert upload_trace(client, "mixed", model, span("agent_session", "root", service="voice-agent",
                                                        version="2.1"), turn, tool).is_success
         ready_catalog(client)
-        session = query_api(client, "sessions")["rows"][0]
-        assert (session["service_name"], session["service_version"]) == ("voice-agent", "2.1")
-        measurement = query_api(client, "replies")["rows"][0]
+        call = query_api(client, "calls")["rows"][0]
+        assert (call["service_name"], call["service_version"]) == ("voice-agent", "2.1")
+        measurement = query_api(client, "turns", filters=TIMED)["rows"][0]
         assert (measurement["service_name"], measurement["service_version"]) == ("voice-agent", "2.1")
         reply = client.get(f"{PREFIX}/sessions/mixed/spans/turn").json()
         replay = client.get("/api/sessions/mixed/trace").json()
@@ -435,32 +442,32 @@ def test_query_window_is_exact_and_cursor_is_bound_to_query_and_revision(tmp_pat
         assert upload_trace(client, "older", span("agent_session", "one", 1)).is_success
         assert upload_trace(client, "newer", span("agent_session", "two", 2)).is_success
         ready_catalog(client)
-        first = query_api(client, "sessions", limit=1)
-        second = query_api(client, "sessions", limit=1, cursor=first["next_cursor"])
+        first = query_api(client, "calls", limit=1)
+        second = query_api(client, "calls", limit=1, cursor=first["next_cursor"])
         assert first["rows"][0]["session_id"] == "newer"
         assert second["rows"][0]["session_id"] == "older"
         assert first["total_count"] == second["total_count"] == 2
-        exact = query_api(client, "sessions", **{
+        exact = query_api(client, "calls", **{
             "from": "2026-09-21T14:13:20.000000001Z",
             "to": "2026-09-21T14:13:20.000000002Z",
         })
         assert [row["session_id"] for row in exact["rows"]] == ["older"]
         wrong_query = client.post(f"{PREFIX}/query", json={
-            "dataset": "sessions", **WINDOW, "limit": 2, "cursor": first["next_cursor"],
+            "dataset": "calls", **WINDOW, "limit": 2, "cursor": first["next_cursor"],
         })
         assert wrong_query.status_code == 400
-        for field, value in [("tool_error_count", "0"), ("start_time); DROP TABLE spans", 0)]:
+        for field, value in [("trace_count", "0"), ("start_time); DROP TABLE spans", 0)]:
             response = client.post(f"{PREFIX}/query", json={
-                "dataset": "sessions", **WINDOW, "filters": [{"field": field, "op": "eq", "value": value}],
+                "dataset": "calls", **WINDOW, "filters": [{"field": field, "op": "eq", "value": value}],
             })
             assert response.status_code == 400
         assert upload_trace(client, "new-archive", span("agent_session", "three", 3)).status_code == 200
         ready_catalog(client, lambda status: status["revision"] != first["index"]["revision"])
         stale = client.post(f"{PREFIX}/query", json={
-            "dataset": "sessions", **WINDOW, "limit": 1, "cursor": first["next_cursor"],
+            "dataset": "calls", **WINDOW, "limit": 1, "cursor": first["next_cursor"],
         })
         assert stale.status_code == 409
-        assert query_api(client, "sessions", mode="count")["total_count"] == 3
+        assert query_api(client, "calls", metrics=COUNT)["total_count"] == 3
 
 
 def test_index_tracks_ingest_late_report_zip_replacement_and_deletion(tmp_path):
@@ -489,9 +496,9 @@ def test_index_tracks_ingest_late_report_zip_replacement_and_deletion(tmp_path):
         })
         assert report.status_code == 202
         ready_catalog(client, lambda status: status["revision"] != current["index"]["revision"])
-        current = query_api(client, "replies")
+        current = query_api(client, "turns", filters=TIMED)
         assert current["rows"][0]["reply_latency_ms"] == 1500
-        assert current["rows"][0]["trace_url"] is None
+        assert current["rows"][0]["trace_url"] is None  # No turn span to pair the report timing with.
 
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w") as buffer:
@@ -501,10 +508,10 @@ def test_index_tracks_ingest_late_report_zip_replacement_and_deletion(tmp_path):
         ready_catalog(client, lambda status: status["revision"] != current["index"]["revision"])
         current = query_api(client, "spans")
         assert [row["span_id"] for row in current["rows"]] == ["replacement"]
-        assert query_api(client, "replies")["total_count"] == 0
+        assert query_api(client, "turns")["total_count"] == 0
         assert client.delete(f"/api/sessions/{session_id}").status_code == 204
         ready_catalog(client, lambda status: status["revision"] != current["index"]["revision"])
-        assert query_api(client, "sessions")["total_count"] == 0
+        assert query_api(client, "calls")["total_count"] == 0
         assert client.get(f"{PREFIX}/sessions/{session_id}/spans").status_code == 404
 
 
@@ -535,15 +542,16 @@ def test_report_after_timed_spans_adds_estimates_to_the_index(tmp_path):
         }).status_code == 202
         ready_catalog(client, lambda status: status["revision"] != timed["index"]["revision"])
 
-        [session] = query_api(client, "sessions")["rows"]
-        assert (session["measured_reply_count"], session["max_reply_latency_ms"]) == (1, 1500)
-        assert (session["estimated_reply_count"], round(session["max_estimated_reply_latency_ms"])) == (1, 2500)
-        replies = query_api(client, "replies", sort={"field": "measured_at", "direction": "asc"})["rows"]
-        assert [(row["source"], round(row["reply_latency_ms"])) for row in replies] == [
-            ("span", 1500), ("estimate", 2500),
+        rows = query_api(client, "turns", sort={"field": "started_at", "direction": "asc"})["rows"]
+        estimate = rows[1]["estimated_reply_latency_ms"]
+        # The trace has no transcript text, so the estimate can't be paired with the turn: it keeps its own row.
+        assert [(row["reply_latency_source"], row["reply_latency_ms"]) for row in rows] == [
+            ("span", 1500), (None, None),
         ]
-        measured = query_api(client, "replies", filters=[{"field": "source", "op": "ne", "value": "estimate"}])
-        assert measured["total_count"] == 1
+        assert rows[0]["estimated_reply_latency_ms"] is None and round(estimate) == 2500
+        assert query_api(client, "turns", filters=TIMED)["total_count"] == 1
+        estimated = query_api(client, "turns", filters=[{"field": "estimated_reply_latency_ms", "op": "not_null"}])
+        assert estimated["total_count"] == 1
 
 
 def test_startup_does_not_scan_old_archives_and_timestamps_remain_optional(tmp_path):
@@ -556,9 +564,9 @@ def test_startup_does_not_scan_old_archives_and_timestamps_remain_optional(tmp_p
         assert client.get("/api/sessions").json()["total_count"] == 0
         assert upload_trace(client, "untimed", untimed).is_success
         status = ready_catalog(client)["index"]
-        assert status["sessions_without_start_time"] == 1
+        assert status["traces_without_start_time"] == 1
         assert status["spans_without_start_time"] == 1
-        assert query_api(client, "sessions")["total_count"] == 0
+        assert query_api(client, "calls")["total_count"] == 0
     with analysis_client(tmp_path) as client:
         assert client.get("/api/sessions/untimed/trace").status_code == 200
         assert original.read_bytes() == contents

@@ -86,6 +86,8 @@ def test_turn_returns_timing_and_only_its_own_relevant_steps(make_client):
     assert detail["span"]["duration_ms"] == 5000
     assert evidence["timings"] == {
         "reply_latency_ms": 3600,
+        "reply_latency_source": "span",
+        "estimated_reply_latency_ms": None,
         "transcription_delay_ms": 0,
         "end_of_turn_delay_ms": 500,
         "turn_hook_ms": None,

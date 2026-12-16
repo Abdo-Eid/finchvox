@@ -56,6 +56,18 @@ def test_init_passes_explicit_privacy_policy(livekit_setup, allow_pii):
     )
 
 
+def test_init_keeps_the_release_from_the_build_stamp(livekit_setup, monkeypatch):
+    """Finchvox compares releases by service.version, which the build stamps in OTEL_RESOURCE_ATTRIBUTES."""
+    from opentelemetry.sdk import trace as sdk_trace
+
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "service.version=r42,service.name=ignored")
+
+    livekit_helpers.init("kebab-voice", capture_logs=False)
+
+    attributes = sdk_trace.TracerProvider.call_args.kwargs["resource"].attributes
+    assert (attributes["service.name"], attributes["service.version"]) == ("kebab-voice", "r42")
+
+
 def test_init_warns_when_the_no_code_hookup_is_also_set(livekit_setup, monkeypatch, caplog):
     monkeypatch.setenv("LIVEKIT_OBSERVABILITY_URL", "http://localhost:3000")
 

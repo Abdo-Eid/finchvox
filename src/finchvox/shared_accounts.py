@@ -2,14 +2,34 @@
 
 import base64
 import hashlib
+import json
 import re
 import secrets
 import time
 from dataclasses import dataclass
 from threading import BoundedSemaphore
 
+import duckdb
 from pwdlib import PasswordHash
 
+from finchvox.recording_store import RecordingStoreMismatch
+
+# The accounts schema holds password hashes and digests of keys that can never be
+# issued again, so it is migrated in place: never rebuilt, dropped or exported.
+ACCOUNTS_VERSION = 1
+_TABLES = """
+    CREATE TABLE IF NOT EXISTS shared.accounts (
+        name VARCHAR PRIMARY KEY, password_hash VARCHAR NOT NULL,
+        operator BOOLEAN NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS shared.credentials (
+        digest VARCHAR PRIMARY KEY, purpose VARCHAR NOT NULL, owner VARCHAR NOT NULL,
+        expires BIGINT NOT NULL, proof VARCHAR
+    );
+"""
+# The statements that move the schema from each version to the next, applied in
+# order inside the startup transaction. Add one entry whenever _TABLES changes.
+_MIGRATIONS: dict[int, tuple[str, ...]] = {}
 _NAME = re.compile(r"[a-z0-9][a-z0-9_.@-]{0,79}")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 _DAY = 86400
@@ -44,6 +64,62 @@ class Identity:
     operator: bool
 
 
+def _layout(db) -> str:
+    rows = db.execute("""
+        SELECT table_name, column_name, ordinal_position, data_type, is_nullable
+        FROM information_schema.columns
+        WHERE table_catalog = current_database() AND table_schema = 'shared' AND table_name <> 'schema_version'
+        ORDER BY table_name, ordinal_position
+    """).fetchall()
+    return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
+
+
+def _expected_layout() -> str:
+    with duckdb.connect() as scratch:
+        scratch.execute("CREATE SCHEMA shared")
+        scratch.execute(_TABLES)
+        return _layout(scratch)
+
+
+def _refuse(reason: str):
+    raise RecordingStoreMismatch(
+        f"The accounts tables in this database {reason}. Nothing was changed. "
+        "Start it with the Finchvox version that last opened it."
+    )
+
+
+def _open_schema(db) -> None:
+    """Create, stamp or migrate the accounts schema. Runs inside the caller's write transaction."""
+    db.execute("CREATE SCHEMA IF NOT EXISTS shared")
+    tables = {name for (name,) in db.execute("""
+        SELECT table_name FROM information_schema.tables
+        WHERE table_catalog = current_database() AND table_schema = 'shared'
+    """).fetchall()}
+    if "schema_version" in tables:
+        stamps = db.execute("SELECT version FROM shared.schema_version").fetchall()
+        if len(stamps) != 1 or not isinstance(stamps[0][0], int):
+            _refuse(f"have {len(stamps)} version stamps instead of one")
+        [(version,)] = stamps
+    elif tables:
+        version = 1  # Finchvox 0.0.19 created version 1 without a stamp.
+    else:
+        db.execute(_TABLES)
+        version = ACCOUNTS_VERSION
+    if version > ACCOUNTS_VERSION:
+        _refuse(f"were written by a newer Finchvox (accounts version {version}; this one reads {ACCOUNTS_VERSION})")
+    while version < ACCOUNTS_VERSION:
+        if version not in _MIGRATIONS:
+            _refuse(f"use accounts version {version}, which this Finchvox cannot migrate")
+        for statement in _MIGRATIONS[version]:
+            db.execute(statement)
+        version += 1
+    if _layout(db) != _expected_layout():
+        _refuse(f"don't match accounts version {ACCOUNTS_VERSION}")
+    db.execute("CREATE TABLE IF NOT EXISTS shared.schema_version (version INTEGER NOT NULL)")
+    db.execute("DELETE FROM shared.schema_version")
+    db.execute("INSERT INTO shared.schema_version VALUES (?)", [version])
+
+
 class SharedAccounts:
     def __init__(self, capture):
         self.capture = capture
@@ -51,17 +127,7 @@ class SharedAccounts:
         self.dummy_hash = self.hasher.hash(secrets.token_urlsafe())
         self.password_slots = BoundedSemaphore(2)
         with capture.write():
-            capture.db.execute("""
-                CREATE SCHEMA IF NOT EXISTS shared;
-                CREATE TABLE IF NOT EXISTS shared.accounts (
-                    name VARCHAR PRIMARY KEY, password_hash VARCHAR NOT NULL,
-                    operator BOOLEAN NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS shared.credentials (
-                    digest VARCHAR PRIMARY KEY, purpose VARCHAR NOT NULL, owner VARCHAR NOT NULL,
-                    expires BIGINT NOT NULL, proof VARCHAR
-                );
-            """)
+            _open_schema(capture.db)
 
     def needs_setup(self) -> bool:
         with self.capture.read() as db:
@@ -96,6 +162,18 @@ class SharedAccounts:
         return db.execute("""
             SELECT owner, proof FROM shared.credentials WHERE digest = ? AND purpose = ? AND expires > ?
         """, [secret_digest(token), purpose, int(time.time())]).fetchone()
+
+    def create_first_admin(self, username: str, password: str) -> bool:
+        """Create the first admin from configuration. False, changing nothing, once any account exists."""
+        name = account_name(username)
+        value = self._new_password(password)
+        with self.capture.write():
+            db = self.capture.db
+            if db.execute("SELECT 1 FROM shared.accounts LIMIT 1").fetchone():
+                return False
+            db.execute("INSERT INTO shared.accounts VALUES (?, ?, ?)", [name, value, True])
+            db.execute("DELETE FROM shared.credentials WHERE purpose = 'setup'")
+        return True
 
     def redeem(self, purpose: str, token: str, username: str, password: str) -> str:
         """Use a setup, invite or reset code. Returns the account name."""

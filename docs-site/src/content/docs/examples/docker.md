@@ -15,7 +15,7 @@ cd finchvox
 docker compose up -d --build
 ```
 
-Open the one-time setup link printed in `docker compose logs finchvox` and create the first admin. The container publishes one port, `3000`, for the dashboard, the analysis API and all uploads (`/ingest`). It is reachable only from the machine running Docker by default. The health check is `GET /health`.
+Open the one-time setup link printed in `docker compose logs finchvox` and create the first admin. If others can read the container's logs, [name the first admin in the configuration](../../reference/settings/#create-the-first-admin-from-the-configuration) instead, for example from a Compose secret, and no code is printed. The container publishes one port, `3000`, for the dashboard, the analysis API and all uploads (`/ingest`). It is reachable only from the machine running Docker by default. The health check is `GET /health`.
 
 Use `docker compose logs -f` to read server logs and `docker compose restart` to restart it. If you change Finchvox code or UI files in your checkout, rerun `docker compose up -d --build`: the container serves the copy built into the image.
 

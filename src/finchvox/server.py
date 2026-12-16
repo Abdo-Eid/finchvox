@@ -34,7 +34,7 @@ from finchvox.log_file import forward_uvicorn, open_log_file
 from finchvox.log_file import prune as prune_log_file
 from finchvox.recording_store import RecordingStore
 from finchvox.server_info import ServerInfo
-from finchvox.shared_accounts import SharedAccounts
+from finchvox.shared_accounts import AccountError, SharedAccounts
 from finchvox.shared_routes import (
     AuditLog,
     RedactAccessLog,
@@ -109,6 +109,7 @@ class UnifiedServer:
         self.origin = self.origins[0]
         try:
             self.accounts = SharedAccounts(self.capture)
+            self.first_admin_created = self._create_configured_admin()
             self.audit = AuditLog(self.data_dir / "audit", access.audit_max_mb * 1024**2)
         except BaseException:
             self.capture.close()
@@ -133,6 +134,28 @@ class UnifiedServer:
 
         # Create unified FastAPI app
         self.app = self._create_app()
+
+    def _create_configured_admin(self) -> bool:
+        """Create access.first_admin while no account exists; the settings do nothing afterwards.
+
+        The password file is read only then, so it can be deleted after the first start.
+        Problems stop startup rather than fall back to a printed setup code.
+        """
+        access = self.config.access
+        if access.first_admin is None or not self.accounts.needs_setup():
+            return False
+        password = access.first_admin_password
+        if access.first_admin_password_file is not None:
+            try:
+                password = Path(access.first_admin_password_file).read_text(encoding="utf-8").rstrip("\r\n")
+            except (OSError, UnicodeDecodeError) as error:
+                raise ValueError(
+                    f"access.first_admin_password_file: can't read {access.first_admin_password_file} ({error})"
+                ) from None
+        try:
+            return self.accounts.create_first_admin(access.first_admin, password)
+        except AccountError as error:
+            raise ValueError(f"access.first_admin: {error}") from None
 
     def _export_traces(self, request, deployment: str):
         response = self.capture.export_traces(request, deployment)

@@ -120,6 +120,34 @@ def test_cli_error_does_not_echo_endpoint_credentials(tmp_path, capsys):
     assert not capsys.readouterr().out
 
 
+@pytest.mark.parametrize(("access", "error"), [
+    (("first_admin: operator\n  first_admin_password: a long enough password\n"
+      "  first_admin_password_file: secret"), "not both"),
+    ("first_admin_password: a long enough password", "needs access.first_admin"),
+    ("first_admin: operator", "needs access.first_admin_password or"),
+])
+def test_first_admin_settings_must_be_complete(tmp_path, access, error):
+    path = tmp_path / "finchvox.yaml"
+    path.write_text(f"access:\n  {access}\n", encoding="utf-8")
+    with pytest.raises(ConfigurationError, match=error):
+        resolve_config(path)
+
+
+def test_first_admin_password_file_is_relative_to_the_yaml_and_the_password_never_shown(tmp_path, monkeypatch, capsys):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    path = config_dir / "finchvox.yaml"
+    path.write_text("access:\n  first_admin: operator\n  first_admin_password_file: secrets/admin\n", encoding="utf-8")
+    assert resolve_config(path)[0].access.first_admin_password_file == str((config_dir / "secrets/admin").resolve())
+
+    monkeypatch.setenv("FINCHVOX_ACCESS__FIRST_ADMIN", "operator")
+    monkeypatch.setenv("FINCHVOX_ACCESS__FIRST_ADMIN_PASSWORD", "a synthetic admin password")
+    main(["config", "show"])
+    shown = capsys.readouterr().out
+    assert "a synthetic admin password" not in shown
+    assert json.loads(shown)["config"]["access"]["first_admin_password"] == "<redacted>"
+
+
 def test_old_shared_environment_variables_name_their_replacement(monkeypatch):
     monkeypatch.setenv("FINCHVOX_SHARED__ORIGIN", "https://127.0.0.1:3443")
     with pytest.raises(ConfigurationError, match="renamed to FINCHVOX_ACCESS__ORIGIN"):
@@ -159,6 +187,7 @@ def test_start_uses_configuration_and_no_longer_accepts_storage_flags(tmp_path, 
             return None
 
     Server.origin = "http://127.0.0.1:8080"
+    Server.first_admin_created = False
     Server.accounts = Accounts()
     monkeypatch.setattr("finchvox.cli.UnifiedServer", Server)
     main(["start", "--data-dir", str(tmp_path), "--port", "8080"])

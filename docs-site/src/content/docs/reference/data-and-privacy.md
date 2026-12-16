@@ -37,7 +37,7 @@ Finchvox looks up the saved call and streams the audio from the selected store. 
 
 ## API access
 
-The [analysis API and tools](../analysis/) return selected fields such as timing, tool names, service labels, and replay links. They leave out transcripts, audio, and tool inputs and results. Timing credentials grant only those analysis reads. A replay link opens the full trace only with a browser session, and an upload credential can only write evidence for its own deployment.
+The [analysis API and tools](../analysis/) return selected fields such as timing, model names, token counts, tool names, service labels, and replay links. They leave out transcripts, audio, and tool inputs and results. They also return the [labels your agent sets](../analysis/#label-calls) and the names and values of [measurements it records](../analysis/#count-what-your-agent-confirms), so a timing key can read them. Finchvox doesn't inspect label values, so keep personal data out of them; a measurement's own ID is only ever counted. Timing credentials grant only those analysis reads. A [content key](../settings/#let-an-ai-agent-read-calls) can make the same analysis reads, since it can already read the calls themselves. A replay link opens the full trace only with a browser session, and an upload credential can only write evidence for its own deployment.
 
 Use test calls when trying an analyst client. A hosted model can receive data from its client even when Finchvox runs on your machine.
 
@@ -47,7 +47,7 @@ The server records sign-in, CLI sign-out, replay opens, reads of a call's conten
 
 [Redirecting SDK uploads](../../start/connect/) changes where the SDK sends observability data, not where media or models run. The [Python integration](../../guides/python-integration/) sends a separate copy to Finchvox without disabling LiveKit's own uploads.
 
-[LiveKit Cloud redaction](https://docs.livekit.io/testing/observability/pii-redaction/#coverage) is off by default. When enabled, LiveKit attempts to remove detected personal information from recordings stored in Cloud; it does not guarantee complete removal or redact the audio and transcript copies sent to Finchvox. Treat local replays and downloaded archives as sensitive. The SDK may strip sensitive attributes from traces before export, which does not redact the audio or transcript.
+[LiveKit Cloud redaction](https://docs.livekit.io/testing/observability/pii-redaction/#coverage) is off by default. When enabled, LiveKit attempts to remove detected personal information from recordings stored in Cloud; it does not guarantee complete removal or redact the audio and transcript copies sent to Finchvox. The detection runs on LiveKit Cloud, so a fully self-hosted setup has no LiveKit masking at all. Finchvox doesn't mask content either: it logs a warning when an upload says the job asked for redaction, and stores it as received. Treat local replays and downloaded archives as sensitive. The SDK may strip sensitive attributes from traces before export, which does not redact the audio or transcript. To keep transcripts and audio out of Finchvox, don't send them: see [choose what LiveKit uploads](../livekit-capture/#choose-what-livekit-uploads).
 
 Do not assume `record=True` is local-only with LiveKit Cloud. Review your LiveKit recording settings before turning it on. If you use the Python integration, `allow_pii=False` strips conversational content from exported spans but does not redact separately exported logs, reports, or recordings.
 
@@ -93,7 +93,9 @@ Finchvox rejects a session ID that has no deletion record. The operation retries
 
 ## Start with a clean data directory
 
-If you ran an earlier development build, pass a new directory, for example `finchvox start --data-dir ./.finchvox-duckdb`. This includes earlier DuckDB builds without the current database version and recording keys. For S3-compatible storage, choose a fresh prefix as well. Export the sessions you want to keep as ZIPs in the previous build, then use **Import session** in the new build. Finchvox does not automatically migrate earlier databases or scan old session folders.
+A data directory from Finchvox 0.0.19 or later opens in a newer version as it is. When a version changes the analysis tables (the rows the analysis API and CLI search), Finchvox rebuilds them from your saved calls at startup and logs its progress; with many saved calls this can take a few minutes. Calls, recordings, accounts, and keys are not changed, so everyone stays signed in and each agent's upload key keeps working.
+
+If you ran a development build from before 0.0.19, pass a new directory, for example `finchvox start --data-dir ./.finchvox-duckdb`. This includes earlier DuckDB builds without the current database version and recording keys. For S3-compatible storage, choose a fresh prefix as well. Export the sessions you want to keep as ZIPs in the previous build, then use **Import session** in the new build. Finchvox does not automatically migrate earlier databases or scan old session folders.
 
 ## Back up the data directory
 

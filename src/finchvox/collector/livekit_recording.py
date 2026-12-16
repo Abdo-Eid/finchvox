@@ -68,8 +68,30 @@ def _checked_report(report: object) -> dict:
     return report
 
 
-def report_from_upload(header: bytes, chat_history: bytes | None) -> dict:
-    """Rebuild the SessionReport from the header and the chat history parts."""
+def _redaction_requested(report: dict) -> bool:
+    """Whether the session asked LiveKit to redact PII with ``record={"redaction": True}``."""
+    options = report.get("options")
+    recording = options.get("recording_options") if isinstance(options, dict) else None
+    return isinstance(recording, dict) and recording.get("redaction") is True
+
+
+def _warn_unredacted(job_id: str) -> None:
+    # LiveKit leaves the masking of transcripts and audio to the server that stores
+    # them, which is LiveKit Cloud's job; Finchvox stores what it receives.
+    logger.warning(
+        f"LiveKit job {job_id!r} asked for PII redaction, but Finchvox stores the transcript and recording "
+        "as received: it does not mask them. To keep that content out of Finchvox, start the session with "
+        'record={"transcript": False, "audio": False}. Trace content LiveKit marks as private was already '
+        "removed by the agent."
+    )
+
+
+def report_from_upload(header: bytes, chat_history: bytes | None) -> tuple[dict, bool]:
+    """Rebuild the SessionReport from the header and the chat history parts.
+
+    Also returns whether the job asked for PII redaction: the header's flag covers
+    the LiveKit project setting as well as ``record={"redaction": True}``.
+    """
     try:
         message = MetricsRecordingHeader.FromString(header)
     except DecodeError as e:
@@ -98,7 +120,7 @@ def report_from_upload(header: bytes, chat_history: bytes | None) -> dict:
             report["chat_history"] = json.loads(chat_history)
         except (ValueError, RecursionError) as e:
             raise RecordingUploadError("chat_history is not valid JSON") from e
-    return _checked_report(report)
+    return _checked_report(report), message.redaction_enabled
 
 
 def pending_recording_key(job_id: str) -> str:
@@ -190,7 +212,8 @@ class LiveKitRecordingReceiver:
             if chat_history is not None
             else None
         )
-        await self.receive_report(report_from_upload(header_bytes, chat_bytes), audio, deployment)
+        report, redaction = report_from_upload(header_bytes, chat_bytes)
+        await self.receive_report(report, audio, deployment, redaction_requested=redaction)
 
     async def receive_json_report(
         self, report: UploadFile, audio: UploadFile | None, deployment: str,
@@ -202,7 +225,9 @@ class LiveKitRecordingReceiver:
             raise RecordingUploadError("report is not valid JSON") from error
         await self.receive_report(_checked_report(parsed), audio, deployment)
 
-    async def receive_report(self, report: dict, audio: UploadFile | None, deployment: str) -> None:
+    async def receive_report(
+        self, report: dict, audio: UploadFile | None, deployment: str, *, redaction_requested: bool = False,
+    ) -> None:
         """Return once the upload is saved, not when its trace is available."""
         extension = ".ogg"
         if audio is not None:
@@ -236,6 +261,8 @@ class LiveKitRecordingReceiver:
                 await run_in_threadpool(self._publish_pending, staging, destination, report["job_id"], deployment)
             finally:
                 await run_in_threadpool(shutil.rmtree, staging, ignore_errors=True)
+        if redaction_requested or _redaction_requested(report):
+            _warn_unredacted(report["job_id"])
         self._wake.set()
 
     def _publish_pending(self, staging: Path, destination: Path, job_id: str, deployment: str) -> None:

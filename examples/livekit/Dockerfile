@@ -27,4 +27,12 @@ RUN useradd --uid "${UID}" --home-dir /app --shell /usr/sbin/nologin appuser \
 USER appuser
 
 RUN python -m livekit.agents download-files
+
+# Name the release after the commit this image was built from, so every deploy is
+# labelled without a manual bump; Finchvox compares releases by service.version:
+# docker build --build-arg GIT_SHA=$(git rev-parse --short HEAD) ...
+# Last, so a new commit doesn't rebuild the layers above.
+ARG GIT_SHA=dev
+ENV OTEL_RESOURCE_ATTRIBUTES=service.version=${GIT_SHA}
+
 CMD ["python", "-m", "livekit.agents", "start", "agent.py"]

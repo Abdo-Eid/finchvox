@@ -35,7 +35,7 @@ from tests.test_livekit_recording_upload import JOB_ID, OTHER_TRACE_ID, TRACE_ID
 ORIGIN = "https://127.0.0.1:3443"
 ORIGIN_HEADER = {"Origin": ORIGIN}
 PASSWORD = "test call replay password"
-QUERY = {"dataset": "sessions", "from": "1970-01-01T00:00:00Z", "to": "1970-01-02T00:00:00Z", "limit": 1}
+QUERY = {"dataset": "calls", "from": "1970-01-01T00:00:00Z", "to": "1970-01-02T00:00:00Z", "limit": 1}
 
 
 def server_at(path):
@@ -100,6 +100,101 @@ def join(operator, teammate, name):
     assert post(teammate, "/auth/invite", code=code, password=PASSWORD).status_code == 303
     assert post(teammate, "/auth/invite", code=code, password=PASSWORD).status_code == 400
     assert signin(teammate, name).status_code == 303
+
+
+def test_failed_sign_ins_slow_only_the_account_they_target(shared):
+    server, operator = shared
+    with closing(TestClient(server.app, base_url=ORIGIN, follow_redirects=False)) as stranger:
+        # Wrong passwords for many other names, real or made up, never block the operator:
+        # more than the old limit of 40 a minute for the whole server.
+        for name in ["teammate", "Operator2", "not a valid name!", *(f"guess{n}" for n in range(42))]:
+            assert signin(stranger, name, "wrong password for testing").status_code == 400
+        assert signin(stranger, "operator").status_code == 303
+
+        # Ten failures for one account slow that account only, whatever its spelling.
+        for _ in range(10):
+            assert signin(stranger, "operator", "wrong password for testing").status_code == 400
+        assert signin(stranger, " OPERATOR ").status_code == 429
+        assert signin(stranger, "guess0", "wrong password for testing").status_code == 400
+        # Signed-in sessions keep working.
+        assert operator.get("/api/sessions").status_code == 200
+
+
+def preset_admin_server(path, **access):
+    return UnifiedServer(data_dir=path / "data", config=FinchvoxConfig(access=AccessSettings(
+        origin=ORIGIN, tls_certificate="configured.pem", tls_private_key="configured.key", **access,
+    )))
+
+
+def test_a_configured_first_admin_replaces_the_setup_code(tmp_path):
+    secret = tmp_path / "admin-password"
+    secret.write_text(PASSWORD + "\n", encoding="utf-8")  # As `echo` writes it: the line break is dropped.
+    server = preset_admin_server(tmp_path, first_admin="Operator", first_admin_password_file=str(secret))
+    assert server.first_admin_created
+    assert server.accounts.setup_code() is None
+    with TestClient(server.app, base_url=ORIGIN, follow_redirects=False) as client:
+        assert client.get("/auth/setup").headers["location"] == "/auth/sign-in"
+        assert signin(client, "operator").status_code == 303
+        assert post(client, "/settings/team", action="invite", username="teammate").status_code == 200
+
+    # Once an account exists the settings change nothing: the file can be deleted,
+    # and another name or password creates nobody and resets nothing.
+    secret.unlink()
+    again = preset_admin_server(tmp_path, first_admin="intruder", first_admin_password="another long password")
+    assert not again.first_admin_created
+    with TestClient(again.app, base_url=ORIGIN, follow_redirects=False) as client:
+        assert signin(client, "intruder", "another long password").status_code == 400
+        assert signin(client, "operator").status_code == 303
+
+
+@pytest.mark.parametrize(("access", "error"), [
+    ({"first_admin_password_file": "missing-file"}, "first_admin_password_file: can't read"),
+    ({"first_admin_password": "too short"}, "first_admin: Use a password of 15 to 128 characters"),
+])
+def test_a_bad_configured_first_admin_stops_startup(tmp_path, access, error):
+    with pytest.raises(ValueError, match=error):
+        preset_admin_server(tmp_path, first_admin="operator", **{
+            key: str(tmp_path / value) if key.endswith("_file") else value for key, value in access.items()
+        })
+
+
+def test_failed_sign_ins_forget_old_failures_and_bound_memory(monkeypatch):
+    from finchvox import shared_routes
+
+    clock = [1000.0]
+    monkeypatch.setattr(shared_routes.time, "monotonic", lambda: clock[0])
+    limits = shared_routes.FailedSignIns(limit=2, window=60, tracked=3)
+    limits.attempt("ahmed")
+    limits.attempt("ahmed")
+    with pytest.raises(shared_routes.HTTPException):
+        limits.attempt("ahmed")
+    clock[0] += 61  # A minute later the attempts no longer count.
+    limits.attempt("ahmed")
+    limits.succeeded("ahmed")  # A correct password clears them.
+    assert "ahmed" not in limits.failures
+    for name in ("a", "b", "c", "d"):
+        limits.attempt(name)
+    assert list(limits.failures) == ["b", "c", "d"]
+
+
+def test_attempts_sent_together_cannot_slip_under_the_limit():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from finchvox import shared_routes
+
+    limits = shared_routes.FailedSignIns(limit=10)
+
+    def try_once(_):
+        try:
+            limits.attempt("operator")
+        except shared_routes.HTTPException:
+            return 429
+        return 400
+
+    with ThreadPoolExecutor(max_workers=30) as pool:
+        statuses = list(pool.map(try_once, range(30)))
+    assert statuses.count(400) == 10
+    assert statuses.count(429) == 20
 
 
 def test_account_recovery_and_revocation(shared):
@@ -549,8 +644,13 @@ def test_content_key_reads_calls_like_its_owner_and_nothing_else(shared):
         assert agent.get("/api/sessions", headers=key).status_code == 200
         for route in ("conversation", "trace", "logs", "audio/status", "download"):
             assert agent.get(f"/api/sessions/{call}/{route}", headers=key).status_code == 200, route
-        # Not a timing key, not a browser session, not an operator.
-        assert agent.get("/api/v1/catalog", headers=key).status_code == 401
+        # The same key asks questions across calls: one key for an analyst agent.
+        assert agent.get("/api/v1/catalog", headers=key).status_code == 200
+        question = agent.post("/api/v1/query", headers=key, json={**QUERY, "metrics": [{"function": "count"}]})
+        assert question.status_code == 200, question.text
+        assert agent.get(f"/api/v1/sessions/{call}/spans", headers=key).status_code in (200, 404)
+        assert agent.get("/api/v1/catalog", headers=operator_key).status_code == 200
+        # Not a browser session, not an operator.
         assert agent.get(f"/sessions/{call}", headers=key).status_code == 303
         assert agent.get("/api/settings/server", headers=key).status_code == 401
         assert agent.delete(f"/api/sessions/{call}", headers={**key, **ORIGIN_HEADER}).status_code == 401
@@ -565,6 +665,13 @@ def test_content_key_reads_calls_like_its_owner_and_nothing_else(shared):
     assert {(entry["identity"], entry["action"]) for entry in lines if entry["call_id"] == call} >= {
         ("maya (content key)", "content_read"), ("maya (content key)", "zip_download"),
     }
+    assert ("maya (content key)", "timing_query") in {(entry["identity"], entry["action"]) for entry in lines}
+
+    # A timing key still reads timings only.
+    with closing(TestClient(server.app, base_url=ORIGIN, follow_redirects=False)) as script:
+        timing = bearer(server.accounts.script_credential("maya", revoke=False))
+        assert script.get("/api/v1/catalog", headers=timing).status_code == 200
+        assert script.get(f"/api/sessions/{call}/conversation", headers=timing).status_code == 401
 
     # Revoking it, or removing the account, ends it at once.
     with closing(TestClient(server.app, base_url=ORIGIN, follow_redirects=False)) as agent:

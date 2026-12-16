@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -83,9 +84,9 @@ def finchvox(tmp_path):
     thread.join(timeout=10)
 
 
-def upload_with_livekit_sdk(url, audio_path, *, expect_success=True):
+def upload_with_livekit_sdk(url, audio_path, *, expect_success=True, prompt_version=None):
     result = subprocess.run(
-        [sys.executable, str(UPLOADER), JOB_ID, str(audio_path)],
+        [sys.executable, str(UPLOADER), JOB_ID, str(audio_path), *([prompt_version] if prompt_version else [])],
         capture_output=True,
         text=True,
         timeout=120,
@@ -93,6 +94,8 @@ def upload_with_livekit_sdk(url, audio_path, *, expect_success=True):
         env={
             **os.environ,
             "LIVEKIT_OBSERVABILITY_URL": url,
+            # The release, as a Dockerfile ENV or a deployment manifest sets it for the worker.
+            "OTEL_RESOURCE_ATTRIBUTES": "service.version=r42",
             # Ensure this call's first span batch waits for the final flush.
             "OTEL_BSP_SCHEDULE_DELAY": "60000",
             # The SDK signs its own JWT with these and sends it as Authorization.
@@ -156,6 +159,52 @@ def test_the_sdks_own_uploads_become_a_complete_session(finchvox, tmp_path):
         assert "compat-secret" not in str(raw)
         assert server.accounts.deployment("compat") not in str(raw)
         assert not (data_dir / "sessions").exists()
+
+        # The tool's measurement, added with the OpenTelemetry API alone, survived the SDK's exporter.
+        now = datetime.now(UTC)
+        window = {"from": f"{now - timedelta(hours=1):%Y-%m-%dT%H:%M:%SZ}",
+                  "to": f"{now + timedelta(hours=1):%Y-%m-%dT%H:%M:%SZ}"}
+        response = client.post("/api/v1/query", headers=client.timing, json={
+            "dataset": "measurements", **window, "group_by": ["labels.branch"],
+            "metrics": [{"function": "count_distinct", "field": "business_id", "name": "bookings"}],
+        })
+        assert response.status_code == 200, response.text
+        [group] = response.json()["groups"]
+        assert (group["values"], group["metrics"]) == ({"labels.branch": "nasr-city"}, {"bookings": 1})
+
+        # The release set for the worker survives LiveKit's own resource, so releases can be compared.
+        response = client.post("/api/v1/query", headers=client.timing, json={"dataset": "calls", **window})
+        [call] = response.json()["rows"]
+        assert (call["service_name"], call["service_version"]) == ("livekit-agents", "r42")
+
+
+def test_a_label_set_in_code_reaches_analysis(finchvox, tmp_path):
+    """LiveKit's own set_tracer_provider with a finchvox.label in its metadata, beside the build's release stamp."""
+    server, url, _, _ = finchvox
+    audio_path = tmp_path / "audio.ogg"
+    audio_path.write_bytes(AUDIO)
+    upload_with_livekit_sdk(livekit_url(server, "compat", origin=url), audio_path, prompt_version="3")
+
+    with http_client(server, base_url=url) as client:
+        now = datetime.now(UTC)
+        window = {"from": f"{now - timedelta(hours=1):%Y-%m-%dT%H:%M:%SZ}",
+                  "to": f"{now + timedelta(hours=1):%Y-%m-%dT%H:%M:%SZ}"}
+        deadline = time.monotonic() + 5
+        while True:
+            [session] = client.get("/api/sessions").json()["sessions"]
+            raw = client.get(f"/api/sessions/{session['session_id']}/raw").json()
+            if "livekit_session_report" in raw or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        # LiveKit still stamps the job ID on the spans, so the report and recording find the call.
+        assert raw["livekit_session_report"]["job_id"] == JOB_ID
+        response = client.post("/api/v1/query", headers=client.timing, json={"dataset": "calls", **window})
+        [call] = response.json()["rows"]
+        # The release from the build stamp (r42 in the worker's environment) and the label from the code.
+        assert (call["service_name"], call["service_version"]) == ("kebab-voice", "r42")
+        assert call["labels"] == {"prompt_version": "3"}
+        response = client.post("/api/v1/query", headers=client.timing, json={"dataset": "turns", **window})
+        assert {turn["labels"].get("prompt_version") for turn in response.json()["rows"]} == {"3"}
 
 
 def test_the_sdk_cannot_upload_with_a_wrong_path_credential(finchvox, tmp_path):

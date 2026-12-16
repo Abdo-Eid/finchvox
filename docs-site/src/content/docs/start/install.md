@@ -14,7 +14,7 @@ docker pull ghcr.io/abdo-eid/finchvox:main
 docker run -d --name finchvox -p 127.0.0.1:3000:3000 -v finchvox-data:/data ghcr.io/abdo-eid/finchvox:main
 ```
 
-Open the one-time setup link printed in `docker logs finchvox` and create the first admin. The **Sessions** list is empty until your agent sends data. The port is bound to this machine only, over plain HTTP. The `finchvox-data` volume keeps sessions and accounts when the container is stopped or replaced. For access from other machines, see [accounts and HTTPS access](../../reference/settings/#accounts-and-https-access).
+Open the one-time setup link printed in `docker logs finchvox` and create the first admin. On a server whose logs others can read, [name the first admin in the configuration](../../reference/settings/#create-the-first-admin-from-the-configuration) instead. The **Sessions** list is empty until your agent sends data. The port is bound to this machine only, over plain HTTP. The `finchvox-data` volume keeps sessions and accounts when the container is stopped or replaced. For access from other machines, see [accounts and HTTPS access](../../reference/settings/#accounts-and-https-access).
 
 If you need to build the image yourself, see [Docker Compose and networking](../../examples/docker/).
 

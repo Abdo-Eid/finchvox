@@ -49,7 +49,7 @@ For redirected room uploads, keep traces enabled. Finchvox matches a recording t
 
 ## Replay works, but analysis results are missing
 
-Search results are saved when traces and reports are published. Check that the query window covers the [timestamp used by that dataset](../../reference/analysis/#how-to-read-results). The analysis catalog (`finchvox catalog`) counts records with no timestamp. Those records cannot match a time window.
+Search results are saved when traces and reports are published. Check that the query window covers the [start of the call](../../reference/analysis/#how-to-read-results): every dataset selects rows by when their call started. The analysis catalog (`finchvox catalog`) counts traces, turns and spans with no timestamp. A call whose traces have no start time cannot match a time window.
 
 Keep `evidence.duckdb`: it contains the saved calls as well as the search tables.
 

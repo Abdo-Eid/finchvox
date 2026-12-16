@@ -15,6 +15,7 @@ from finchvox.analysis_types import (
     IndexChanged,
     QueryRequest,
     QueryResult,
+    QueryTooSlow,
     SpanDetail,
     SpanPage,
 )
@@ -22,8 +23,9 @@ from finchvox.session import SAFE_SESSION_ID
 
 SessionId = Annotated[str, Path(pattern=f"^{SAFE_SESSION_ID.pattern}$")]
 _INDEX_RESPONSES = {
-    400: {"description": "Unsupported query field, operator, value, or mismatched cursor."},
+    400: {"description": "Unsupported query field, operator, metric, value, or mismatched cursor."},
     409: {"description": "Analysis evidence changed; restart from the first page."},
+    422: {"description": "Invalid request, or a question that ran past the time limit."},
     503: {"description": "Analysis storage is temporarily unavailable."},
 }
 
@@ -38,6 +40,11 @@ def _analysis_errors():
         raise HTTPException(409, "Analysis evidence changed. Retry from the first page.") from error
     except AnalysisUnavailable as error:
         raise HTTPException(503, "Analysis storage is temporarily unavailable. Retry shortly.") from error
+    except QueryTooSlow as error:
+        raise HTTPException(422, (
+            "This question took longer than the time limit and was stopped. "
+            "Use a shorter time window, add filters, or group by fewer fields."
+        )) from error
 
 
 def register_analysis_routes(app: FastAPI, reader: AnalysisReader) -> None:
@@ -45,17 +52,20 @@ def register_analysis_routes(app: FastAPI, reader: AnalysisReader) -> None:
 
     @router.get("/catalog")
     def analysis_catalog() -> Catalog:
-        """Discover analysis datasets, counting units, supported fields and examples."""
-        return reader.catalog()
+        """Discover analysis datasets, counting units, supported fields, their calculations and examples."""
+        with _analysis_errors():
+            return reader.catalog()
 
     @router.post("/query", responses=_INDEX_RESPONSES, max_body_size=32 * 1024)
     def analysis_query(request: QueryRequest, http: Request) -> QueryResult:
-        """Read rows or counts for a UTC window from the saved LiveKit archive.
+        """Ask a question over calls, turns, spans or agent measurements whose call started in a UTC window.
 
-        POST carries a structured, read-only query. Discover allowed fields and
-        operators in the catalog. Bounds are inclusive at the start and exclusive
-        at the end. Pass a returned cursor with the same request to get the next
-        page. Counts and rows use the same index revision.
+        Without metrics the answer is rows; with metrics it is one group per
+        group_by value, each with every metric, its row count and the calls its
+        rows came from, plus the calls active in the window. Discover fields,
+        operators and the functions each field allows in the catalog. Bounds are
+        inclusive at the start and exclusive at the end. Pass a returned cursor
+        with the same request for the next page; one answer reads one revision.
         """
         with _analysis_errors():
             if scope := getattr(http.state, "analysis_scope", ""):

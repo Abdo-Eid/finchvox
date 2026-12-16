@@ -44,7 +44,12 @@ from finchvox.collector.livekit_recording import (
 from finchvox.collector.livekit_reports import livekit_job_id
 from finchvox.collector.otlp_records import ExportUnavailable, log_record, span_record
 from finchvox.config import RecordingStoreSettings
-from finchvox.duckdb_analysis import DuckDBAnalysis
+from finchvox.duckdb_analysis import (
+    DuckDBAnalysis,
+    analysis_outdated,
+    drop_analysis_tables,
+    table_layout,
+)
 from finchvox.duckdb_catalog import DuckDBCallCatalog
 from finchvox.duckdb_documents import DuckDBDocumentStore
 from finchvox.duckdb_spans import DuckDBSpanStore, StoredSpan
@@ -60,8 +65,15 @@ from finchvox.session_lock import session_write_lock
 from finchvox.trace_fields import timestamp_nano
 
 DEPLOYMENT = LOCAL_DEPLOYMENT
-# Version 2 added reply coverage and estimate columns to the analysis sessions table.
-SCHEMA_VERSION = 2
+# The version and layout of the evidence tables: the main schema. Analysis tables
+# live in their own schema and are rebuilt from the evidence when they change;
+# accounts live in the shared schema and carry their own version.
+SCHEMA_VERSION = 3
+# Version 2 kept the analysis tables in main and digested them with the evidence.
+# Opening one drops them, rebuilds the analysis schema and stores the version 3
+# digest. Remove after release 0.0.20.
+_LEGACY_SCHEMA_VERSION = 2
+_LEGACY_ANALYSIS_TABLES = ("index_state", "sessions", "replies", "spans")
 _recording_locks = tuple(Lock() for _ in range(64))
 
 
@@ -114,10 +126,22 @@ class DuckDBCapture:
             raise
 
     def _initialize_schema(self, existing: bool) -> None:
+        # Drop before DuckDBAnalysis runs: CREATE TABLE IF NOT EXISTS would keep an old shape.
+        rebuild = existing and (self._legacy_schema or analysis_outdated(self.db))
+        if rebuild:
+            drop_analysis_tables(self.db)
+        if self._legacy_schema:
+            # Version 2 kept the analysis tables in the main schema, beside the evidence.
+            for table in _LEGACY_ANALYSIS_TABLES:
+                self.db.execute(f"DROP TABLE IF EXISTS main.{table}")
         self.catalog = DuckDBCallCatalog(self.db)
         self.spans = DuckDBSpanStore(self.db)
         self.documents = DuckDBDocumentStore(self.db)
         self.analysis = DuckDBAnalysis(self.db)
+        if self._legacy_schema:
+            self.db.execute("UPDATE finchvox_schema SET version = ?, layout = ?", [SCHEMA_VERSION, self._schema_layout()])
+        if rebuild:
+            self._rebuild_analysis()
         if existing:
             return
         self.db.execute("""
@@ -149,6 +173,10 @@ class DuckDBCapture:
         self.db.execute("INSERT INTO finchvox_schema VALUES (?, ?)", [SCHEMA_VERSION, self._schema_layout()])
 
     def _schema_layout(self) -> str:
+        return table_layout(self.db, "main")
+
+    def _legacy_layout(self) -> str:
+        """Version 2's digest of every table. Remove with _LEGACY_SCHEMA_VERSION."""
         return _digest(self.db.execute("""
             SELECT table_name, column_name, ordinal_position, data_type, is_nullable
             FROM information_schema.columns
@@ -156,7 +184,25 @@ class DuckDBCapture:
             ORDER BY table_name, ordinal_position
         """).fetchall())
 
+    def _rebuild_analysis(self) -> None:
+        """Project every saved trace again. Runs inside the caller's write transaction."""
+        started = time.perf_counter()
+        traces = self.db.execute(
+            "SELECT deployment_key, trace_id, session_id FROM call_traces ORDER BY session_id",
+        ).fetchall()
+        # About 70 ms a trace, so a large store takes minutes: say what is happening.
+        logger.info(f"This version changed the analysis tables. Rebuilding them for {len(traces)} saved traces...")
+        for done, (deployment_key, trace_id, session_id) in enumerate(traces, 1):
+            self._refresh(TraceKey(deployment_key, trace_id), session_id)
+            if done % 100 == 0 and done < len(traces):
+                logger.info(f"Rebuilt {done} of {len(traces)} traces")
+        self.analysis.advance()
+        logger.info(
+            f"Rebuilt the analysis tables for {len(traces)} saved traces in {time.perf_counter() - started:.1f} s"
+        )
+
     def _check_schema(self) -> bool:
+        self._legacy_schema = False
         tables = {name for (name,) in self.db.execute("""
             SELECT table_name FROM information_schema.tables
             WHERE table_catalog = current_database() AND table_schema = 'main'
@@ -164,10 +210,12 @@ class DuckDBCapture:
         if not tables:
             return False
         try:
-            supported = (
+            version = self.db.execute("SELECT version, layout FROM finchvox_schema").fetchall() if (
                 "finchvox_schema" in tables
-                and self.db.execute("SELECT version, layout FROM finchvox_schema").fetchall()
-                    == [(SCHEMA_VERSION, self._schema_layout())]
+            ) else None
+            self._legacy_schema = version == [(_LEGACY_SCHEMA_VERSION, self._legacy_layout())]
+            supported = (
+                (version == [(SCHEMA_VERSION, self._schema_layout())] or self._legacy_schema)
                 and not self.db.execute("""
                     SELECT EXISTS (SELECT 1 FROM recording_refs r WHERE r.artifact IS NOT NULL AND NOT EXISTS (
                         SELECT 1 FROM recording_writes w WHERE w.trace_id = r.trace_id AND w.artifact = r.artifact

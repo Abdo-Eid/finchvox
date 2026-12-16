@@ -70,8 +70,8 @@ class UserBotLatencySeries:
     data_points: list[UserBotLatencyDataPoint]
     stats: TTFBStats
     reply_count: int | None = None
-    # Not the analysis API's measured_reply_count, which counts every LiveKit
-    # timing (stats.count here), including a reply that was cut off.
+    # Heard replies only; stats.count counts every LiveKit timing, including a
+    # reply that was cut off, like turns with a reply_latency_ms in analysis.
     timed_reply_count: int | None = None
     estimated_points: list[UserBotLatencyDataPoint] = field(default_factory=list)
 

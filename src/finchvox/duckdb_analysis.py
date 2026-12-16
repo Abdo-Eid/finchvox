@@ -1,85 +1,117 @@
 """Analysis projections published in the same transaction as DuckDB evidence."""
 
+import hashlib
+import json
 import time
-from dataclasses import astuple, fields
+from dataclasses import astuple
 from itertools import chain
 from uuid import uuid4
 
-from finchvox.analysis_records import (
-    ReplyRecord,
-    SessionRecord,
-    SpanRecord,
-    build_analysis_records,
-)
+import duckdb
 
-_REPLY_FIELDS = ", ".join(field.name for field in fields(ReplyRecord))
-_SESSION_FIELDS = ", ".join(field.name for field in fields(SessionRecord))
-_SPAN_FIELDS = ", ".join(field.name for field in fields(SpanRecord))
+from finchvox.analysis_records import build_analysis_records
+from finchvox.analysis_schema import SCHEMA, TABLES
+
+# Raise when the rows change meaning without their layout changing, for example
+# a new way of computing a column. A layout change is detected on its own.
+ANALYSIS_VERSION = 1
+_TABLES = {table.name: table for table in TABLES}
+_TURN_FIELDS = ", ".join(_TABLES["turns"].columns)
+
+
+def table_layout(db, schema: str) -> str:
+    """Digest the column layout of every table in one schema."""
+    rows = db.execute("""
+        SELECT table_name, column_name, ordinal_position, data_type, is_nullable
+        FROM information_schema.columns
+        WHERE table_catalog = current_database() AND table_schema = ?
+        ORDER BY table_name, ordinal_position
+    """, [schema]).fetchall()
+    text = json.dumps(rows, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _create_tables(db) -> None:
+    db.execute(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}")
+    db.execute(f"""
+        CREATE TABLE IF NOT EXISTS {SCHEMA}.index_state (
+            singleton BOOLEAN PRIMARY KEY CHECK (singleton), revision VARCHAR, reconciled_at BIGINT,
+            analysis_version INTEGER NOT NULL
+        )
+    """)
+    for table in TABLES:
+        db.execute(table.ddl())
+
+
+def _expected_layout() -> str:
+    with duckdb.connect() as scratch:
+        _create_tables(scratch)
+        return table_layout(scratch, SCHEMA)
+
+
+def analysis_outdated(db) -> bool:
+    """Whether the saved analysis tables differ from what this build writes."""
+    try:
+        version = db.execute(f"SELECT analysis_version FROM {SCHEMA}.index_state").fetchone()
+    except (duckdb.CatalogException, duckdb.BinderException):
+        return True
+    return version != (ANALYSIS_VERSION,) or table_layout(db, SCHEMA) != _expected_layout()
+
+
+def drop_analysis_tables(db) -> None:
+    db.execute(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
 
 
 class DuckDBAnalysis:
     def __init__(self, db):
         self.db = db
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS index_state (
-                singleton BOOLEAN PRIMARY KEY CHECK (singleton), revision VARCHAR, reconciled_at BIGINT
-            );
-            CREATE TABLE IF NOT EXISTS sessions (
-                session_id VARCHAR PRIMARY KEY, start_time BIGINT, duration_ms DOUBLE,
-                service_name VARCHAR, service_version VARCHAR, deployment_id VARCHAR,
-                agent_turn_count BIGINT, measured_reply_count BIGINT, reply_timing_source VARCHAR,
-                max_reply_latency_ms DOUBLE, max_reply_span_id VARCHAR, tool_error_count BIGINT,
-                heard_reply_count BIGINT, timed_reply_count BIGINT, estimated_reply_count BIGINT,
-                max_estimated_reply_latency_ms DOUBLE, max_estimated_reply_span_id VARCHAR
-            );
-            CREATE TABLE IF NOT EXISTS replies (
-                session_id VARCHAR, reply_index BIGINT, measured_at BIGINT, reply_latency_ms DOUBLE,
-                source VARCHAR, span_id VARCHAR, service_name VARCHAR, service_version VARCHAR,
-                deployment_id VARCHAR, PRIMARY KEY (session_id, reply_index)
-            );
-            CREATE TABLE IF NOT EXISTS spans (
-                session_id VARCHAR, span_id VARCHAR, parent_span_id VARCHAR, name VARCHAR, category VARCHAR,
-                start_time BIGINT, relative_time_ms DOUBLE, duration_ms DOUBLE, first_output_ms DOUBLE,
-                is_error BOOLEAN, hidden BOOLEAN, tool_name VARCHAR, service_name VARCHAR,
-                service_version VARCHAR, deployment_id VARCHAR, turn_timings VARCHAR,
-                PRIMARY KEY (session_id, span_id)
-            )
-        """)
-        db.execute("INSERT INTO index_state VALUES (TRUE, ?, ?) ON CONFLICT DO NOTHING", [uuid4().hex, time.time_ns()])
+        _create_tables(db)
+        db.execute(
+            f"INSERT INTO {SCHEMA}.index_state VALUES (TRUE, ?, ?, ?) ON CONFLICT DO NOTHING",
+            [uuid4().hex, time.time_ns(), ANALYSIS_VERSION],
+        )
 
     def advance(self) -> None:
-        self.db.execute("UPDATE index_state SET revision = ?, reconciled_at = ?", [uuid4().hex, time.time_ns()])
+        self.db.execute(
+            f"UPDATE {SCHEMA}.index_state SET revision = ?, reconciled_at = ?", [uuid4().hex, time.time_ns()],
+        )
 
     def delete(self, session_id: str) -> None:
-        # All projection rows publish with the session row. New sessions need
-        # no DELETE statements against the larger evidence tables.
-        if self.db.execute("DELETE FROM sessions WHERE session_id = ? RETURNING session_id",
-                           [session_id]).fetchone():
-            for table in ("spans", "replies"):
-                self.db.execute(f"DELETE FROM {table} WHERE session_id = ?", [session_id])
+        # All projection rows publish with the trace row. New traces need no
+        # DELETE statements against the larger tables.
+        if self.db.execute(
+            f"DELETE FROM {SCHEMA}.traces WHERE session_id = ? RETURNING session_id", [session_id],
+        ).fetchone():
+            for table in ("spans", "turns", "measurements"):
+                self.db.execute(f"DELETE FROM {SCHEMA}.{table} WHERE session_id = ?", [session_id])
 
     def replace(
         self, session_id: str, spans: list[dict], report: object, *, only_if_reply_changed: bool = False,
     ) -> bool:
         records = build_analysis_records(session_id, spans, report if isinstance(report, dict) else None)
-        replies = [astuple(row) for row in records.replies] if records else []
+        turns = [astuple(row) for row in records.turns] if records else []
         if only_if_reply_changed:
+            # A report changes reply timings and estimates, which live on the turn rows.
             existing = self.db.execute(
-                f"SELECT {_REPLY_FIELDS} FROM replies WHERE session_id = ? ORDER BY reply_index",
+                f"SELECT {_TURN_FIELDS} FROM {SCHEMA}.turns WHERE session_id = ? ORDER BY turn_index",
                 [session_id],
             ).fetchall()
-            if replies == existing:
+            if turns == existing:
                 return False
         self.delete(session_id)
         if records is None:
             return False
-        self._insert("sessions", _SESSION_FIELDS, [astuple(records.session)])
-        self._insert("replies", f"session_id, {_REPLY_FIELDS}", [(session_id, *row) for row in replies])
-        self._insert("spans", f"session_id, {_SPAN_FIELDS}", [(session_id, *astuple(row)) for row in records.spans])
+        self._insert("traces", [astuple(records.trace)])
+        self._insert("turns", turns)
+        self._insert("spans", [astuple(row) for row in records.spans])
+        self._insert("measurements", [astuple(row) for row in records.measurements])
         return True
 
-    def _insert(self, table: str, columns: str, rows: list[tuple]) -> None:
+    def _insert(self, table: str, rows: list[tuple]) -> None:
         if rows:
+            columns = ", ".join(_TABLES[table].columns)
             row_parameters = "(" + ", ".join("?" for _ in rows[0]) + ")"
             values = ", ".join([row_parameters] * len(rows))
-            self.db.execute(f"INSERT INTO {table} ({columns}) VALUES {values}", list(chain.from_iterable(rows)))
+            self.db.execute(
+                f"INSERT INTO {SCHEMA}.{table} ({columns}) VALUES {values}", list(chain.from_iterable(rows)),
+            )

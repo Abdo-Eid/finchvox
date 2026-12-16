@@ -10,6 +10,7 @@ from threading import Lock
 from typing import Annotated
 from urllib.parse import urlencode, urlsplit
 
+import anyio
 from fastapi import Form, HTTPException, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -46,6 +47,47 @@ _SESSION = re.compile(r"/api/sessions/([^/]+)")
 _PATH_CREDENTIAL = re.compile(r"/ingest/livekit/([^/]*)(/observability/.*)")
 _PUBLIC_FORMS = {"/auth/sign-in", "/auth/setup", "/auth/invite", "/auth/reset"}
 _PRIVATE_FORMS = {"/auth/sign-out", "/auth/cli", "/settings/timing"}
+
+
+class FailedSignIns:
+    """Sign-in attempts per account name over the last minute, cleared by a correct password.
+
+    Counted per name, not for the whole server, so failures on one account only
+    slow that account: nobody can lock the whole team out of signing in. An
+    attempt counts when it arrives, before its password is checked, so attempts
+    sent at the same moment can't all slip under the limit. Names that aren't
+    valid account names share one entry, and the oldest names are forgotten past
+    ``tracked``, so made-up names can't grow memory.
+    """
+
+    def __init__(self, limit: int = 10, window: float = 60, tracked: int = 10_000):
+        self.limit, self.window, self.tracked = limit, window, tracked
+        self.lock = Lock()
+        self.failures: dict[str, list[float]] = {}
+
+    @staticmethod
+    def key(username: str) -> str:
+        try:
+            return account_name(username)
+        except AccountError:
+            return ""
+
+    def attempt(self, key: str) -> None:
+        """Count an attempt, or refuse it once the name has used up the minute's limit."""
+        with self.lock:
+            now = time.monotonic()
+            # Re-inserted, so the dict's order is least recently tried first.
+            recent = [seen for seen in self.failures.pop(key, []) if now - seen < self.window]
+            if len(recent) >= self.limit:
+                self.failures[key] = recent
+                raise HTTPException(429, "Try again in one minute.")
+            self.failures[key] = [*recent, now]
+            while len(self.failures) > self.tracked:
+                del self.failures[next(iter(self.failures))]
+
+    def succeeded(self, key: str) -> None:
+        with self.lock:
+            self.failures.pop(key, None)
 
 
 def cookie(origin: str) -> tuple[str, bool]:
@@ -278,6 +320,13 @@ class SharedAccess:
             identity = await run_in_threadpool(self.accounts.identify, token, role)
             if role == "timing" and identity is None and path != "/auth/cli/logout":
                 identity = await run_in_threadpool(self.accounts.identify, bearer(request), "script")
+                if identity is None:
+                    # A content key already reads transcripts and audio, so the
+                    # read-only analysis routes give it nothing more sensitive.
+                    identity = await run_in_threadpool(self.accounts.identify, bearer(request), "reader")
+                    via_key = identity is not None
+                    if via_key:
+                        identity = Identity(identity.name, False)
             if identity is None:
                 response = JSONResponse({"detail": f"{role.capitalize()} credential required."}, 401)
 
@@ -378,8 +427,11 @@ class Exchange(BaseModel):
 
 
 def register_shared_routes(app, accounts, audit, origin):
-    attempts = Lock()
-    last_attempts = []
+    failed_sign_ins = FailedSignIns()
+    # Password checks get two threads of their own. A sign-in waiting for one is a
+    # suspended coroutine, so a flood of guesses can't hold the shared thread pool
+    # that uploads and replay also run on.
+    password_threads = anyio.CapacityLimiter(2)
     cookie_name, secure = cookie(origin)
 
     @app.exception_handler(RequestValidationError)
@@ -389,14 +441,6 @@ def register_shared_routes(app, accounts, audit, origin):
         }:
             return JSONResponse({"detail": "Invalid access request."}, 422)
         return await request_validation_exception_handler(request, error)
-
-    def limit_sign_in():
-        with attempts:
-            now = time.monotonic()
-            last_attempts[:] = [seen for seen in last_attempts if now - seen < 60]
-            if len(last_attempts) >= 40:
-                raise HTTPException(429, "Try again in one minute.")
-            last_attempts.append(now)
 
     def signed_in(request, token, target):
         """Start a browser session: the same cookie for sign-in, setup and invites."""
@@ -409,14 +453,20 @@ def register_shared_routes(app, accounts, audit, origin):
         return response
 
     @app.post("/auth/sign-in", max_body_size=16_384)
-    def sign_in(request: Request, username: _TEXT, password: _TEXT, next: _TEXT = "/"):
-        limit_sign_in()
+    async def sign_in(request: Request, username: _TEXT, password: _TEXT, next: _TEXT = "/"):
+        key = failed_sign_ins.key(username)
+        failed_sign_ins.attempt(key)
         target = _sign_in_target(next)
-        try:
-            token = accounts.login(username, password)
-        except AccountError:
-            return _browser_form("sign-in", target=target, error="Sign-in failed.")
-        return signed_in(request, token, target)
+
+        def check_password():
+            try:
+                token = accounts.login(username, password)
+            except AccountError:
+                return _browser_form("sign-in", target=target, error="Sign-in failed.")
+            failed_sign_ins.succeeded(key)
+            return signed_in(request, token, target)
+
+        return await anyio.to_thread.run_sync(check_password, limiter=password_threads)
 
     @app.post("/auth/sign-out", max_body_size=1024)
     def sign_out(request: Request):
@@ -462,7 +512,8 @@ def register_shared_routes(app, accounts, audit, origin):
     def redeem(request: Request, purpose: str, code: _TEXT, password: _TEXT, username: _TEXT = ""):
         if purpose not in {"setup", "reset", "invite"}:
             raise HTTPException(404)
-        limit_sign_in()
+        # Not limited: a code is a 32-byte random token, checked before any
+        # password hashing, so a wrong one costs one lookup and can't be guessed.
         try:
             name = accounts.redeem(purpose, code, username, password)
         except AccountError as error:

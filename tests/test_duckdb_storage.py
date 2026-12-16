@@ -70,7 +70,7 @@ def test_call_links_and_raw_spans_share_one_duckdb_commit(tmp_path):
         records = build_analysis_records(link.session_id, recovered, None)
         assert [row.start_time for row in records.spans] == [STAMP, STAMP + 1]
         assert [row.duration_ms for row in records.spans] == [0, 0]
-        assert records.session.session_id == "before-cutover"
+        assert records.trace.session_id == "before-cutover"
         assert recovered[0]["attributes"] == root.payload["attributes"]
 
 

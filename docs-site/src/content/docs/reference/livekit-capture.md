@@ -28,6 +28,19 @@ OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20k3J9xQ2mT7vB1nZ8aWc4RfUe6HyLd0SpGoXiA5tNjMs
 ```
 
+## Name each release
+
+[Analysis](../analysis/) compares releases by `service_version`, which Finchvox reads from OpenTelemetry's standard `service.version` resource attribute. Let the build set it from the commit, so every deploy is named with no manual bump. Set OpenTelemetry's standard variable in the Dockerfile, a compose file or a deployment manifest; it works with redirected SDK uploads and with the Python integration:
+
+```dockerfile
+ARG GIT_SHA=dev
+ENV OTEL_RESOURCE_ATTRIBUTES=service.version=${GIT_SHA}
+```
+
+Build with `docker build --build-arg GIT_SHA=$(git rev-parse --short HEAD) ...` and tag the image with the same value, so a rollback to an older image brings back its own release. This is the on-premises counterpart of LiveKit Cloud's deploy versions, and the [example's Dockerfile](https://github.com/Abdo-Eid/finchvox/blob/main/examples/livekit/Dockerfile) does it.
+
+For names you choose in code, such as a prompt version, use a [label](../analysis/#label-calls) instead: `metadata={"finchvox.label.prompt_version": "3"}`, in `finchvox.livekit.init()` or in LiveKit's own `set_tracer_provider()` at the top of `agent.py`. On redirected SDK uploads, give that provider a resource with your service name; without one, LiveKit names the service `livekit-agents`. The [no-package example](https://github.com/Abdo-Eid/finchvox/blob/main/examples/livekit/agent_no_package.py) shows it.
+
 ## Redirected SDK uploads
 
 Set `LIVEKIT_OBSERVABILITY_URL` to `<origin>/ingest/livekit/<token>`, for example `http://127.0.0.1:3000/ingest/livekit/k3J9xQ2mT7vB1nZ8aWc4RfUe6HyLd0SpGoXiA5tNjMs` (invented token). This redirects the SDK's observability uploads, not its media or model requests. The SDK appends `/observability/...` to that base URL:
@@ -68,7 +81,9 @@ If audio is unavailable in replay and Finchvox can find an upload for the trace'
 Use the project's recording setting on LiveKit Cloud or set `record=` on `session.start()` in your agent. A self-hosted LiveKit server has no Cloud project setting to fall back to. With redirected uploads, `record=True` enables recording and upload; a dictionary lets you select what to send. For example, `record={"audio": False}` omits audio. The Python exporter's `allow_pii` flag does not apply to redirected SDK uploads.
 
 :::caution[LiveKit Cloud redaction does not apply to local recordings]
-When you redirect the upload, Finchvox stores the audio and transcript it receives as-is. Neither the Cloud project setting nor `record={"redaction": True}` masks them in local replay or exports. See [Data and privacy](../data-and-privacy/#what-goes-to-livekit-cloud).
+When you redirect the upload, Finchvox stores the audio and transcript it receives as-is. Neither the Cloud project setting nor `record={"redaction": True}` masks them in local replay or exports. LiveKit's masking runs on LiveKit Cloud's servers after upload, so the agent sends the full transcript and audio and leaves the masking to whichever server stores them. When an upload says the job asked for redaction, Finchvox stores it and logs a warning: `LiveKit job ... asked for PII redaction, but Finchvox stores the transcript and recording as received`.
+
+Redaction does remove the trace content LiveKit marks as private (`lk.pii.*`) before it leaves the agent, on this path too. `allow_pii=False` doesn't: LiveKit restores that content for its own uploader, which redirected uploads use. To keep transcripts and audio out of Finchvox altogether, start the session with `record={"transcript": False, "audio": False}`. Analysis still works: timings, models, tools, measurements and labels don't need them. See [Data and privacy](../data-and-privacy/#what-goes-to-livekit-cloud).
 :::
 
 Terminal recording uses two switches: `lk agent console --record` writes a local audio file, and `record=True` enables the SDK upload. See the [terminal example](../../examples/terminal-recording/).

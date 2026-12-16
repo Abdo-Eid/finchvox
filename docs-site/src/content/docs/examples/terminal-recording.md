@@ -25,4 +25,4 @@ Speak to the agent, then exit the console cleanly so it can finish saving. Use C
 
 As an alternative to installing Finchvox in the agent, keep [the upload URL](../../start/connect/) and add `record=True` to the agent's `session.start()` call. Use `--record` in the terminal as above. The CLI flag writes the audio; `record=True` tells the SDK to upload the session artifacts. Do not add the Python hooks as well.
 
-This alternative was tested with synthetic console audio on LiveKit Agents 1.8.11 and 1.8.13. If it stops working after an upgrade, use the Python integration or check [Troubleshooting](../../guides/troubleshooting/).
+If it stops working after an upgrade, use the Python integration or check [Troubleshooting](../../guides/troubleshooting/).

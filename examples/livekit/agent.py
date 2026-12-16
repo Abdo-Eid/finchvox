@@ -8,9 +8,12 @@ load_dotenv()
 # Finchvox line 1: send traces and logs to Finchvox. Reads FINCHVOX_URL and
 # FINCHVOX_UPLOAD_TOKEN (Finchvox: Settings -> Team). Setting
 # LIVEKIT_OBSERVABILITY_URL instead needs no Finchvox code at all.
+# The release comes from the build: the Dockerfile stamps the commit as
+# service.version. finchvox.label.<key> metadata labels every call in code, so
+# Finchvox can group by it, for example to compare prompt versions.
 finchvox.livekit.init(
     service_name="livekit-agent",
-    metadata={"agent.version": "1.0.0"},
+    metadata={"finchvox.label.prompt_version": "1"},
     allow_pii=True,  # Local replay: transcript/tool/response content is visible.
 )
 

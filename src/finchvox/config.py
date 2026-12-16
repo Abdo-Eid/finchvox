@@ -138,6 +138,23 @@ class AccessSettings(_Settings):
     tls_certificate: str | None = None
     tls_private_key: str | None = None
     audit_max_mb: Annotated[int, Field(ge=1, le=1024)] = 32
+    # The first admin, created at startup while no account exists, instead of the
+    # printed setup code. The password comes directly or, like PostgreSQL's
+    # POSTGRES_PASSWORD_FILE, from a file, so it needn't sit in a committed YAML.
+    first_admin: str | None = None
+    first_admin_password: str | None = None
+    first_admin_password_file: str | None = None
+
+    @model_validator(mode="after")
+    def _first_admin(self):
+        if self.first_admin_password is not None and self.first_admin_password_file is not None:
+            raise ValueError("set access.first_admin_password or access.first_admin_password_file, not both")
+        has_password = self.first_admin_password is not None or self.first_admin_password_file is not None
+        if self.first_admin is None and has_password:
+            raise ValueError("a first-admin password needs access.first_admin, the account name")
+        if self.first_admin is not None and not has_password:
+            raise ValueError("access.first_admin needs access.first_admin_password or access.first_admin_password_file")
+        return self
 
     @model_validator(mode="after")
     def _origin(self):
@@ -344,15 +361,16 @@ def resolve_config(
         config = config.model_copy(update={"server": config.server.model_copy(
             update={"data_dir": data_dir.resolve()},
         )})
-        tls_paths = {}
-        for field in ("tls_certificate", "tls_private_key"):
+        # A file path written in the YAML is relative to the YAML file.
+        file_paths = {}
+        for field in ("tls_certificate", "tls_private_key", "first_admin_password_file"):
             if value := getattr(config.access, field):
                 location = Path(value).expanduser()
                 if path is not None and sources[("access", field)] == "yaml":
                     location = path.parent / location
-                tls_paths[field] = str(location.resolve())
-        if tls_paths:
-            config = config.model_copy(update={"access": config.access.model_copy(update=tls_paths)})
+                file_paths[field] = str(location.resolve())
+        if file_paths:
+            config = config.model_copy(update={"access": config.access.model_copy(update=file_paths)})
     except ValidationError as error:
         errors = []
         for item in error.errors(include_input=False, include_context=False, include_url=False):

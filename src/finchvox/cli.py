@@ -211,7 +211,9 @@ def cmd_start(args):
     print("=" * 50)
     print(f"Finchvox v{get_version()}")
     print(f"Open:          {server.origin}")
-    if code := server.accounts.setup_code():
+    if server.first_admin_created:
+        print(f"First admin:   {config.access.first_admin}, created from access.first_admin")
+    elif code := server.accounts.setup_code():
         setup_url = f"{server.origin}/auth/setup?{urlencode({'code': code})}"
         print(f"First-admin setup code (valid for one hour): {code}")
         print(f"Create the first admin: {setup_url}")
@@ -237,6 +239,8 @@ def cmd_config(args):
     for key in ("endpoint", "bucket", "prefix"):
         if s3[key] is not None:
             s3[key] = "<redacted>"
+    if settings["access"]["first_admin_password"] is not None:
+        settings["access"]["first_admin_password"] = "<redacted>"
     print(json.dumps({"config": settings, "sources": sources}, indent=2))
 
 
@@ -439,7 +443,7 @@ Examples:
     version_parser.set_defaults(func=cmd_version)
 
     catalog = subparsers.add_parser("catalog", help="Discover datasets, fields and example queries")
-    query = subparsers.add_parser("query", help="Read rows or counts using a JSON query")
+    query = subparsers.add_parser("query", help="Ask a question across calls from a JSON file: rows, or metrics by group")
     query.add_argument("file", nargs="?", default="-", help="Query JSON file (default: stdin)")
     spans = subparsers.add_parser("spans", help="List a page of timing-only spans in a session")
     spans.add_argument("session_id")

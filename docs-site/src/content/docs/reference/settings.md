@@ -62,6 +62,9 @@ access:
   tls_certificate: null                    # PEM certificate and any intermediate certificates
   tls_private_key: null                    # PEM private key
   audit_max_mb: 32                         # 1–1024 MiB; older audit data can be removed sooner at this limit
+  first_admin: null                        # account created at the first start instead of a setup code
+  first_admin_password: null               # its password, 15–128 characters; or use the file below
+  first_admin_password_file: null          # file holding that password; one of the two is needed
 ```
 
 The pending upload check interval cannot exceed the maximum age. Lowering the maximum age can expire unmatched uploads already on disk. Raising the pending upload limit can increase disk use. The check interval is a fallback; new traces can wake the attachment worker sooner.
@@ -99,7 +102,7 @@ Finchvox saves an ownership marker in the store and its binding in `recording-st
 
 Finchvox always uses accounts and permissions. There is no login-free mode and no separate "shared mode". Only the transport differs:
 
-- **On this machine.** `finchvox start` binds `127.0.0.1` and serves plain HTTP at `http://127.0.0.1:3000`. The first start prints a one-time first-admin setup code (valid for one hour; each restart prints a new one until the first admin exists). Open the address, choose **Create first admin**, enter the code, and set a password of 15 to 128 characters. A signed-out browser sees the sign-in page.
+- **On this machine.** `finchvox start` binds `127.0.0.1` and serves plain HTTP at `http://127.0.0.1:3000`. The first start prints a one-time first-admin setup code (valid for one hour; each restart prints a new one until the first admin exists), unless [the configuration names the first admin](#create-the-first-admin-from-the-configuration). Open the address, choose **Create first admin**, enter the code, and set a password of 15 to 128 characters. A signed-out browser sees the sign-in page.
 - **Over a network.** Any bind other than loopback requires `access.origin`, the address clients type. An HTTP origin must use a loopback host, so reaching Finchvox from another machine or container needs HTTPS (`access.tls_certificate` and `access.tls_private_key`).
 
 The same data directory keeps its accounts when you switch between HTTP and HTTPS. The browser cookie is named `finchvox` over HTTP and `__Host-finchvox` over HTTPS.
@@ -117,11 +120,25 @@ access:
   tls_private_key: /path/to/server-key.pem
 ```
 
-Run `finchvox start --config finchvox.yaml`. Open the configured origin in a browser and enter the one-time setup code printed on the server. If the code expires before setup, restart Finchvox to issue another. After the first admin exists, restarting cannot reopen setup. In **Settings → Team** (the **Manage team** button on the Settings page), create a copyable invitation for each teammate. Teammates set their own passwords and can replay and download every published call. The operator can also import or replace ZIPs and delete calls.
+Run `finchvox start --config finchvox.yaml`. Open the configured origin in a browser and enter the one-time setup code printed on the server. If the code expires before setup, restart Finchvox to issue another. After the first admin exists, restarting cannot reopen setup. Anyone who can read the server's output while the code is valid can use it first, and on a server that output often goes to a log others can read, such as `docker logs`: create the admin right after the first start, or create it from the configuration as described below. In **Settings → Team** (the **Manage team** button on the Settings page), create a copyable invitation for each teammate. Teammates set their own passwords and can replay and download every published call. The operator can also import or replace ZIPs and delete calls.
 
 To move to the company LAN, bind the listener to the server's private address and use that address in `access.origin` and the certificate. Keep the listener private to the intended network and trust the issuing certificate authority on each client. The origin is exact: use the same scheme, address and port in the browser, CLI, and every agent's `FINCHVOX_URL`. A request that arrives with a different scheme or `Host` gets `400`. The HTTP health check, `GET /health`, stays available without an account and contains no call data. Swagger (`/docs`) and ReDoc are off because they load assets from a CDN; the machine-readable `/openapi.json` is served to signed-in browsers (the Sessions page links to it as **API reference (JSON)**).
 
 For local certificates, use an organization-issued certificate or an internal certificate authority. [Caddy can serve local HTTPS](https://caddyserver.com/docs/automatic-https#local-https) using its own private authority. If Caddy fronts Finchvox, point it at Finchvox's private HTTPS listener, verify Finchvox's upstream certificate, and forward the original `Host` header; Finchvox checks the scheme of the request it receives and does not trust proxy headers. Configure Finchvox's `access.origin` with the browser-facing address. Clients still need to trust the local authority that signed the certificate they connect to; running Caddy in a container does not install its root certificate on the host. Leave proxy access logging off for the sign-in, onboarding and `/ingest` routes so invite and reset links and upload credentials do not appear in logs. Caddy is not needed to add upload credentials: agents send their own.
+
+### Create the first admin from the configuration
+
+To skip the setup code, name the first admin in the configuration. At its first start, Finchvox creates that account and prints no code, so browser setup is never open. Give the password directly or, like PostgreSQL's `POSTGRES_PASSWORD_FILE`, from a file:
+
+```yaml
+access:
+  first_admin: operator
+  first_admin_password_file: /run/secrets/finchvox_admin
+```
+
+As environment variables, these are `FINCHVOX_ACCESS__FIRST_ADMIN` and `FINCHVOX_ACCESS__FIRST_ADMIN_PASSWORD_FILE`, or `FINCHVOX_ACCESS__FIRST_ADMIN_PASSWORD` for the password itself. Prefer the file on a server: a password written in a YAML file that is committed, or in an environment variable, can be read by anyone with the repository or with access to the container's settings (`docker inspect`), while a file can come from Docker or Kubernetes secrets, systemd credentials, or a file only the server account can read. A relative path in the YAML is relative to the YAML file. Finchvox drops one trailing line break from the file.
+
+The settings are used only while no account exists. Once one does, they change nothing, so you can delete the password file after the first start, and changing them later can't reset anyone's password. If the file can't be read or the password isn't 15 to 128 characters, Finchvox stops and says why instead of printing a setup code.
 
 ### Let a deployment send calls
 
@@ -129,14 +146,14 @@ Every upload goes to the one listener under `/ingest` and needs an upload creden
 
 The deployment always comes from the credential, never from the request. Two deployments that send the same trace or job IDs stay separate calls.
 
-To invite a teammate, type their account name under **Invite someone** in **Settings → Team** and copy the link to them. Invite links expire after 24 hours; an invited person's row has **New invite link** and **Cancel invite**. If a teammate loses their password, choose **Reset password** on their row; the link expires after 30 minutes and revokes their current sessions when used. If the operator is locked out, stop Finchvox and run `finchvox accounts recover-admin operator --config finchvox.yaml` on the server, using the actual operator name. Restart and use the link printed by the command. **Remove** on a teammate's row revokes their browser, CLI, and script access and any pending invitation. Their call evidence stays in place.
+To invite a teammate, type their account name under **Invite someone** in **Settings → Team** and copy the link to them. Invite links expire after 24 hours; an invited person's row has **New invite link** and **Cancel invite**. If a teammate loses their password, choose **Reset password** on their row; the link expires after 30 minutes and revokes their current sessions when used. If the operator is locked out, stop Finchvox and run `finchvox accounts recover-admin operator --config finchvox.yaml` on the server, using the actual operator name. Restart and use the link printed by the command. After 10 wrong passwords within a minute for one account, sign-in to that account answers **Try again in one minute**; other accounts, people already signed in, and keys keep working. **Remove** on a teammate's row revokes their browser, CLI, and script access and any pending invitation. Their call evidence stays in place.
 
 Finchvox checks the caller before it routes a request or reads an upload body. Any route not listed below answers `404`.
 
 | Caller | Routes |
 | --- | --- |
 | Browser account | `GET /api/sessions`, the replay pages and their read routes, `GET` or `HEAD` for recording audio, and `GET /openapi.json`. |
-| Content key (an account's, for an agent) | The browser account's `GET` and `HEAD` routes under `/api/`: the sessions list, each call's read routes, recording audio, and the download. Not the replay pages, timing routes, operator routes or any write. |
+| Content key (an account's, for an agent) | The browser account's `GET` and `HEAD` routes under `/api/`: the sessions list, each call's read routes, recording audio, and the download. Also the four [analysis operations](../analysis/#operations). Not the replay pages, operator routes or any write. |
 | Timing credential | The four [analysis operations](../analysis/#operations), including the read-only `POST /api/v1/query`. |
 | Upload credential (deployment) | Everything under `/ingest`: `POST /ingest/otlp/v1/{traces,logs,metrics}`, `PUT /ingest/v1/calls/{trace_id}/environment`, `PUT /ingest/v1/calls/{trace_id}/recording`, `PUT /ingest/v1/calls/{trace_id}/recording/parts/{n}`, `POST /ingest/v1/calls/{trace_id}/recording/complete`, `GET /ingest/v1/whoami`, `POST /ingest/livekit/session-report`, and the LiveKit SDK routes under `/ingest/livekit/<token>/observability/`. |
 | Operator's browser | Team settings and the server configuration summary, `POST /api/sessions/upload`, and `DELETE /api/sessions/{session_id}`. |
@@ -153,7 +170,7 @@ curl -H "Authorization: Bearer <content key>" http://127.0.0.1:3000/api/sessions
 curl -H "Authorization: Bearer <content key>" http://127.0.0.1:3000/api/sessions/<session-id>/conversation
 ```
 
-The agent sends the key in the `Authorization` header and needs no cookie, form or `Origin` header. It can make the same reads as your replay page and the session download, and nothing else. It can't open pages, change or delete anything, create keys, or invite anyone. Inviting stays in the browser on purpose, so an agent can't add an account for itself. The audit log records its reads under your name, marked `(content key)`, for example `"identity": "maya (content key)"`. The key lasts 30 days; creating a new one, **Revoke**, a password reset, or removing the account ends it. Give the agent its own account if you want its reads listed separately from yours.
+The same key also asks [questions across calls](../analysis/) through the analysis API, so one key covers both finding the slow calls and reading them. The agent sends the key in the `Authorization` header and needs no cookie, form or `Origin` header. It can make the same reads as your replay page, the session download, and the analysis questions, and nothing else. It can't open pages, change or delete anything, create keys, or invite anyone. Inviting stays in the browser on purpose, so an agent can't add an account for itself. The audit log records its reads under your name, marked `(content key)`, for example `"identity": "maya (content key)"`. The key lasts 30 days; creating a new one, **Revoke**, a password reset, or removing the account ends it. Give the agent its own account if you want its reads listed separately from yours.
 
 ## Display preferences
 

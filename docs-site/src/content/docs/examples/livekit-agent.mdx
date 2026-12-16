@@ -59,4 +59,8 @@ The snippet below is built from the [actual example file](https://github.com/Abd
 
 <Code code={agentSource} lang="python" title="examples/livekit/agent.py" />
 
+## Run it without Finchvox code
+
+[`agent_no_package.py`](https://github.com/Abdo-Eid/finchvox/blob/main/examples/livekit/agent_no_package.py) runs the same agent with no Finchvox import, through [redirected SDK uploads](../../start/connect/). Replace `FINCHVOX_UPLOAD_TOKEN` in `.env` with the `LIVEKIT_OBSERVABILITY_URL` line Finchvox shows under **Settings → Team**, then start `agent_no_package.py` instead of `agent.py`. While that address is set, LiveKit Cloud's dashboard doesn't get a copy of the call. The file's one extra line labels every call with a prompt version in code; see [Label calls](../../reference/analysis/#label-calls).
+
 Using a self-hosted LiveKit server? Replace the example's `inference.*` models with provider plugins compatible with your deployment. See [Troubleshooting](../../guides/troubleshooting/) if the session doesn't appear.

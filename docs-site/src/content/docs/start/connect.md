@@ -9,7 +9,7 @@ Finchvox only accepts calls from an agent that holds its own **upload key** (in 
 
 ## Create the first admin and a key
 
-1. Start Finchvox. The first start prints a one-time setup link, valid for one hour, and opens it in your browser when Finchvox runs on this computer. With Docker, copy the link from `docker logs finchvox`. If it expires, restart Finchvox for a new one.
+1. Start Finchvox. The first start prints a one-time setup link, valid for one hour, and opens it in your browser when Finchvox runs on this computer. With Docker, copy the link from `docker logs finchvox`. If it expires, restart Finchvox for a new one. On a server whose logs others can read, [name the first admin in the configuration](../../reference/settings/#create-the-first-admin-from-the-configuration) instead.
 2. On **Create first admin**, the setup code is already filled in. Pick an account name and a password of 15 to 128 characters. Finchvox signs you in and opens **Connect your first agent**.
 3. Choose **Create key**. Finchvox shows the LiveKit setting once, with your address and key filled in; the settings for Pipecat and other OpenTelemetry exporters are under **Using Pipecat or another OpenTelemetry framework?**. Copy them now.
 

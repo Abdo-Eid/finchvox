@@ -64,13 +64,18 @@ def add_call(storage, trace=CONVERSATION, *, job=FIRST_JOB, alias=None):
     return storage.read(trace.deployment_key).link(trace)
 
 
-def sessions(**options):
+def calls(dataset="calls", **options):
     return QueryRequest.model_validate({
-        "dataset": "sessions",
+        "dataset": dataset,
         "from": "2026-12-10T09:00:00.123456789Z",
         "to": "2026-12-10T09:00:00.123456791Z",
         **options,
     })
+
+
+def timed(trace):
+    """Reply timings on a trace's turn rows, linked to a turn or not."""
+    return [row.reply_latency_ms for row in trace.analysis.turns if row.reply_latency_ms is not None]
 
 
 def test_raw_values_keep_nanoseconds_types_and_zero(storage):
@@ -153,7 +158,7 @@ def test_first_published_span_wins_and_validation_conflicts_and_retries_are_dist
     assert storage.publish(DEPLOYMENT, "staged-first").conflicts == 1
     view = storage.read(DEPLOYMENT)
     assert view.trace(CONVERSATION.trace_id).spans == (original,)
-    assert view.query(sessions()).total_count == 1
+    assert view.query(calls()).total_count == 1
     assert submit(storage, "repeat", registrations=(root,), spans=(original,)).duplicates == 1
     assert storage.read(DEPLOYMENT).revision == view.revision
 
@@ -173,9 +178,8 @@ def test_publish_rechecks_projections_after_another_batch_changes_the_trace(stor
 
     trace = storage.read(DEPLOYMENT).trace(CONVERSATION.trace_id)
     assert trace.documents["report"] == report([1.5, 2])
-    [reply] = trace.analysis.replies
-    assert (reply.source, reply.span_id, reply.reply_latency_ms) == ("span", turn.span_id, 0)
-    assert trace.analysis.session.measured_reply_count == 1
+    [reply] = [row for row in trace.analysis.turns if row.reply_latency_ms is not None]
+    assert (reply.reply_latency_source, reply.span_id, reply.reply_latency_ms) == ("span", turn.span_id, 0)
 
 
 def test_idless_legacy_rows_keep_archive_keys_without_invented_span_links(storage):
@@ -249,20 +253,19 @@ def test_retried_report_cannot_replace_newer_evidence_or_double_count_replies(st
     new = Document(CONVERSATION, "report", report([1.5, 2]))
     submit(storage, "old-report", documents=(old,))
     before = storage.read(DEPLOYMENT).trace(CONVERSATION.trace_id)
-    assert before.analysis.session.max_reply_latency_ms == 0
+    assert timed(before) == [0]
     submit(storage, "replacement-report", documents=(new,))
     assert submit(storage, "delayed-report-retry", documents=(old,)).duplicates == 1
 
     view = storage.read(DEPLOYMENT)
     trace = view.trace(CONVERSATION.trace_id)
     assert trace.documents["report"] == new.data
-    assert [row.reply_latency_ms for row in trace.analysis.replies] == [1500, 2000]
-    assert trace.analysis.session.measured_reply_count == 2
+    assert timed(trace) == [1500, 2000]
 
     explicit = replace(old, revision_id="operator-restore-1")
     assert submit(storage, "restore-report", documents=(explicit,)).accepted == 1
     assert submit(storage, "restore-retry", documents=(explicit,)).duplicates == 1
-    assert storage.read(DEPLOYMENT).trace(CONVERSATION.trace_id).analysis.session.measured_reply_count == 1
+    assert timed(storage.read(DEPLOYMENT).trace(CONVERSATION.trace_id)) == [0]
 
 
 def test_environment_retries_are_target_scoped_and_cannot_reinstate_old_values(storage):
@@ -291,7 +294,7 @@ def test_later_publication_never_exposes_a_pending_batch_and_ack_retry_is_idempo
     add_call(storage, NEXT_CONVERSATION, job=NEXT_JOB)
     view = storage.read(DEPLOYMENT)
     assert view.link(CONVERSATION) is None
-    assert view.query(sessions()).total_count == 1
+    assert view.query(calls()).total_count == 1
     if discard_stage:
         storage.abandon(DEPLOYMENT, batch.batch_id)
     storage.stage(batch)
@@ -299,15 +302,15 @@ def test_later_publication_never_exposes_a_pending_batch_and_ack_retry_is_idempo
     assert first_receipt.accepted == 2
     view = storage.read(DEPLOYMENT)
     link = view.link(CONVERSATION)
-    assert view.query(sessions()).total_count == 2
-    assert view.trace(link.session_id).analysis.session.measured_reply_count == 1
+    assert view.query(calls()).total_count == 2
+    assert timed(view.trace(link.session_id)) == [0]
 
     storage.stage(batch)  # The publish response was lost.
     assert storage.publish(DEPLOYMENT, batch.batch_id) == first_receipt
     retry_view = storage.read(DEPLOYMENT)
     assert retry_view.revision == view.revision
     assert retry_view.link(CONVERSATION) == link
-    assert retry_view.query(sessions()).total_count == 2
+    assert retry_view.query(calls()).total_count == 2
     with pytest.raises(BatchConflict):
         storage.stage(replace(batch, documents=()))
 
@@ -320,48 +323,49 @@ def test_query_rows_totals_groups_and_membership_use_one_revision(storage):
         spans=(make_span(RELATED, SAME_SPAN_ID, start=START + 1, end=START + 1),),
         documents=(Document(RELATED, "report", report([0])),),
     )
-    query = sessions(filters=[{"field": "measured_reply_count", "op": "gt", "value": 0}])
-    group = sessions(mode="count", group_by=["reply_timing_source"])
+    query = calls("turns", filters=[{"field": "reply_latency_ms", "op": "not_null"}])
+    group = calls("turns", metrics=[{"function": "count"}], group_by=["reply_latency_source"])
     before = storage.read(DEPLOYMENT, allowed_calls={first.call_id})
-    page = before.query(sessions(limit=1))
+    page = storage.read(DEPLOYMENT).query(calls(limit=1))
     storage.move_related_trace(RELATED, second.call_id)
 
-    assert page.total_count == before.query(sessions()).total_count == 2
+    assert before.query(calls()).total_count == 1  # Two traces, one call.
+    assert page.total_count == 2 and page.next_cursor is not None
     assert before.call_traces(first.call_id) == {CONVERSATION, RELATED}
     [measured] = before.query(query).rows
-    assert measured["measured_reply_count"] == 1
-    assert measured["start_time"] == "2026-12-10T09:00:00.12345679Z"
+    assert (measured["reply_latency_ms"], measured["reply_latency_source"]) == (0, "livekit_session_report")
+    # The related trace starts later, but its rows belong to the call's window.
+    assert measured["call_start"] == "2026-12-10T09:00:00.123456789Z"
     assert before.query(group).rows == [
-        {"values": {"reply_timing_source": None}, "count": 1},
-        {"values": {"reply_timing_source": "livekit_session_report"}, "count": 1},
+        {"values": {"reply_latency_source": "livekit_session_report"}, "metrics": {"count": 1}},
     ]
     after = storage.read(DEPLOYMENT, allowed_calls={first.call_id})
     assert after.call_traces(first.call_id) == {CONVERSATION}
     assert after.query(query).total_count == 0
     assert after.trace(RELATED.trace_id) is None
     with pytest.raises(StaleCursor):
-        after.query(sessions(limit=1, cursor=page.next_cursor))
+        storage.read(DEPLOYMENT).query(calls(limit=1, cursor=page.next_cursor))
     allowed = storage.read(DEPLOYMENT, allowed_calls={second.call_id})
     assert allowed.call_traces(second.call_id) == {RELATED, NEXT_CONVERSATION}
-    assert allowed.trace(RELATED.trace_id).analysis.session.measured_reply_count == 1
-    assert storage.read(DEPLOYMENT).query(sessions()).total_count == 3  # traces, not calls
+    assert timed(allowed.trace(RELATED.trace_id)) == [0]
+    assert storage.read(DEPLOYMENT).query(calls()).total_count == 2  # calls, not traces
 
 
 def test_page_cursor_rejects_a_different_query_or_scope_even_without_a_write(storage):
     first = add_call(storage)
     add_call(storage, NEXT_CONVERSATION, job=NEXT_JOB)
     view = storage.read(DEPLOYMENT)
-    page = view.query(sessions(limit=1))
+    page = view.query(calls(limit=1))
     assert page.total_count == 2 and page.next_cursor is not None
-    next_page = view.query(sessions(limit=1, cursor=page.next_cursor))
+    next_page = view.query(calls(limit=1, cursor=page.next_cursor))
     assert next_page.total_count == 2
     assert next_page.rows[0]["session_id"] != page.rows[0]["session_id"]
     assert next_page.next_cursor is None
     with pytest.raises(StaleCursor):
-        view.query(sessions(limit=2, cursor=page.next_cursor))
+        view.query(calls(limit=2, cursor=page.next_cursor))
     with pytest.raises(StaleCursor):
         storage.read(DEPLOYMENT, allowed_calls={first.call_id}).query(
-            sessions(limit=1, cursor=page.next_cursor),
+            calls(limit=1, cursor=page.next_cursor),
         )
 
 
@@ -397,13 +401,13 @@ def test_recording_replacement_switches_bytes_and_playback_start_together(storag
     view = storage.read(DEPLOYMENT)
     assert view.recording(ALIAS) == (b"synthetic old recording", START)
     assert view.link(RELATED) is None
-    assert view.query(sessions()).total_count == 1
+    assert view.query(calls()).total_count == 1
     storage.write_artifact("new", b"synthetic replacement")
     assert storage.read(DEPLOYMENT).recording(ALIAS) == (b"synthetic old recording", START)
     storage.publish(DEPLOYMENT, pending.batch_id)
     view = storage.read(DEPLOYMENT)
     assert view.recording(ALIAS) == (b"synthetic replacement", START + 1)
-    assert view.query(sessions()).total_count == 2
+    assert view.query(calls()).total_count == 1  # The related trace joined the same call.
     assert view.trace(RELATED.trace_id).spans == (related_span,)
     retry = submit(storage, "old-audio-retry", recordings=(Recording(CONVERSATION, "original", START),))
     assert retry.duplicates == 1
@@ -434,18 +438,19 @@ def test_delete_hides_before_cleanup_resumes_and_blocks_late_uploads(storage):
         spans=(make_span(racing_trace, SAME_SPAN_ID),),
     )
     storage.stage(racing)
-    page = storage.read(DEPLOYMENT).query(sessions(limit=1))
+    assert storage.read(DEPLOYMENT).query(calls()).total_count == 1
+    page = storage.read(DEPLOYMENT).call_spans(call.call_id, limit=1)
     assert page.total_count == 2 and page.next_cursor is not None
 
     assert storage.hide_call(DEPLOYMENT, call.call_id) == "pending"
     hidden = storage.read(DEPLOYMENT)
     assert hidden.trace(ALIAS) is None and hidden.recording(ALIAS) is None
     assert hidden.trace(RELATED.trace_id) is None
-    assert hidden.query(sessions()).total_count == 0
+    assert hidden.query(calls()).total_count == 0
     assert storage.queue_recording("late-recording", pending.recordings[0]) == "rejected"
     assert not storage.is_pending(DEPLOYMENT, "late-recording")
     with pytest.raises(StaleCursor):
-        hidden.query(sessions(limit=1, cursor=page.next_cursor))
+        hidden.call_spans(call.call_id, limit=1, cursor=page.next_cursor)
     assert storage.publish(DEPLOYMENT, racing.batch_id).rejected == 1
     assert storage.read(DEPLOYMENT).link(racing_trace) is None
     assert storage.purge_evidence(DEPLOYMENT, call.call_id) == "pending"
@@ -471,5 +476,5 @@ def test_delete_hides_before_cleanup_resumes_and_blocks_late_uploads(storage):
     next_job = livekit_report_job_id({"job_id": NEXT_JOB, "room_id": room})
     new = add_call(storage, NEXT_CONVERSATION, job=next_job)
     assert new.call_id != call.call_id
-    assert storage.read(DEPLOYMENT).query(sessions()).total_count == 1
+    assert storage.read(DEPLOYMENT).query(calls()).total_count == 1
     assert storage.read(DEPLOYMENT).trace(ALIAS) is None

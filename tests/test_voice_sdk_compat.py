@@ -211,3 +211,16 @@ def test_livekit_example_uses_documented_replacement_for_retired_sonic():
     inference.TTS.assert_called_once_with(model="cartesia/sonic-3")
     assert not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                    and node.func.attr == "run_app" for node in ast.walk(tree))
+
+
+def test_both_livekit_examples_run_the_same_agent():
+    """agent_no_package.py differs from agent.py only in how the call reaches Finchvox."""
+    def agent_class(name):
+        tree = ast.parse((ROOT / "examples/livekit" / name).read_text(encoding="utf-8"))
+        return ast.dump(next(node for node in tree.body if isinstance(node, ast.ClassDef)))
+
+    assert agent_class("agent_no_package.py") == agent_class("agent.py")
+    tree = ast.parse((ROOT / "examples/livekit/agent_no_package.py").read_text(encoding="utf-8"))
+    imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+    imported |= {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+    assert not {name for name in imported if name.split(".")[0] == "finchvox"}

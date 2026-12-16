@@ -1,6 +1,6 @@
 [project]
 name = "finchvox"
-version = "0.0.19"
+version = "0.0.20"
 description = "Local Voice AI session replay and observability for LiveKit Agents and Pipecat"
 readme = "README.md"
 license = "MIT"

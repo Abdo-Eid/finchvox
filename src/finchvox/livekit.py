@@ -28,6 +28,8 @@ from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
+from finchvox import labels as label_rules
+from finchvox import measurements
 from finchvox.client import Connection
 from finchvox.environment import EnvironmentSpanProcessor, capture_environment
 
@@ -67,7 +69,10 @@ def init(
         service_name: Name identifying this agent in traces.
         url: Finchvox origin. Defaults to ``FINCHVOX_URL``, then http://127.0.0.1:3000.
         token: Upload credential. Defaults to ``FINCHVOX_UPLOAD_TOKEN``.
-        metadata: Extra attributes LiveKit adds to its spans.
+        metadata: Extra attributes LiveKit adds to its spans. Keys named
+            ``finchvox.label.<key>`` become labels analysis can group by, such as
+            ``{"finchvox.label.prompt_version": "3"}``. The release itself is
+            ``service.version``, best stamped by the build in ``OTEL_RESOURCE_ATTRIBUTES``.
         capture_logs: Also export stdlib logs, with their active trace context.
         allow_pii: Keep transcripts and tool payloads in spans.
 
@@ -245,9 +250,68 @@ async def on_session_end(ctx: Any) -> None:
     await finalize_session(ctx)
 
 
+def record_measurement(
+    name: str,
+    value: float,
+    *,
+    id: str | int | None = None,
+    unit: str | None = None,
+    labels: dict[str, str | int | bool] | None = None,
+) -> bool:
+    """Record a fact Finchvox can't see, such as ``booking_confirmed``, on the current span.
+
+    Call it where the fact becomes true, inside a tool or ``on_session_end``:
+    both run in a span LiveKit records. It adds a ``finchvox.measurement`` span
+    event, which agents on ``LIVEKIT_OBSERVABILITY_URL`` can add themselves with
+    the OpenTelemetry API. Finchvox counts it in the ``measurements`` dataset.
+
+    Args:
+        name: A lowercase letter, then lowercase letters, digits, ``_`` and ``.``;
+            ``finchvox.`` and ``lk.`` are reserved.
+        value: A finite number, such as 1 for "it happened" or an amount.
+        id: Your own ID for what was measured, such as an order number. Finchvox
+            only counts distinct IDs, never shows them, so a retry recorded twice
+            counts once. Put per-record values here, not in labels.
+        unit: Optional, such as ``EGP``.
+        labels: Up to 8 short values to group by, such as ``{"branch": "nasr-city"}``.
+            Anyone with a timing or content key can read them, and Finchvox doesn't
+            inspect them, so keep personal data out.
+
+    Returns:
+        Whether the event was added. It never raises into the agent.
+    """
+    try:
+        from opentelemetry import trace
+
+        attributes = measurements.event_attributes(name, value, id=id, unit=unit, labels=labels)
+        if reason := measurements.problem(attributes):
+            logger.warning(f"Finchvox would skip measurement {name!r}: {reason}")
+            return False
+        if dropped := measurements.parse(attributes).dropped_labels:
+            logger.warning(
+                f"Finchvox will drop label(s) {', '.join(dropped)} of measurement {name!r}: keys must match "
+                f"{label_rules.KEY_PATTERN}, at most {label_rules.MAX_LABELS} labels, and values must be text "
+                f"up to {label_rules.MAX_LENGTH} characters, a whole number or true/false"
+            )
+        span = trace.get_current_span()
+        if not span.is_recording():
+            logger.warning(
+                f"Dropped Finchvox measurement {name!r}: no recording span. Call it inside a tool or "
+                "on_session_end, where LiveKit records a span."
+            )
+            return False
+        span.add_event(measurements.EVENT_NAME, attributes)
+        return True
+    except Exception:
+        logger.exception("Could not record the Finchvox measurement")
+        return False
+
+
 def session_report_json(report: Any) -> str:
     """Serialize a LiveKit SessionReport in a predictable, readable form."""
     return json.dumps(_report_to_dict(report), indent=2, ensure_ascii=False)
 
 
-__all__ = ["finalize_session", "flush", "init", "on_session_end", "upload_session_artifacts"]
+__all__ = [
+    "finalize_session", "flush", "init", "on_session_end", "record_measurement", "upload_session_artifacts",
+]

@@ -42,6 +42,7 @@ def mock_server():
     """A stand-in UnifiedServer whose store already has an admin."""
     server = Mock()
     server.return_value.origin = "http://127.0.0.1:3000"
+    server.return_value.first_admin_created = False
     server.return_value.accounts.setup_code.return_value = None
     return server
 
@@ -118,6 +119,20 @@ def test_a_running_server_leaves_its_address_for_a_second_start(monkeypatch, tmp
         text = str(stopped.value.code)
         assert f"Process: {os.getpid()}" in text and "Open:    http://127.0.0.1:3000" in text
     assert not running.exists()
+
+
+def test_start_with_a_configured_first_admin_prints_no_setup_code(monkeypatch, capsys):
+    server = mock_server()
+    server.return_value.first_admin_created = True
+    monkeypatch.setattr(cli_module, "UnifiedServer", server)
+    monkeypatch.setenv("FINCHVOX_ACCESS__FIRST_ADMIN", "operator")
+    monkeypatch.setenv("FINCHVOX_ACCESS__FIRST_ADMIN_PASSWORD", "a synthetic admin password")
+    cli_module.main(["start"])
+    output = capsys.readouterr().out
+    assert "First admin:   operator, created from access.first_admin" in output
+    assert "setup code" not in output
+    assert "a synthetic admin password" not in output
+    server.return_value.accounts.setup_code.assert_not_called()
 
 
 @pytest.mark.parametrize(("finchvox_there", "expected"), [

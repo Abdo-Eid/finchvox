@@ -15,7 +15,7 @@
 </section>
 <section class="account-add">
 <h2>Content key</h2>
-<p class="account-hint">Reads a call the way your replay page does: trace, transcript, logs, metrics, audio and the session download, through <code>/api/sessions</code>. Use it for an AI agent that reviews calls. It can't change anything, open account pages, or invite anyone. Its reads are audited under your name, marked <code>(content key)</code>. Removing your account or resetting your password revokes it.</p>
+<p class="account-hint">Reads a call the way your replay page does: trace, transcript, logs, metrics, audio and the session download, through <code>/api/sessions</code>. It also asks questions across calls through the analysis API, like a timing key. Use it for an AI agent that reviews calls. It can't change anything, open account pages, or invite anyone. Its reads are audited under your name, marked <code>(content key)</code>. Removing your account or resetting your password revokes it.</p>
 {% if notice.kind == "reader" %}
 {% if notice.token %}<div class="account-notice"><p>Shown once. Copy it now and give it only to the agent:</p>{{ copy_line(notice.token) }}
 <p class="account-hint">For example:</p>{{ copy_line('curl -H "Authorization: Bearer ' ~ notice.token ~ '" ' ~ origin ~ '/api/sessions') }}</div>

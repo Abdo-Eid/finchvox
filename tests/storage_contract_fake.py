@@ -496,29 +496,53 @@ class ReadView:
         return deepcopy(self._page(spans, len(spans), limit, f"call/{call_id}/spans/{limit}", cursor))
 
     def query(self, request: QueryRequest) -> Page[dict]:
-        """Just the public query shapes exercised here; use API tests for full coverage."""
-        assert request.dataset == "sessions" and request.sort is None
+        """Just the public query shapes exercised here; use API tests for full coverage.
+
+        Calls group their visible traces and start at the earliest one; every
+        dataset windows on that call start.
+        """
+        assert request.sort is None
         start, end = parse_timestamp(request.from_time), parse_timestamp(request.to_time)
-        sessions = [
-            records.session for trace, records in self._published.evidence.projections.items()
-            if self.link(trace) is not None
-            and records.session.start_time is not None
-            and start <= records.session.start_time < end
-        ]
-        for comparison in request.filters:
-            assert comparison.field == "measured_reply_count" and comparison.op == "gt"
-            sessions = [row for row in sessions if row.measured_reply_count > comparison.value]
-        total = len(sessions)
-        if request.group_by:
-            assert request.group_by == ["reply_timing_source"]
-            groups = Counter(row.reply_timing_source for row in sessions)
+        calls: dict[str, list[AnalysisRecords]] = {}
+        for trace, records in self._published.evidence.projections.items():
+            if (link := self.link(trace)) is not None:
+                calls.setdefault(link.call_id, []).append(records)
+        starts = {
+            call: min((records.trace.start_time for records in traces if records.trace.start_time is not None),
+                      default=None)
+            for call, traces in calls.items()
+        }
+        in_window = sorted(
+            (call for call, call_start in starts.items() if call_start is not None and start <= call_start < end),
+            key=lambda call: (-starts[call], call),
+        )
+        if request.dataset == "calls":
+            assert not request.filters and not request.group_by
+            items = [{
+                "session_id": min(calls[call], key=lambda records: records.trace.start_time or 0).trace.session_id,
+                "start_time": format_timestamp(starts[call]),
+                "trace_count": len(calls[call]),
+            } for call in in_window]
+        else:
+            assert request.dataset == "turns"
+            turns = [(turn, starts[call]) for call in in_window for records in calls[call] for turn in records.turns]
+            for comparison in request.filters:
+                assert comparison.field == "reply_latency_ms" and comparison.op == "not_null"
+                turns = [(turn, call_start) for turn, call_start in turns if turn.reply_latency_ms is not None]
+            items = [
+                asdict(turn) | {"started_at": format_timestamp(turn.started_at),
+                                "call_start": format_timestamp(call_start)}
+                for turn, call_start in turns
+            ]
+        total = len(items)
+        if request.metrics:
+            assert [metric.function for metric in request.metrics] == ["count"]
+            assert request.group_by == ["reply_latency_source"]
+            groups = Counter(item["reply_latency_source"] for item in items)
             rows = [
-                {"values": {"reply_timing_source": source}, "count": groups[source]}
+                {"values": {"reply_latency_source": source}, "metrics": {"count": groups[source]}}
                 for source in sorted(groups, key=lambda source: source or "")
             ]
-        elif request.mode == "count":
-            rows = []
         else:
-            sessions.sort(key=lambda row: (-row.start_time, row.session_id))
-            rows = [asdict(row) | {"start_time": format_timestamp(row.start_time)} for row in sessions]
+            rows = items
         return self._page(rows, total, request.limit, request.model_dump_json(exclude={"cursor"}), request.cursor)

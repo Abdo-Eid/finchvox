@@ -59,6 +59,18 @@ async def on_session_end(ctx: JobContext) -> None:
 
 `finalize_session()` returns `True` when Finchvox accepted the upload and `False` otherwise; it never raises. Use `await finalize_session(ctx, audio_path="./recordings/call.ogg")` to attach your own finalized recording. If Finchvox runs elsewhere, set `FINCHVOX_URL` or pass `url=` to `init()`. To flush traces yourself, call `finchvox.livekit.flush()`.
 
+## Record what your agent confirms
+
+To count something only your code knows, such as an order the till accepted, record a measurement where it becomes true, inside a tool or `on_session_end`:
+
+```python
+from finchvox.livekit import record_measurement
+
+record_measurement("booking_confirmed", 1, id=order.id, labels={"branch": "nasr-city"})
+```
+
+It returns `False` and logs a warning instead of raising when the measurement breaks a rule or no span is recording. The same event works without this package. See [Count what your agent confirms](../../reference/analysis/#count-what-your-agent-confirms) for the rules and the questions to ask.
+
 ## Pipecat and other frameworks
 
 Pipecat uses `finchvox.pipecat.init(service_name, *, url=None, token=None, ...)` and `finchvox.pipecat.FinchvoxProcessor()`; see [Pipecat compatibility](../../reference/pipecat/). A framework with its own OpenTelemetry exporter needs no Finchvox package: set the three `OTEL_EXPORTER_OTLP_*` variables from [Connect a LiveKit agent](../../start/connect/#send-your-first-call).
@@ -83,4 +95,4 @@ Keep your existing Cloud observability and recording settings, and leave `LIVEKI
 
 ## Decide what to capture
 
-Log capture and span content are on by default. Use `capture_logs=False` to turn off Finchvox's Python log export, or `allow_pii=False` to omit LiveKit conversation content from exported spans. That option does **not** redact logs, session reports, or recordings. You can also pass `metadata={"environment": "local"}` to `finchvox.livekit.init()` to label the telemetry. See [Data and privacy](../../reference/data-and-privacy/) before using a real call, or look up the [session upload endpoints](../../reference/livekit-capture/#python-exporter-and-session-uploads).
+Log capture and span content are on by default. Use `capture_logs=False` to turn off Finchvox's Python log export, or `allow_pii=False` to omit LiveKit conversation content from exported spans. That option does **not** redact logs, session reports, or recordings. You can also pass `metadata` to `finchvox.livekit.init()` to add attributes to every span. Keys named `finchvox.label.<key>`, such as `{"finchvox.label.prompt_version": "3"}`, become [labels](../../reference/analysis/#label-calls) that analysis can group by; other keys stay plain span attributes. See [Data and privacy](../../reference/data-and-privacy/) before using a real call, or look up the [session upload endpoints](../../reference/livekit-capture/#python-exporter-and-session-uploads).

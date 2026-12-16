@@ -21,6 +21,7 @@ import duckdb
 import pytest
 import uvicorn
 from livekit.protocol.metrics import MetricsRecordingHeader
+from loguru import logger
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceRequest,
     ExportLogsServiceResponse,
@@ -31,11 +32,13 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 )
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
 
+from finchvox import duckdb_analysis
 from finchvox.call_catalog import deployment_storage_id
 from finchvox.collector import ingest_routes
 from finchvox.collector.otlp_records import log_record, span_record
 from finchvox.config import FinchvoxConfig, MaintenanceSettings, ServerSettings
-from finchvox.duckdb_capture import DuckDBCapture
+from finchvox.duckdb_capture import SCHEMA_VERSION, DuckDBCapture
+from finchvox.duckdb_capture import _digest as legacy_digest
 from finchvox.livekit import upload_session_artifacts
 from finchvox.recording_store import (
     BINDING_FILE,
@@ -45,6 +48,7 @@ from finchvox.recording_store import (
 )
 from finchvox.server import UnifiedServer
 from finchvox.session import Session
+from finchvox.shared_accounts import SharedAccounts
 from tests import test_pipecat_session as saved_pipecat
 from tests.auth_helpers import (
     async_http_client,
@@ -198,6 +202,9 @@ def wait_for_audio(client, session_id=SESSION_ID):
     pytest.fail("Recording was not attached")
 
 
+TIMED = [{"field": "reply_latency_ms", "op": "not_null"}]
+
+
 def analysis(client, dataset, **options):
     return client.post(
         "/api/v1/query", json={"dataset": dataset, **WINDOW, **options}, headers=client.timing,
@@ -224,7 +231,7 @@ def evidence(client, session_id=None):
         response = client.get(f"{session}/{path}")
         assert response.status_code == 200
         result[path] = response.json()
-    for dataset in ("sessions", "replies", "spans"):
+    for dataset in ("calls", "turns", "spans"):
         response = analysis(client, dataset)
         assert response.status_code == 200, response.text
         payload = response.json()
@@ -281,6 +288,39 @@ def test_early_python_audio_stays_private_until_its_trace_is_published(tmp_path)
         send(client, "traces", traces())
         assert wait_for_audio(client) == audio
         assert client.get(f"{SESSION}/trace").json()["audio_start_time_unix_nano"] == 1796893200500000000
+
+
+@pytest.mark.parametrize("how", ["project setting", "session option", "not asked"])
+def test_a_job_that_asked_for_pii_redaction_is_stored_with_a_warning(tmp_path, how):
+    """LiveKit leaves masking to the server that stores the upload; Finchvox doesn't mask, so it says so."""
+    messages = []
+    sink = logger.add(lambda message: messages.append(message.record["message"]), level="WARNING")
+    try:
+        with client_for(UnifiedServer(data_dir=tmp_path)) as client:
+            if how == "project setting":
+                # LiveKit's own upload carries the project setting in its header.
+                summary = report()
+                transcript = summary.pop("chat_history")
+                header = MetricsRecordingHeader(
+                    job_id=JOB, room_id="RM_test", session_summary=json.dumps(summary), redaction_enabled=True,
+                )
+                response = client.post("/ingest/livekit/observability/recordings/v0", files={
+                    "header": ("header", header.SerializeToString()),
+                    "chat_history": ("chat.json", json.dumps(transcript)),
+                }, headers=client.upload)
+            else:
+                # The Python integration sends the report, whose options hold record={"redaction": ...}.
+                options = {"recording_options": {"redaction": how == "session option"}}
+                response = upload_report(client, {**report(), "options": options})
+            assert response.status_code == 202
+            send(client, "traces", traces())
+            # Stored as received: the warning is the only difference.
+            assert wait_for_report(client)["chat_history"]["items"][0]["content"] == ["Confirmed."]
+    finally:
+        logger.remove(sink)
+    warned = [message for message in messages if "asked for PII redaction" in message]
+    assert len(warned) == (0 if how == "not asked" else 1)
+    assert not warned or 'record={"transcript": False, "audio": False}' in warned[0]
 
 
 def test_log_limit_uses_observed_time_when_event_time_is_missing(tmp_path):
@@ -538,12 +578,112 @@ def test_start_rejects_an_unversioned_analysis_schema(tmp_path):
     assert not (tmp_path / "recording-store.json").exists()
 
 
-def test_start_rejects_a_versioned_database_with_missing_columns(tmp_path):
+def test_start_rejects_evidence_tables_with_missing_columns(tmp_path):
     DuckDBCapture(tmp_path).close()
     with duckdb.connect(tmp_path / "evidence.duckdb") as connection:
-        connection.execute("ALTER TABLE sessions DROP COLUMN max_reply_latency_ms")
+        connection.execute("ALTER TABLE recording_refs DROP COLUMN size_bytes")
     with pytest.raises(RecordingStoreMismatch, match="Start with a clean data directory"):
         UnifiedServer(data_dir=tmp_path)
+
+
+def saved_call(data_dir):
+    """A capture holding one LiveKit call, its replies and spans projected."""
+    capture = DuckDBCapture(data_dir)
+    capture.export_traces(ExportTraceServiceRequest.FromString(traces()))
+    return capture
+
+
+def analysis_rows(data_dir):
+    with duckdb.connect(data_dir / "evidence.duckdb", read_only=True) as connection:
+        return {
+            table: connection.execute(f"SELECT * FROM analysis.{table} ORDER BY ALL").fetchall()
+            for table in ("traces", "turns", "spans")
+        }
+
+
+def test_a_changed_analysis_layout_is_rebuilt_from_the_saved_call(tmp_path):
+    saved_call(tmp_path).close()
+    expected = analysis_rows(tmp_path)
+    assert expected["turns"]
+    with duckdb.connect(tmp_path / "evidence.duckdb") as connection:
+        connection.execute("ALTER TABLE analysis.traces DROP COLUMN duration_ms")
+        connection.execute("DELETE FROM analysis.turns")
+    DuckDBCapture(tmp_path).close()
+    assert analysis_rows(tmp_path) == expected
+
+
+def test_a_new_analysis_version_rebuilds_rows(tmp_path, monkeypatch):
+    saved_call(tmp_path).close()
+    expected = analysis_rows(tmp_path)
+    with duckdb.connect(tmp_path / "evidence.duckdb") as connection:
+        connection.execute("DELETE FROM analysis.turns")
+    DuckDBCapture(tmp_path).close()
+    assert analysis_rows(tmp_path)["turns"] == []  # Same version and layout: nothing to rebuild.
+
+    monkeypatch.setattr(duckdb_analysis, "ANALYSIS_VERSION", duckdb_analysis.ANALYSIS_VERSION + 1)
+    DuckDBCapture(tmp_path).close()
+    assert analysis_rows(tmp_path) == expected
+    with duckdb.connect(tmp_path / "evidence.duckdb", read_only=True) as connection:
+        assert connection.execute("SELECT analysis_version FROM analysis.index_state").fetchone() == (
+            duckdb_analysis.ANALYSIS_VERSION,
+        )
+
+
+def test_an_interrupted_rebuild_keeps_the_previous_tables(tmp_path, monkeypatch):
+    saved_call(tmp_path).close()
+    before = analysis_rows(tmp_path)
+    monkeypatch.setattr(duckdb_analysis, "ANALYSIS_VERSION", duckdb_analysis.ANALYSIS_VERSION + 1)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("stopped during the rebuild")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(duckdb_analysis.DuckDBAnalysis, "replace", fail)
+        with pytest.raises(RuntimeError, match="stopped during the rebuild"):
+            DuckDBCapture(tmp_path)
+    assert analysis_rows(tmp_path) == before
+    with duckdb.connect(tmp_path / "evidence.duckdb", read_only=True) as connection:
+        assert connection.execute("SELECT analysis_version FROM analysis.index_state").fetchone() == (
+            duckdb_analysis.ANALYSIS_VERSION - 1,
+        )
+    DuckDBCapture(tmp_path).close()
+    assert analysis_rows(tmp_path) == before
+
+
+def test_a_version_2_folder_upgrades_without_losing_calls_or_accounts(tmp_path):
+    capture = saved_call(tmp_path)
+    accounts = SharedAccounts(capture)
+    setup = accounts.setup_code()
+    accounts.redeem("setup", setup, "owner", "a long synthetic password")
+    capture.close()
+    expected = analysis_rows(tmp_path)
+    # Recreate the version 2 shape: analysis tables in main beside the evidence, and
+    # a digest of every main table.
+    with duckdb.connect(tmp_path / "evidence.duckdb") as connection:
+        connection.execute("DROP SCHEMA analysis CASCADE")
+        connection.execute("CREATE TABLE main.sessions (session_id VARCHAR PRIMARY KEY, max_reply_latency_ms DOUBLE)")
+        connection.execute("CREATE TABLE main.index_state (singleton BOOLEAN, revision VARCHAR)")
+        layout = connection.execute("""
+            SELECT table_name, column_name, ordinal_position, data_type, is_nullable
+            FROM information_schema.columns
+            WHERE table_catalog = current_database() AND table_schema = 'main'
+            ORDER BY table_name, ordinal_position
+        """).fetchall()
+        connection.execute("UPDATE finchvox_schema SET version = 2, layout = ?", [legacy_digest(layout)])
+
+    capture = DuckDBCapture(tmp_path)
+    try:
+        assert SharedAccounts(capture).needs_setup() is False
+        with capture.read() as db:
+            assert db.execute("SELECT version FROM finchvox_schema").fetchone() == (SCHEMA_VERSION,)
+            assert not db.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' "
+                "AND table_name IN ('sessions', 'index_state')"
+            ).fetchall()
+    finally:
+        capture.close()
+    assert analysis_rows(tmp_path) == expected
+    DuckDBCapture(tmp_path).close()  # The new stamp opens without another rebuild or a refusal.
 
 
 def test_offline_capture_does_not_create_a_store_at_a_mistyped_path(tmp_path):
@@ -712,7 +852,7 @@ def test_old_upload_cannot_replace_evidence_imported_from_zip(tmp_path, store_fa
         assert len(store.list(f"{namespace(TRACE.hex())}/")) == 1
         assert client.get(f"{SESSION}/audio").content == replacement
         if upload_kind != "explicit":
-            assert analysis(client, "replies").json()["rows"][0]["reply_latency_ms"] == 3500
+            assert analysis(client, "turns", filters=TIMED).json()["rows"][0]["reply_latency_ms"] == 3500
 
 
 def test_case_distinct_zip_traces_have_separate_recordings(tmp_path, store_factory):
@@ -1118,16 +1258,16 @@ def test_early_related_trace_and_report_measurement_are_published_with_the_call(
         assert client.get(related_path).status_code == 200
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
-            rows = analysis(client, "replies").json()["rows"]
+            rows = analysis(client, "turns", filters=TIMED).json()["rows"]
             if rows:
                 break
             time.sleep(0.02)
         assert len(rows) == 1
-        assert rows[0]["source"] == "livekit_session_report"
+        assert rows[0]["reply_latency_source"] == "livekit_session_report"
         assert rows[0]["reply_latency_ms"] == 2500
         assert client.delete(SESSION).status_code == 204
         assert client.get(related_path).status_code == 404
-        assert analysis(client, "replies").json()["total_count"] == 0
+        assert analysis(client, "turns").json()["total_count"] == 0
 
 
 def test_a_separate_shutdown_trace_appears_inside_its_call(tmp_path):
