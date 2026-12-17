@@ -499,7 +499,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 1px solid 
 .sessions-table { width: 100%; min-width: 1080px; border-collapse: collapse; table-layout: fixed; }
 .sessions-table thead { background: var(--bg-elevated); }
 .sessions-table th { height: 36px; padding: 0 13px; border-bottom: 1px solid rgba(255,255,255,.055); color: rgba(255,255,255,.26); text-align: left; text-transform: uppercase; letter-spacing: .07em; font-size: calc(11px * var(--text-scale)); font-weight: 600; }
-.sessions-table th:nth-child(1) { width: 190px; }.sessions-table th:nth-child(2) { width: 330px; }.sessions-table th:nth-child(3) { width: 175px; }.sessions-table th:nth-child(4) { width: 90px; }.sessions-table th:nth-child(5),.sessions-table th:nth-child(6),.sessions-table th:nth-child(7) { width: 68px; }.sessions-table th:nth-child(8) { width: 82px; }.sessions-table th:nth-child(9) { width: 34px; }
+.sessions-table th:nth-child(1) { width: 190px; }.sessions-table th:nth-child(2) { width: 330px; }.sessions-table th:nth-child(3) { width: 175px; }.sessions-table th:nth-child(4) { width: 90px; }.sessions-table th:nth-child(5),.sessions-table th:nth-child(6) { width: 68px; }.sessions-table th:nth-child(7) { width: 82px; }.sessions-table th:nth-child(8) { width: 34px; }
 .sessions-row { height: 60px; border-bottom: 1px solid rgba(255,255,255,.045); cursor: pointer; transition: background .12s; }
 .sessions-row:last-child { border-bottom: 0; }
 .sessions-row:hover, .sessions-row:focus { background: rgba(var(--accent-rgb),.045); outline: none; }

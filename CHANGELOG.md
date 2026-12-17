@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `/openapi.json` reports the installed Finchvox version. It always said `0.1.0`, whichever release was running.
+
+### Removed
+
+- The sessions page no longer has the **Caller + agent turns** column, and **Breaking:** `GET /api/sessions` no longer returns `trace.turn_count`. It added caller turns, replies and dropped drafts together, so a call where the caller heard 17 replies showed 54. **Metrics → Turns** in a call has the split, and the analysis API's `turns` dataset counts them across calls.
+- A data directory last opened by 0.0.19 no longer upgrades directly. Start 0.0.20 on it once, then this version. Finchvox now refuses the 0.0.19 folder without changing it and names the release to start first, instead of carrying the one-time upgrade code. See [Start with a clean data directory](docs-site/src/content/docs/reference/data-and-privacy.md#start-with-a-clean-data-directory).
+
 ## [0.0.20] - 2026-12-16 — Questions across calls, measurements and labels
 
 ### Added

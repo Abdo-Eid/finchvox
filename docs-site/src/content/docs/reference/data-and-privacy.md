@@ -93,7 +93,9 @@ Finchvox rejects a session ID that has no deletion record. The operation retries
 
 ## Start with a clean data directory
 
-A data directory from Finchvox 0.0.19 or later opens in a newer version as it is. When a version changes the analysis tables (the rows the analysis API and CLI search), Finchvox rebuilds them from your saved calls at startup and logs its progress; with many saved calls this can take a few minutes. Calls, recordings, accounts, and keys are not changed, so everyone stays signed in and each agent's upload key keeps working.
+A data directory from Finchvox 0.0.20 or later opens in a newer version as it is. When a version changes the analysis tables (the rows the analysis API and CLI search), Finchvox rebuilds them from your saved calls at startup and logs its progress; with many saved calls this can take a few minutes. Calls, recordings, accounts, and keys are not changed, so everyone stays signed in and each agent's upload key keeps working.
+
+A data directory last opened by 0.0.19 upgrades in two steps: start Finchvox 0.0.20 on it once, then the newer version. A newer version refuses the 0.0.19 folder without changing it and says which release to start first.
 
 If you ran a development build from before 0.0.19, pass a new directory, for example `finchvox start --data-dir ./.finchvox-duckdb`. This includes earlier DuckDB builds without the current database version and recording keys. For S3-compatible storage, choose a fresh prefix as well. Export the sessions you want to keep as ZIPs in the previous build, then use **Import session** in the new build. Finchvox does not automatically migrate earlier databases or scan old session folders.
 

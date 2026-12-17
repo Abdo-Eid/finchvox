@@ -101,7 +101,7 @@ def _open_schema(db) -> None:
             _refuse(f"have {len(stamps)} version stamps instead of one")
         [(version,)] = stamps
     elif tables:
-        version = 1  # Finchvox 0.0.19 created version 1 without a stamp.
+        _refuse("have no version stamp")
     else:
         db.execute(_TABLES)
         version = ACCOUNTS_VERSION

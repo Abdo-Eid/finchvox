@@ -45,13 +45,8 @@ def test_a_new_folder_is_stamped(tmp_path):
     assert still_signed_in(tmp_path, key) == [(ACCOUNTS_VERSION,)]
 
 
-def test_a_folder_from_before_the_stamp_keeps_its_accounts_and_keys(tmp_path):
-    key = team_with_keys(tmp_path)
-    edit(tmp_path, "DROP TABLE shared.schema_version")  # How Finchvox 0.0.19 left it.
-    assert still_signed_in(tmp_path, key) == [(ACCOUNTS_VERSION,)]
-
-
 @pytest.mark.parametrize("change", [
+    "DROP TABLE shared.schema_version",  # Unstamped, as Finchvox 0.0.19 left it.
     "ALTER TABLE shared.accounts ADD COLUMN note VARCHAR",
     "UPDATE shared.schema_version SET version = 99",
     "DELETE FROM shared.schema_version",  # A stamp half written or removed by hand.

@@ -22,6 +22,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
     defaults:
       run:
         working-directory: docs-site
@@ -33,7 +36,17 @@ jobs:
           cache: npm
           cache-dependency-path: docs-site/package-lock.json
       - run: npm ci
+      # Read where Pages publishes the site, so a renamed repository or a custom
+      # domain needs no code change. Pull requests and forks build for the project
+      # page instead (the defaults in astro.config.mjs).
+      - name: Read the Pages address
+        id: pages
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'Abdo-Eid/finchvox'
+        uses: actions/configure-pages@v5
       - run: npm test
+        env:
+          DOCS_SITE: ${{ steps.pages.outputs.origin }}
+          DOCS_BASE: ${{ steps.pages.outputs.base_path }}
       - uses: actions/upload-pages-artifact@v4
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'Abdo-Eid/finchvox'
         with:

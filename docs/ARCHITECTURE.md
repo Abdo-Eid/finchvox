@@ -69,7 +69,7 @@ Calls aren't stored: the `calls` dataset groups trace rows by `call_traces.call_
 
 ## Import and export sessions
 
-ZIP upload validates the archive in a temporary directory, then publishes it in DuckDB. ZIP export reads a saved trace and its artifacts. Startup checks the evidence tables' version and layout before binding to storage or running recovery, and refuses a database that doesn't match. The analysis tables are left out of that check and rebuilt instead. A 0.0.19 database, whose stored layout covered every table, is accepted once and restamped. Development stores from before 0.0.19 move through explicit ZIP exports. See [data and privacy](../docs-site/src/content/docs/reference/data-and-privacy.md) for the data directory and backup layout.
+ZIP upload validates the archive in a temporary directory, then publishes it in DuckDB. ZIP export reads a saved trace and its artifacts. Startup checks the evidence tables' version and layout before binding to storage or running recovery, and refuses a database that doesn't match. The analysis tables are left out of that check and rebuilt instead. A 0.0.19 database is refused with a message to start 0.0.20 on it first, which restamps it. Development stores from before 0.0.19 move through explicit ZIP exports. See [data and privacy](../docs-site/src/content/docs/reference/data-and-privacy.md) for the data directory and backup layout.
 
 ## Adding a storage backend
 

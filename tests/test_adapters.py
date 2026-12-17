@@ -121,9 +121,6 @@ class TestPipecatAdapter:
         }
         assert adapter.get_ttfb(span) == 0.234
 
-    def test_get_turn_span_names(self, adapter):
-        assert adapter.get_turn_span_names() == ["turn"]
-
     def test_normalize_span(self, adapter):
         span = {
             "name": "stt",
@@ -245,9 +242,6 @@ class TestLiveKitAdapter:
         assert adapter.get_transcript(span) is None
         assert adapter.get_output_text(span) is None
         assert adapter.get_ttfb(span) is None
-
-    def test_get_turn_span_names(self, adapter):
-        assert adapter.get_turn_span_names() == ["user_turn", "agent_turn"]
 
     def test_normalize_span(self, adapter):
         span = {

@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { test } from 'node:test';
 
-const origin = 'https://abdo-eid.github.io';
-const base = '/finchvox/';
+import config from '../astro.config.mjs';
+
+// Read where the site is published from the same config, and environment, the build used.
+const origin = new URL(config.site).origin;
+const base = config.base.endsWith('/') ? config.base : `${config.base}/`;
 const dist = new URL('../dist/', import.meta.url);
 const pages = [
   '',

@@ -17,7 +17,7 @@ Open `http://localhost:4321/finchvox/`. Write guides under `src/content/docs/` a
 
 Use the existing runnable examples as the source of truth, and use only synthetic data for public demos and screenshots. The LiveKit example page pulls in `examples/livekit/agent.py` at build time rather than maintaining a duplicate snippet.
 
-Maintain the public docs index for AI agents in [`public/llms.txt`](public/llms.txt). The site links to `/finchvox/llms.txt`; Astro builds `/finchvox/llm.txt` from the same text for the alternate spelling.
+Maintain the public docs index for AI agents in [`src/llms.ts`](src/llms.ts), with links relative to the docs root (`start/install/`). The build turns them into full URLs from `site` and `base` and serves the same text as `llms.txt` and, for the alternate spelling, `llm.txt`. Every page links to `llms.txt` in its head.
 
 The homepage shares the three synthetic screenshots in [`src/assets/`](src/assets/) with the root README. **Start here** opens the LiveKit quickstart. The interactive walkthrough is under **Replay your first call**, which also links to the slow-reply recipe in the analysis reference. The docs header and hero reuse the bird from `../ui/images/finchvox-logo.png`.
 
@@ -32,8 +32,12 @@ The test builds `dist/` and checks generated pages, the quickstart's Next links,
 
 ## Publish on GitHub Pages
 
-In `Abdo-Eid/finchvox`, select **Settings → Pages → Build and deployment → Source → GitHub Actions**. The [docs workflow](../.github/workflows/docs.yml) builds pull requests that touch the site or its example source. It publishes only from `main` on `Abdo-Eid/finchvox`, on relevant pushes or a manual run. The expected site URL is `https://abdo-eid.github.io/finchvox/`.
+In `Abdo-Eid/finchvox`, select **Settings → Pages → Build and deployment → Source → GitHub Actions**. The [docs workflow](../.github/workflows/docs.yml) builds pull requests that touch the site or its example source. It publishes only from `main` on `Abdo-Eid/finchvox`, on relevant pushes or a manual run. The site is at `https://abdo-eid.github.io/finchvox/`.
 
 Before advertising the docs URL, follow the [image publishing checklist](../docs/DEVELOPMENT.md#publish-the-docker-image).
 
-To use another repository or a custom domain, adjust `site` and `base` in `astro.config.mjs`, and update the deployment guard, `llms.txt` links, and URL assertions to match.
+The workflow reads where Pages publishes the site with `actions/configure-pages` and passes it to the build as `DOCS_SITE` and `DOCS_BASE`, so a renamed repository or a custom domain needs no change to the site, its `llms.txt` links or the tests, which read the same config. Builds without those variables, such as local builds and pull requests, use the project page. Only the deployment guard names the repository, on purpose: update `github.repository` in the workflow when the repository moves. To build for another address locally, set both variables:
+
+```sh
+DOCS_SITE=https://docs.example.com DOCS_BASE= npm test
+```

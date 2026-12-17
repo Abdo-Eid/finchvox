@@ -71,7 +71,9 @@ def test_unified_server_reports_its_startup_settings(tmp_path):
 
     with client_for(server) as client:
         info = client.get("/api/settings/server").json()
+        api_version = client.get("/openapi.json").json()["info"]["version"]
 
+    assert api_version == info["version"] == importlib.metadata.version("finchvox")
     assert info["http_port"] == 3333
     assert "grpc_port" not in info
     assert info["host"] == "127.0.0.1"

@@ -45,7 +45,8 @@ Sessions contain transcripts, tool payloads and audio. Never commit real session
 
 ## Docs
 
-- `docs-site/` owns user-facing setup, operations, and reference material. `docs/` holds contributor and release guidance, architecture, and developer notes.
+- `docs-site/` owns user-facing setup, operations, and reference material. `docs/` holds contributor and release guidance, architecture, developer notes, and the product direction.
+- Use [Product Direction](docs/PRODUCT_DIRECTION.md) for what Finchvox is for, the principles it keeps, features deferred on purpose, and ideas set aside. Keep it about direction, not progress: no release status, schedules or dates. When a deferred feature is built, remove it there and document it where it now lives.
 - Start with an existing page and add or reorganize a named section. Create a new Markdown page only for a broad, durable topic that serves several distinct use cases and has a clear place in the documentation. Link directly to the relevant section so it stays easy to find.
 - Use [Developer Notes](docs/DEVELOPER_NOTES.md) for reusable engineering findings, investigation lessons, and tool or integration quirks without a better home. Organize by topic, link to evidence where it can be shared, and keep private trial records and call data out of the repository.
 - Before adding a developer note, check for an entry on the same topic. Update it in place when new evidence changes the conclusion, merge duplicates, and remove stale details. Keep older results only when they explain a decision or serve as a useful baseline; label them as historical and link to the evidence instead of copying the full report.

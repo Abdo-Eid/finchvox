@@ -35,10 +35,6 @@ class BaseTraceAdapter(ABC):
     def get_ttfb(self, span: dict) -> float | None:
         pass
 
-    @abstractmethod
-    def get_turn_span_names(self) -> list[str]:
-        pass
-
     @staticmethod
     def _decode_otel_value(value: dict[str, Any]) -> Any:
         """Decode the JSON representation of an OpenTelemetry AnyValue.

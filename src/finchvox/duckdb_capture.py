@@ -69,11 +69,8 @@ DEPLOYMENT = LOCAL_DEPLOYMENT
 # live in their own schema and are rebuilt from the evidence when they change;
 # accounts live in the shared schema and carry their own version.
 SCHEMA_VERSION = 3
-# Version 2 kept the analysis tables in main and digested them with the evidence.
-# Opening one drops them, rebuilds the analysis schema and stores the version 3
-# digest. Remove after release 0.0.20.
-_LEGACY_SCHEMA_VERSION = 2
-_LEGACY_ANALYSIS_TABLES = ("index_state", "sessions", "replies", "spans")
+# Older versions this build no longer upgrades, and the release that does.
+_UPGRADED_BY = {2: "0.0.20"}
 _recording_locks = tuple(Lock() for _ in range(64))
 
 
@@ -127,19 +124,13 @@ class DuckDBCapture:
 
     def _initialize_schema(self, existing: bool) -> None:
         # Drop before DuckDBAnalysis runs: CREATE TABLE IF NOT EXISTS would keep an old shape.
-        rebuild = existing and (self._legacy_schema or analysis_outdated(self.db))
+        rebuild = existing and analysis_outdated(self.db)
         if rebuild:
             drop_analysis_tables(self.db)
-        if self._legacy_schema:
-            # Version 2 kept the analysis tables in the main schema, beside the evidence.
-            for table in _LEGACY_ANALYSIS_TABLES:
-                self.db.execute(f"DROP TABLE IF EXISTS main.{table}")
         self.catalog = DuckDBCallCatalog(self.db)
         self.spans = DuckDBSpanStore(self.db)
         self.documents = DuckDBDocumentStore(self.db)
         self.analysis = DuckDBAnalysis(self.db)
-        if self._legacy_schema:
-            self.db.execute("UPDATE finchvox_schema SET version = ?, layout = ?", [SCHEMA_VERSION, self._schema_layout()])
         if rebuild:
             self._rebuild_analysis()
         if existing:
@@ -175,15 +166,6 @@ class DuckDBCapture:
     def _schema_layout(self) -> str:
         return table_layout(self.db, "main")
 
-    def _legacy_layout(self) -> str:
-        """Version 2's digest of every table. Remove with _LEGACY_SCHEMA_VERSION."""
-        return _digest(self.db.execute("""
-            SELECT table_name, column_name, ordinal_position, data_type, is_nullable
-            FROM information_schema.columns
-            WHERE table_catalog = current_database() AND table_schema = 'main'
-            ORDER BY table_name, ordinal_position
-        """).fetchall())
-
     def _rebuild_analysis(self) -> None:
         """Project every saved trace again. Runs inside the caller's write transaction."""
         started = time.perf_counter()
@@ -202,7 +184,6 @@ class DuckDBCapture:
         )
 
     def _check_schema(self) -> bool:
-        self._legacy_schema = False
         tables = {name for (name,) in self.db.execute("""
             SELECT table_name FROM information_schema.tables
             WHERE table_catalog = current_database() AND table_schema = 'main'
@@ -213,9 +194,13 @@ class DuckDBCapture:
             version = self.db.execute("SELECT version, layout FROM finchvox_schema").fetchall() if (
                 "finchvox_schema" in tables
             ) else None
-            self._legacy_schema = version == [(_LEGACY_SCHEMA_VERSION, self._legacy_layout())]
+            if version and len(version) == 1 and version[0][0] in _UPGRADED_BY:
+                raise RecordingStoreMismatch(
+                    "This database is from an older Finchvox. Nothing was changed. Start Finchvox "
+                    f"{_UPGRADED_BY[version[0][0]]} on it once to upgrade it, then start this version."
+                )
             supported = (
-                (version == [(SCHEMA_VERSION, self._schema_layout())] or self._legacy_schema)
+                version == [(SCHEMA_VERSION, self._schema_layout())]
                 and not self.db.execute("""
                     SELECT EXISTS (SELECT 1 FROM recording_refs r WHERE r.artifact IS NOT NULL AND NOT EXISTS (
                         SELECT 1 FROM recording_writes w WHERE w.trace_id = r.trace_id AND w.artifact = r.artifact

@@ -37,8 +37,7 @@ from finchvox.call_catalog import deployment_storage_id
 from finchvox.collector import ingest_routes
 from finchvox.collector.otlp_records import log_record, span_record
 from finchvox.config import FinchvoxConfig, MaintenanceSettings, ServerSettings
-from finchvox.duckdb_capture import SCHEMA_VERSION, DuckDBCapture
-from finchvox.duckdb_capture import _digest as legacy_digest
+from finchvox.duckdb_capture import DuckDBCapture
 from finchvox.livekit import upload_session_artifacts
 from finchvox.recording_store import (
     BINDING_FILE,
@@ -650,40 +649,27 @@ def test_an_interrupted_rebuild_keeps_the_previous_tables(tmp_path, monkeypatch)
     assert analysis_rows(tmp_path) == before
 
 
-def test_a_version_2_folder_upgrades_without_losing_calls_or_accounts(tmp_path):
+def test_a_folder_from_0_0_19_is_sent_to_0_0_20_without_changes(tmp_path):
     capture = saved_call(tmp_path)
     accounts = SharedAccounts(capture)
-    setup = accounts.setup_code()
-    accounts.redeem("setup", setup, "owner", "a long synthetic password")
+    accounts.redeem("setup", accounts.setup_code(), "owner", "a long synthetic password")
     capture.close()
-    expected = analysis_rows(tmp_path)
-    # Recreate the version 2 shape: analysis tables in main beside the evidence, and
-    # a digest of every main table.
+    # 0.0.19 stamped its evidence tables as version 2.
     with duckdb.connect(tmp_path / "evidence.duckdb") as connection:
-        connection.execute("DROP SCHEMA analysis CASCADE")
-        connection.execute("CREATE TABLE main.sessions (session_id VARCHAR PRIMARY KEY, max_reply_latency_ms DOUBLE)")
-        connection.execute("CREATE TABLE main.index_state (singleton BOOLEAN, revision VARCHAR)")
-        layout = connection.execute("""
-            SELECT table_name, column_name, ordinal_position, data_type, is_nullable
-            FROM information_schema.columns
-            WHERE table_catalog = current_database() AND table_schema = 'main'
-            ORDER BY table_name, ordinal_position
-        """).fetchall()
-        connection.execute("UPDATE finchvox_schema SET version = 2, layout = ?", [legacy_digest(layout)])
+        connection.execute("UPDATE finchvox_schema SET version = 2")
 
-    capture = DuckDBCapture(tmp_path)
-    try:
-        assert SharedAccounts(capture).needs_setup() is False
-        with capture.read() as db:
-            assert db.execute("SELECT version FROM finchvox_schema").fetchone() == (SCHEMA_VERSION,)
-            assert not db.execute(
-                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' "
-                "AND table_name IN ('sessions', 'index_state')"
-            ).fetchall()
-    finally:
-        capture.close()
-    assert analysis_rows(tmp_path) == expected
-    DuckDBCapture(tmp_path).close()  # The new stamp opens without another rebuild or a refusal.
+    def contents():
+        with duckdb.connect(tmp_path / "evidence.duckdb", read_only=True) as connection:
+            return [connection.execute(query).fetchall() for query in (
+                "SELECT * FROM finchvox_schema", "SELECT * FROM shared.accounts",
+                "SELECT trace_id FROM call_traces ORDER BY trace_id", "SELECT * FROM analysis.index_state",
+            )]
+
+    before = contents()
+    with pytest.raises(RecordingStoreMismatch, match=r"Nothing was changed\. Start Finchvox 0\.0\.20 on it once"):
+        DuckDBCapture(tmp_path)
+    assert contents() == before
+    assert before[2]
 
 
 def test_offline_capture_does_not_create_a_store_at_a_mistyped_path(tmp_path):

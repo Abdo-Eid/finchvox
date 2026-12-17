@@ -89,7 +89,6 @@
                             <th>Session</th>
                             <th>Started</th>
                             <th>Duration</th>
-                            <th title="Caller turns and agent turns added together, including turns the agent abandoned. Not the number of replies.">Caller + agent turns</th>
                             <th>Logs</th>
                             <th>Errors</th>
                             <th>Audio</th>
@@ -112,7 +111,6 @@
                                 <td class="sessions-id-cell"><a class="sessions-id-link" :href="`/sessions/${session.session_id}`" @click.stop x-text="session.session_id"></a></td>
                                 <td class="sessions-muted" data-label="Started" x-text="formatStart(session.start_time)"></td>
                                 <td class="sessions-mono" data-label="Duration" x-text="formatDuration(session.duration_ms)"></td>
-                                <td class="sessions-mono" data-label="Caller + agent turns" x-text="session.trace.turn_count > 0 ? formatCount(session.trace.turn_count) : '—'"></td>
                                 <td class="sessions-mono" data-label="Logs" x-text="formatCount(session.log_count)"></td>
                                 <td data-label="Errors">
                                     <span class="sessions-error-pill" :class="{ 'has-errors': (session.error_count || 0) > 0 }" x-text="session.error_count || 0"></span>

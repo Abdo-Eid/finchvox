@@ -61,6 +61,3 @@ class PipecatAdapter(BaseTraceAdapter):
 
     def get_ttfb(self, span: dict) -> float | None:
         return self._get_attribute(span, "metrics.ttfb")
-
-    def get_turn_span_names(self) -> list[str]:
-        return ["turn"]

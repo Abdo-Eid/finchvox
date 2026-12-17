@@ -408,7 +408,6 @@ class TestSessionListLiveKitMetadata:
         assert sessions[0]["platform"] == "livekit"
         assert sessions[0]["error_count"] == 1
         assert sessions[0]["service_name"] == "clinic-agent"
-        assert sessions[0]["trace"]["turn_count"] == 1
 
 class TestLocalOnlyUiAssets:
     def test_sessions_index_does_not_require_tailwind_play_cdn(self, client):

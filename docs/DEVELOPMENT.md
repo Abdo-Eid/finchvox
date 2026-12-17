@@ -68,7 +68,7 @@ Because the processor tests are normally skipped, run them against the real Pipe
 uv run --extra livekit --extra pipecat --extra dev pytest tests/test_processor.py tests/test_voice_sdk_compat.py tests/test_pipecat_session.py
 ```
 
-It passed against Pipecat 1.14.0 on 2026-11-10.
+It last passed against Pipecat 1.14.0.
 
 Let [pytest create and rotate its own temporary folders](https://docs.pytest.org/en/stable/how-to/tmp_path.html#temporary-directory-location-and-retention). If you need those folders under the existing `Temp\opencode` directory on Windows, set this in the PowerShell session that will run the tests. Use the same pytest commands without `--basetemp`.
 
@@ -277,4 +277,4 @@ library upgrade, load fresh assets (disable the browser cache or hard-refresh), 
 
 ## Test fixtures and screenshots
 
-The README and docs homepage share the Sessions, Transcript, and Trace screenshots in [`docs-site/src/assets/`](../docs-site/src/assets/). These captures predate the November 2026 UI refresh. When replacing them, use a synthetic session: the repository is public, and replay screenshots show transcripts and tool payloads.
+The README and docs homepage share the Sessions, Transcript, and Trace screenshots in [`docs-site/src/assets/`](../docs-site/src/assets/). These captures predate the latest UI refresh. When replacing them, use a synthetic session: the repository is public, and replay screenshots show transcripts and tool payloads.

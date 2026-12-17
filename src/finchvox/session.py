@@ -70,7 +70,6 @@ class Session:
         self.session_dir = session_dir
         self.session_id = session_dir.name
         self._span_count: int | None = None
-        self._turn_count: int | None = None
         self._log_count: int | None = None
         self._min_start_nano: int | None = None
         self._max_end_nano: int | None = None
@@ -92,7 +91,6 @@ class Session:
 
     def _load_metadata(self, records: list[dict] | None = None):
         self._error_count = 0
-        turn_count = 0
         min_start = None
         max_end = None
         service_name = None
@@ -107,13 +105,10 @@ class Session:
                 raise ValueError("Span timestamps must be integers or omitted")
             min_start, max_end = trace_bounds(spans)
             adapter = get_adapter(spans)
-            turn_span_names = adapter.get_turn_span_names()
             # Normalize copies: normalize_span writes `_normalized` into the dict it
             # gets, and these are the stored records that /raw and the ZIP return.
             normalized = [adapter.normalize_span(dict(span)) for span in spans]
             for span in normalized:
-                if span.get("name") in turn_span_names:
-                    turn_count += 1
                 if span["_normalized"].get("is_error"):
                     self._error_count += 1
             service_name = session_labels(normalized)["service_name"]
@@ -123,7 +118,6 @@ class Session:
             print(f"Error loading session {self.trace_file}: {e}")
 
         self._span_count = len(spans)
-        self._turn_count = turn_count
         self._min_start_nano = min_start
         self._max_end_nano = max_end
         self._service_name = service_name
@@ -142,10 +136,6 @@ class Session:
     @property
     def span_count(self) -> int:
         return self._span_count or 0
-
-    @property
-    def turn_count(self) -> int:
-        return self._turn_count or 0
 
     @property
     def log_count(self) -> int:
@@ -213,7 +203,6 @@ class Session:
             "start_time": self.start_time,
             "end_time": self.end_time,
             "duration_ms": self.duration_ms,
-            "trace": {"turn_count": self.turn_count},
         }
 
     def to_dict(self) -> dict:

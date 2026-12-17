@@ -134,7 +134,6 @@ def test_listed_as_a_pipecat_session(client):
     assert session["session_id"] == SESSION_ID
     assert session["platform"] == "pipecat"
     assert session["service_name"] == "barista-bot"
-    assert session["trace"]["turn_count"] == 2
     assert session["error_count"] == 1
     assert session["log_count"] == 2
 

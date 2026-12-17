@@ -394,7 +394,6 @@ def register_ui_routes(
         Each entry in `sessions` has a `session_id` and `service_name`.
         `start_time` and `end_time` are Unix seconds; `duration_ms` is the
         full trace duration, not a reply time. Time fields may be null.
-        For LiveKit, `trace.turn_count` counts caller and agent turns, not replies.
         Pages are numbered from 1. `has_next_page` indicates more results.
         """
         return await _handle_list_sessions(repository, max_upload_bytes, page)

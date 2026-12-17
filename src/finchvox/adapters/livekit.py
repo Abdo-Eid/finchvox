@@ -326,6 +326,3 @@ class LiveKitAdapter(BaseTraceAdapter):
             # ``on_enter`` or shutdown callback must stay visible.
             normalized["hidden"] = False
         return span
-
-    def get_turn_span_names(self) -> list[str]:
-        return ["user_turn", "agent_turn"]

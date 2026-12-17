@@ -33,7 +33,7 @@ from finchvox.duckdb_replay import DuckDBReplay
 from finchvox.log_file import forward_uvicorn, open_log_file
 from finchvox.log_file import prune as prune_log_file
 from finchvox.recording_store import RecordingStore
-from finchvox.server_info import ServerInfo
+from finchvox.server_info import ServerInfo, package_version
 from finchvox.shared_accounts import AccountError, SharedAccounts
 from finchvox.shared_routes import (
     AuditLog,
@@ -243,7 +243,7 @@ class UnifiedServer:
         app = FastAPI(
             title="FinchVox Unified Server",
             description="Finchvox upload endpoints and session replay UI for voice agents",
-            version="0.1.0",
+            version=package_version(),
             lifespan=self._lifespan,
             # The schema is served to signed-in browsers only (see SharedAccess).
             # Swagger UI and ReDoc load their assets from a CDN, so they stay off.
