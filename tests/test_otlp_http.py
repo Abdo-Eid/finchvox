@@ -327,7 +327,7 @@ def test_neither_the_bearer_token_nor_the_sdks_jwt_is_stored(tmp_path, family):
         assert replay(client).status_code == 200
         for secret in (token, "do-not-store-me"):
             assert secret not in replay(client).text
-    for path in tmp_path.glob("evidence.duckdb*"):
+    for path in tmp_path.glob("finchvox.duckdb*"):
         for secret in (token, "do-not-store-me"):
             assert secret.encode() not in path.read_bytes()
 

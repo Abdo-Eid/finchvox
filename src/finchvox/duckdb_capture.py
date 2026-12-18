@@ -71,7 +71,97 @@ DEPLOYMENT = LOCAL_DEPLOYMENT
 SCHEMA_VERSION = 3
 # Older versions this build no longer upgrades, and the release that does.
 _UPGRADED_BY = {2: "0.0.20"}
+# The statements that move the evidence schema from each version to the next,
+# applied in order inside the startup transaction. Saved calls are kept in place.
+# Whenever a table here or in the catalog, span or document store changes, raise
+# SCHEMA_VERSION and add the statements that take the previous version to it.
+_MIGRATIONS: dict[int, tuple[str, ...]] = {}
+_MAIN_TABLES = """
+    CREATE TABLE raw_logs (
+        trace_id VARCHAR, identity VARCHAR PRIMARY KEY, payload JSON NOT NULL, pending_job_id VARCHAR
+    );
+    CREATE TABLE export_receipts (
+        signal VARCHAR, digest VARCHAR, rejected BIGINT,
+        PRIMARY KEY (signal, digest)
+    );
+    CREATE TABLE recording_refs (
+        trace_id VARCHAR PRIMARY KEY, artifact VARCHAR, playback_start BIGINT, size_bytes BIGINT
+    );
+    CREATE TABLE recording_writes (
+        trace_id VARCHAR, artifact VARCHAR, uncertain BOOLEAN NOT NULL,
+        PRIMARY KEY (trace_id, artifact)
+    );
+    CREATE TABLE recording_receipts (
+        trace_id VARCHAR, digest VARCHAR, PRIMARY KEY (trace_id, digest)
+    );
+    CREATE TABLE deleted_traces (
+        trace_id VARCHAR PRIMARY KEY, session_id VARCHAR, call_id VARCHAR, purged BOOLEAN
+    );
+    CREATE TABLE deleted_jobs (job_id VARCHAR PRIMARY KEY, call_id VARCHAR);
+    CREATE TABLE pending_trace_jobs (trace_id VARCHAR PRIMARY KEY, job_id VARCHAR);
+    CREATE TABLE recording_generation (current_id VARCHAR, next_id VARCHAR);
+    CREATE TABLE finchvox_schema (version INTEGER NOT NULL, layout VARCHAR NOT NULL);
+"""
 _recording_locks = tuple(Lock() for _ in range(64))
+
+
+DATABASE_FILE = "finchvox.duckdb"
+# The name the file had up to 0.0.20.
+_EARLIER_DATABASE_FILE = "evidence.duckdb"
+
+
+def database_path(data_dir: Path, *, rename: bool) -> Path:
+    """The database file in ``data_dir``, renamed from its 0.0.20 name when ``rename`` is set.
+
+    The write-ahead log moves first: a stop between the two moves leaves the old
+    database name, so the next start finishes the rename. A read-only caller
+    opens the old file where it is.
+    """
+    database = data_dir / DATABASE_FILE
+    earlier = data_dir / _EARLIER_DATABASE_FILE
+    if not earlier.is_file():
+        return database
+    if database.exists():
+        raise RecordingStoreMismatch(
+            f"Both {database} and {earlier} exist, so it isn't clear which holds the saved calls. "
+            "Nothing was changed. Move the one you don't use out of the data directory."
+        )
+    if not rename:
+        return earlier
+    for suffix in (".wal", ""):
+        source = earlier.with_name(earlier.name + suffix)
+        target = database.with_name(database.name + suffix)
+        if source.exists():
+            if target.exists():  # A POSIX rename would replace it without a word.
+                raise RecordingStoreMismatch(
+                    f"{target} already exists, so {source} can't take its name. "
+                    "Nothing else was changed. Move the stray file out of the data directory."
+                )
+            source.rename(target)
+    logger.info(f"Renamed {earlier.name} to {database.name} in {data_dir}")
+    return database
+
+
+def _create_evidence_tables(db) -> None:
+    """Every evidence table, as a new database gets them."""
+    DuckDBCallCatalog(db)
+    DuckDBSpanStore(db)
+    DuckDBDocumentStore(db)
+    db.execute(_MAIN_TABLES)
+
+
+def expected_evidence_layout() -> str:
+    """The layout this build's code creates, to compare an existing database with."""
+    with duckdb.connect() as scratch:
+        _create_evidence_tables(scratch)
+        return table_layout(scratch, "main")
+
+
+def _refuse(reason: str):
+    raise RecordingStoreMismatch(
+        f"This database {reason}. Nothing was changed. Start it with the Finchvox version that last opened it, "
+        "or start with a clean data directory and import ZIPs exported from that version."
+    )
 
 
 def _recording_lock(trace_id: str):
@@ -84,9 +174,9 @@ class DuckDBCapture:
         isolated_restore=False, recording_settings: RecordingStoreSettings | None = None,
         existing_only: bool = False,
     ):
-        database = data_dir / "evidence.duckdb"
+        database = database_path(data_dir, rename=not existing_only)
         if existing_only and not database.is_file():
-            raise FileNotFoundError(f"Finchvox database does not exist: {database}")
+            raise FileNotFoundError(f"Finchvox database does not exist: {data_dir / DATABASE_FILE}")
         data_dir.mkdir(parents=True, exist_ok=True)
         self.chunk_dir = data_dir / "pipecat"
         self.artifact_dir = data_dir / "recordings"
@@ -123,6 +213,8 @@ class DuckDBCapture:
             raise
 
     def _initialize_schema(self, existing: bool) -> None:
+        if existing:
+            self._migrate()
         # Drop before DuckDBAnalysis runs: CREATE TABLE IF NOT EXISTS would keep an old shape.
         rebuild = existing and analysis_outdated(self.db)
         if rebuild:
@@ -135,36 +227,24 @@ class DuckDBCapture:
             self._rebuild_analysis()
         if existing:
             return
-        self.db.execute("""
-            CREATE TABLE raw_logs (
-                trace_id VARCHAR, identity VARCHAR PRIMARY KEY, payload JSON NOT NULL, pending_job_id VARCHAR
-            );
-            CREATE TABLE export_receipts (
-                signal VARCHAR, digest VARCHAR, rejected BIGINT,
-                PRIMARY KEY (signal, digest)
-            );
-            CREATE TABLE recording_refs (
-                trace_id VARCHAR PRIMARY KEY, artifact VARCHAR, playback_start BIGINT, size_bytes BIGINT
-            );
-            CREATE TABLE recording_writes (
-                trace_id VARCHAR, artifact VARCHAR, uncertain BOOLEAN NOT NULL,
-                PRIMARY KEY (trace_id, artifact)
-            );
-            CREATE TABLE recording_receipts (
-                trace_id VARCHAR, digest VARCHAR, PRIMARY KEY (trace_id, digest)
-            );
-            CREATE TABLE deleted_traces (
-                trace_id VARCHAR PRIMARY KEY, session_id VARCHAR, call_id VARCHAR, purged BOOLEAN
-            );
-            CREATE TABLE deleted_jobs (job_id VARCHAR PRIMARY KEY, call_id VARCHAR);
-            CREATE TABLE pending_trace_jobs (trace_id VARCHAR PRIMARY KEY, job_id VARCHAR);
-            CREATE TABLE recording_generation (current_id VARCHAR, next_id VARCHAR);
-            CREATE TABLE finchvox_schema (version INTEGER NOT NULL, layout VARCHAR NOT NULL);
-        """)
+        self.db.execute(_MAIN_TABLES)
         self.db.execute("INSERT INTO finchvox_schema VALUES (?, ?)", [SCHEMA_VERSION, self._schema_layout()])
 
     def _schema_layout(self) -> str:
         return table_layout(self.db, "main")
+
+    def _migrate(self) -> None:
+        """Bring an older evidence schema up to this version, in place. Runs inside the startup write."""
+        version = self._stored_version
+        while version < SCHEMA_VERSION:
+            for statement in _MIGRATIONS[version]:
+                self.db.execute(statement)
+            version += 1
+        if self._schema_layout() != expected_evidence_layout():
+            _refuse(f"has a layout that doesn't match Finchvox evidence version {SCHEMA_VERSION}")
+        if version != self._stored_version:
+            self.db.execute("UPDATE finchvox_schema SET version = ?, layout = ?", [version, self._schema_layout()])
+            logger.info(f"Upgraded the evidence tables from version {self._stored_version} to {version}")
 
     def _rebuild_analysis(self) -> None:
         """Project every saved trace again. Runs inside the caller's write transaction."""
@@ -190,30 +270,32 @@ class DuckDBCapture:
         """).fetchall()}
         if not tables:
             return False
-        try:
-            version = self.db.execute("SELECT version, layout FROM finchvox_schema").fetchall() if (
-                "finchvox_schema" in tables
-            ) else None
-            if version and len(version) == 1 and version[0][0] in _UPGRADED_BY:
-                raise RecordingStoreMismatch(
-                    "This database is from an older Finchvox. Nothing was changed. Start Finchvox "
-                    f"{_UPGRADED_BY[version[0][0]]} on it once to upgrade it, then start this version."
-                )
-            supported = (
-                version == [(SCHEMA_VERSION, self._schema_layout())]
-                and not self.db.execute("""
-                    SELECT EXISTS (SELECT 1 FROM recording_refs r WHERE r.artifact IS NOT NULL AND NOT EXISTS (
-                        SELECT 1 FROM recording_writes w WHERE w.trace_id = r.trace_id AND w.artifact = r.artifact
-                    ))
-                """).fetchone()[0]
-            )
-        except (duckdb.CatalogException, duckdb.BinderException):
-            supported = False
-        if not supported:
+        if "finchvox_schema" not in tables:
+            _refuse("has tables but no Finchvox version stamp")
+        stamps = self.db.execute("SELECT version FROM finchvox_schema").fetchall()
+        if len(stamps) != 1 or not isinstance(stamps[0][0], int):
+            _refuse(f"has {len(stamps)} Finchvox version stamps instead of one")
+        [(version,)] = stamps
+        if version in _UPGRADED_BY:
             raise RecordingStoreMismatch(
-                "This database has an unsupported or incomplete Finchvox schema. Start with a clean data directory. "
-                "To keep saved sessions, export ZIPs with the previous build and import them into the new one."
+                "This database is from an older Finchvox. Nothing was changed. Start Finchvox "
+                f"{_UPGRADED_BY[version]} on it once to upgrade it, then start this version."
             )
+        if version > SCHEMA_VERSION:
+            _refuse(f"was written by a newer Finchvox (evidence version {version}; this one reads {SCHEMA_VERSION})")
+        if any(step not in _MIGRATIONS for step in range(version, SCHEMA_VERSION)):
+            _refuse(f"uses evidence version {version}, which this Finchvox cannot upgrade")
+        try:
+            orphaned = self.db.execute("""
+                SELECT EXISTS (SELECT 1 FROM recording_refs r WHERE r.artifact IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM recording_writes w WHERE w.trace_id = r.trace_id AND w.artifact = r.artifact
+                ))
+            """).fetchone()[0]
+        except (duckdb.CatalogException, duckdb.BinderException):
+            orphaned = True
+        if orphaned:
+            _refuse("has an incomplete recording record")
+        self._stored_version = version
         return True
 
     def _verify_store_generation(self) -> None:

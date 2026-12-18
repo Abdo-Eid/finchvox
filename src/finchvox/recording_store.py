@@ -375,6 +375,12 @@ class Recording:
     def size(self) -> int:
         return self.stat().size
 
+    def read_prefix(self, length: int) -> bytes:
+        # A range read of an empty object fails in obstore, so check the size first.
+        if not self.size():
+            return b""
+        return bytes(self.store.get(self.key, (0, length)).bytes())
+
     def stream(self) -> Iterator[bytes]:
         return self.store.stream(self.key)
 

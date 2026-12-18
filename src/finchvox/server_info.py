@@ -36,7 +36,7 @@ class ServerInfo:
     data_dir: str
     host: str | None
     http_port: int | None
-    max_upload_mb: int
+    max_import_mb: int
     in_container: bool
 
     @classmethod
@@ -58,7 +58,7 @@ class ServerInfo:
             data_dir=str(data_dir),
             host=host,
             http_port=http_port,
-            max_upload_mb=max_upload_bytes // BYTES_PER_MB,
+            max_import_mb=max_upload_bytes // BYTES_PER_MB,
             in_container=running_in_container(),
         )
 

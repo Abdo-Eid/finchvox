@@ -14,7 +14,8 @@ from finchvox.session import Session
 from tests.file_session_fixtures import register_file_fixture_routes
 
 SESSION_ID = "chunky"
-AUDIO_URL = f"/api/sessions/{SESSION_ID}/audio"
+AUDIO_URL = f"/api/v1/sessions/{SESSION_ID}/audio"
+STATUS_URL = f"/api/sessions/{SESSION_ID}/audio/status"
 
 
 @pytest.fixture
@@ -121,7 +122,7 @@ def test_status_reports_a_session_that_still_has_chunks(client, data_dir):
     audio_dir = _write_chunks(data_dir, count=3)
     newest = max(path.stat().st_mtime for path in audio_dir.iterdir())
 
-    response = client.get(f"{AUDIO_URL}/status")
+    response = client.get(STATUS_URL)
 
     assert response.status_code == 200
     assert response.json() == {
@@ -137,7 +138,7 @@ def test_size_playback_and_status_agree_on_the_recording(client, data_dir):
     (session_dir / "audio.opus").write_bytes(b"o" * 100)
 
     played = client.get(AUDIO_URL)
-    status = client.get(f"{AUDIO_URL}/status").json()
+    status = client.get(STATUS_URL).json()
     listed = Session(session_dir)
 
     assert listed.get_audio_size_bytes() == len(played.content)

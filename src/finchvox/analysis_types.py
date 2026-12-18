@@ -213,7 +213,7 @@ class Limits(TypedDict):
 
 
 class Catalog(TypedDict):
-    version: Literal[2]
+    version: Literal[3]
     platform: Literal["livekit"]
     index: IndexReady | IndexLoading
     limits: Limits
@@ -225,6 +225,12 @@ class Catalog(TypedDict):
 class Share(TypedDict):
     share: float | None
     matching: int
+    of: int
+
+
+class AggregateValue(TypedDict):
+    value: int | float | str | None
+    measured: int
     of: int
 
 
@@ -243,8 +249,9 @@ class GroupCoverage(TypedDict):
 class Group(TypedDict):
     values: dict[str, str | bool | int | float | None]
     row_count: int
-    metrics: dict[str, int | float | str | Share | list[Example] | None]
+    metrics: dict[str, int | Share | AggregateValue | list[Example]]
     coverage: GroupCoverage
+    warnings: list[str]
 
 
 class Coverage(TypedDict):
@@ -258,9 +265,13 @@ class Page(TypedDict):
     index: IndexReady
 
 
+Period = TypedDict("Period", {"from": str, "to": str})
+
+
 class QueryResult(Page):
     dataset: DatasetName
     row_unit: str
+    period: Period
     rows: NotRequired[list[CallRow | TurnRow | SpanRow | MeasurementRow]]
     groups: NotRequired[list[Group]]
     totals: NotRequired[Group]
@@ -295,7 +306,7 @@ class SpanDetail(TypedDict):
 
 
 class AnalysisReader(Protocol):
-    def catalog(self) -> Catalog: ...
+    def catalog(self, dataset: DatasetName | None = None) -> Catalog: ...
 
     def query(self, request: QueryRequest, *, scope: str = "") -> QueryResult: ...
 

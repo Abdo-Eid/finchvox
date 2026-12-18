@@ -14,7 +14,7 @@ Install the LiveKit development path:
 uv sync --extra livekit --extra dev
 ```
 
-`finchvox login` and `finchvox logout` need the `cli` extra (`keyring`), which is already pulled in by the `dev` extra. Without it they stop with a clear error; read commands still work with `FINCHVOX_TIMING_TOKEN`.
+`finchvox login` and `finchvox logout` need the `cli` extra (`keyring`), which is already pulled in by the `dev` extra. Without it they stop with a clear error; read commands still work with `FINCHVOX_API_KEY`.
 
 Install Pipecat support too when working on the original processor integration:
 
@@ -129,7 +129,8 @@ The Node tests load the real vendored Alpine reactivity engine, verify asset has
 test player/chart integration through public-contract stubs, and test the saved
 display preferences (`ui/js/preferences.js`), the inspector resizing and the log
 message formatter (`ui/js/log_message_formatter.js`). Rendering, audio decoding, and browser
-interaction still need the manual smoke checks below.
+interaction still need the manual smoke checks below. That is on purpose: layout and
+click-through checks stay manual, on a throwaway server, rather than in an automated browser suite.
 
 Python compile check:
 
@@ -187,7 +188,7 @@ Set `FINCHVOX_SHARED_SDK_PYTHON` to the worker's Python executable to check the 
 
 ## Publish the Docker image
 
-The [Publish Finchvox image workflow](../.github/workflows/image.yml) runs for pushes to `main` and can also be started from the Actions tab on `main`. It builds Linux `amd64` and `arm64` images and smoke-tests each without rebuilding. After both pass, it publishes `sha-<commit>` to GitHub Container Registry and updates `main` if the tested commit is still at the head of the branch.
+The [Publish Finchvox image workflow](../.github/workflows/image.yml) runs for pushes to `main` and for release tags such as `v0.1.0`, and can also be started from the Actions tab on `main`. It builds Linux `amd64` and `arm64` images and smoke-tests each without rebuilding. After both pass, it publishes `sha-<commit>` to GitHub Container Registry. A push to `main` updates `main` if the tested commit is still at the head of the branch; a release tag publishes the version without the `v`, such as `0.1.0`. Push the release tag with each release, for example `git tag v0.1.0 && git push origin v0.1.0`.
 
 If the package is private on its first publish, change **Visibility** to **Public** in the package settings. From a Docker client that is not signed in to the registry, run `docker pull ghcr.io/abdo-eid/finchvox:main`, then start the image and open the dashboard using the [Docker quickstart](../docs-site/src/content/docs/start/install.md).
 
@@ -206,7 +207,7 @@ ui/js/trace_view.js          its trace tree, span inspector and span formatting
 ui/js/conversation.js, logs_view.js, metrics_view.js, environment_view.js
 ui/js/sessions_list.js, preferences.js, settings.js, time-utils.js
 ui/js/sign-in.js, connect.js the account pages' scripts (copy buttons, confirmations)
-src/finchvox/templates/      the account pages (sign-in, setup, Team, connect, timing access)
+src/finchvox/templates/      the account pages (sign-in, setup, Team, connect, assistant access)
 ```
 
 The session page is one Alpine component, `sessionDetailApp()`. Each `ui/js/*_view.js`, `audio_player.js` and `trace_view.js` file returns a "mixin", an object of state and methods that `session_detail.js` spreads into that component, so they share `this`. A new script must also be added to `session_detail.html` before `session_detail.js`, and to the Node tests in `scripts/` that load the page's sources.

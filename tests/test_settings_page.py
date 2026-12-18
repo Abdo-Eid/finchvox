@@ -48,7 +48,7 @@ def test_server_information_without_the_unified_server(client, tmp_path):
         "data_dir": str(tmp_path),
         "host": None,
         "http_port": None,
-        "max_upload_mb": 256,
+        "max_import_mb": 256,
         "in_container": server_info_module.running_in_container(),
     }
 
@@ -77,7 +77,7 @@ def test_unified_server_reports_its_startup_settings(tmp_path):
     assert info["http_port"] == 3333
     assert "grpc_port" not in info
     assert info["host"] == "127.0.0.1"
-    assert info["max_upload_mb"] == 2048
+    assert info["max_import_mb"] == 2048
     assert info["data_dir"] == str(tmp_path)
 
 

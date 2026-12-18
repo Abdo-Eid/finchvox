@@ -153,7 +153,7 @@
             <h2 id="team-title">Team</h2>
             <a x-show="access.operator" href="/settings/connect" class="chrome-button">Connect an agent</a>
             <a x-show="access.operator" href="/settings/team" class="chrome-button">Manage team</a>
-            <a href="/settings/timing" class="chrome-button">Script and agent access</a>
+            <a href="/settings/assistants" class="chrome-button">Connect an assistant</a>
             <form method="post" action="/auth/sign-out">
                 <button type="submit" class="chrome-button">Sign out</button>
             </form>
@@ -176,7 +176,7 @@
                 <div><dt>Data folder</dt><dd x-text="server?.data_dir"></dd></div>
                 <div><dt>Port (UI and uploads)</dt><dd x-text="httpPortText()"></dd></div>
                 <div><dt>Listening on</dt><dd x-text="hostText()"></dd></div>
-                <div><dt>Upload limit</dt><dd x-text="server ? `${server.max_upload_mb} MB` : ''"></dd></div>
+                <div><dt>ZIP import limit</dt><dd x-text="server ? `${server.max_import_mb} MB` : ''"></dd></div>
             </dl>
         </section>
 

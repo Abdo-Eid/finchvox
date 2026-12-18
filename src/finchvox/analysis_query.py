@@ -10,9 +10,9 @@ import re
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict
+from difflib import get_close_matches
 from math import isfinite
 from typing import Protocol
-from urllib.parse import quote
 
 import duckdb
 
@@ -38,7 +38,12 @@ from finchvox.analysis_types import (
     parse_timestamp,
 )
 from finchvox.labels import KEY_PATTERN as LABEL_KEY_PATTERN
-from finchvox.trace_fields import MAX_TIMESTAMP, TURN_STAGE_FIELDS
+from finchvox.trace_fields import (
+    MAX_TIMESTAMP,
+    TURN_STAGE_FIELDS,
+    session_url,
+    span_trace_url,
+)
 
 MAX_TURN_STEPS = 50
 # Each question runs on its own reader connection with this limit, so a heavy one
@@ -48,6 +53,8 @@ _COMPARISONS = {"eq": "=", "ne": "!=", "gt": ">", "gte": ">=", "lt": "<", "lte":
 _NULL_OPERATORS = {"is_null": "IS NULL", "not_null": "IS NOT NULL"}
 # quantile_disc returns an actual value, so a percentile is a reply that can be opened.
 _PERCENTILES = {"p50": 0.5, "p90": 0.9, "p95": 0.95, "p99": 0.99}
+_MEASURED_FUNCTIONS = {"sum", "avg", "min", "max", *_PERCENTILES}
+_MIN_SAMPLE = 20
 _DISTINCT_FIELDS = {"session_id"}
 # One agent label, named labels.<key>. The key passed the event rules when it
 # was stored and passes this pattern here; it is still bound, never written into SQL.
@@ -197,14 +204,14 @@ def _index_status(db) -> dict:
     }
 
 
-def catalog(index: AnalysisSource) -> Catalog:
+def catalog(index: AnalysisSource, selected: DatasetName | None = None) -> Catalog:
     try:
         with _reading(index) as db:
             status = _index_status(db)
     except AnalysisUnavailable:
         status = {"ready": False}
-    return {
-        "version": 2,
+    result = {
+        "version": 3,
         "platform": "livekit",
         "index": status,
         "limits": {
@@ -221,9 +228,12 @@ def catalog(index: AnalysisSource) -> Catalog:
                     for key, field in dataset.fields.items()
                 },
             }
-            for name, dataset in DATASETS.items()
+            for name, dataset in DATASETS.items() if selected is None or name == selected
         },
-        "examples": _EXAMPLES,
+        "examples": {
+            name: example for name, example in _EXAMPLES.items()
+            if selected is None or example["dataset"] == selected
+        },
         "workflows": {
             "reply_overview": (
                 "Start with reply_time_by_release. Every dataset windows on the call's start, so a call and all its "
@@ -232,7 +242,8 @@ def catalog(index: AnalysisSource) -> Catalog:
                 "not time a reply that restarted because the caller kept talking, often the slowest, so run "
                 "untimed_replies and report its estimates separately, as estimates. Percentiles are real values "
                 "(quantile_disc), and slowest gives links to the turns. Report coverage with the numbers: calls "
-                "active in the window and calls with matching rows."
+                 "active in the window and calls with matching rows. Numeric aggregates report their value, "
+                 "the rows that had a value, and the total rows. Small samples are flagged."
             ),
             "tool_context": (
                 "For a small window, one complete span page contains the failed tool rows, later attempts, "
@@ -258,6 +269,12 @@ def catalog(index: AnalysisSource) -> Catalog:
             ),
         },
     }
+    if selected is not None:
+        workflow = {"turns": "reply_overview", "spans": "tool_context", "measurements": "measurements"}.get(selected)
+        result["workflows"] = {
+            key: explanation for key, explanation in result["workflows"].items() if key in ("labels", workflow)
+        }
+    return result
 
 
 def _filter_value(spec: AnalysisField, comparison: Comparison):
@@ -287,9 +304,26 @@ def _field(dataset: Dataset, name: str, table: str = "d") -> tuple[AnalysisField
     return None
 
 
-def _condition(dataset: Dataset, comparison: Comparison) -> tuple[str, list]:
-    resolved = _field(dataset, comparison.field)
-    if resolved is None or comparison.op not in resolved[0].operators:
+def _unknown_field(dataset: DatasetName, name: str) -> ValueError:
+    """Suggest only schema fields, independent of saved labels and other call data."""
+    message = f"{dataset!r} has no field {name!r}"
+    if name == "model_name":
+        candidate = "request_model"
+    else:
+        fields = set().union(*(entry.fields for entry in DATASETS.values()))
+        candidate = next(iter(get_close_matches(name, sorted(fields), n=1, cutoff=0.65)), None)
+    if candidate is not None:
+        where = next((key for key, entry in DATASETS.items() if candidate in entry.fields), dataset)
+        location = "" if candidate in DATASETS[dataset].fields else f" in {where!r}"
+        message += f"; did you mean {candidate!r}{location}?"
+    return ValueError(message)
+
+
+def _condition(dataset: DatasetName, comparison: Comparison) -> tuple[str, list]:
+    resolved = _field(DATASETS[dataset], comparison.field)
+    if resolved is None:
+        raise _unknown_field(dataset, comparison.field)
+    if comparison.op not in resolved[0].operators:
         raise ValueError(f"Unsupported condition: {comparison.field} {comparison.op}")
     spec, column, column_values = resolved
     value = _filter_value(spec, comparison)
@@ -313,14 +347,6 @@ def _next_cursor(offset: int, count: int, key: str, status: dict) -> str | None:
     return f"{key}.{status['revision']}.{offset}" if offset < count else None
 
 
-def _session_url(session_id: str) -> str:
-    return f"/sessions/{quote(session_id, safe='')}"
-
-
-def _span_trace_url(session_id: str, span_id: str) -> str:
-    return f"{_session_url(session_id)}#trace?span={quote(span_id, safe='')}"
-
-
 def _value(spec: AnalysisField, value):
     if value is None:
         return None
@@ -336,9 +362,9 @@ def _row(dataset: DatasetName, record: dict) -> dict:
     row = {key: _value(fields[key], value) if key in fields else value for key, value in record.items()}
     session_id = row["session_id"]
     if dataset == "calls":
-        row["session_url"] = _session_url(session_id)
+        row["session_url"] = session_url(session_id)
     else:
-        row["trace_url"] = _span_trace_url(session_id, row["span_id"]) if row["span_id"] else None
+        row["trace_url"] = span_trace_url(session_id, row["span_id"]) if row["span_id"] else None
     return row
 
 
@@ -354,7 +380,9 @@ def _metric_sql(request: QueryRequest, dataset: Dataset, index: int, metric: Met
     if metric.field is None:
         return [f"count(*) AS {alias}"], []
     resolved = _field(dataset, metric.field)
-    if resolved is None or metric.function not in _functions(metric.field, resolved[0]):
+    if resolved is None:
+        raise _unknown_field(request.dataset, metric.field)
+    if metric.function not in _functions(metric.field, resolved[0]):
         raise ValueError(f"{metric.function} is not available on {metric.field}")
     _, column, column_values = resolved
     function = metric.function
@@ -362,12 +390,14 @@ def _metric_sql(request: QueryRequest, dataset: Dataset, index: int, metric: Met
         return [f"count({column}) AS {alias}"], column_values
     if function == "count_distinct":
         return [f"count(DISTINCT {column}) AS {alias}"], column_values
-    if function in ("sum", "avg", "min", "max"):
-        return [f"{function}({column}) AS {alias}"], column_values
-    if function in _PERCENTILES:
-        return [f"quantile_disc({column}, {_PERCENTILES[function]}) AS {alias}"], column_values
+    if function in _MEASURED_FUNCTIONS:
+        calculation = (
+            f"quantile_disc({column}, {_PERCENTILES[function]})" if function in _PERCENTILES
+            else f"{function}({column})"
+        )
+        return [f"{calculation} AS {alias}", f"count({column}) AS {alias}_measured"], column_values * 2
     if function == "share":
-        condition, values = _condition(dataset, Comparison.model_validate(
+        condition, values = _condition(request.dataset, Comparison.model_validate(
             {"field": metric.field, "op": metric.op, "value": metric.value},
         ))
         # Out of the rows that have a value: an untimed reply is not "under 3 s".
@@ -394,24 +424,34 @@ def _metric_sql(request: QueryRequest, dataset: Dataset, index: int, metric: Met
 def _example(request: QueryRequest, spec: AnalysisField, item: dict) -> dict:
     example = {**item, "value": _value(spec, item["value"])}
     if request.dataset == "calls":
-        example["url"] = _session_url(item["session_id"])
+        example["url"] = session_url(item["session_id"])
     else:
-        example["url"] = _span_trace_url(item["session_id"], item["span_id"]) if item["span_id"] else None
+        example["url"] = span_trace_url(item["session_id"], item["span_id"]) if item["span_id"] else None
     return example
 
 
 def _group(request: QueryRequest, dataset: Dataset, row: dict) -> dict:
     metrics = {}
+    warnings = []
+    if row["row_count"] < _MIN_SAMPLE:
+        warnings.append(f"Only {row['row_count']} matching rows. Small groups can be misleading.")
     for index, metric in enumerate(request.metrics):
         alias = f"m{index}"
         spec = _field(dataset, metric.field)[0] if metric.field else None
         if metric.function == "share":
             matching, total = row[f"{alias}_n"], row[f"{alias}_d"]
             metrics[metric.key] = {"share": matching / total if total else None, "matching": matching, "of": total}
+            if total < _MIN_SAMPLE and total != row["row_count"]:
+                warnings.append(f"{metric.key} uses only {total} of {row['row_count']} matching rows.")
         elif metric.function in ("slowest", "fastest"):
             metrics[metric.key] = [_example(request, spec, item) for item in row[alias] or []]
-        elif metric.function in ("min", "max") and spec is not None:
-            metrics[metric.key] = _value(spec, row[alias])
+        elif metric.function in _MEASURED_FUNCTIONS:
+            value = _value(spec, row[alias]) if metric.function in ("min", "max") else row[alias]
+            measured = row[f"{alias}_measured"]
+            total = row["row_count"]
+            metrics[metric.key] = {"value": value, "measured": measured, "of": total}
+            if measured < _MIN_SAMPLE and measured != total:
+                warnings.append(f"{metric.key} has values for only {measured} of {total} matching rows.")
         else:
             metrics[metric.key] = row[alias]
     return {
@@ -421,6 +461,7 @@ def _group(request: QueryRequest, dataset: Dataset, row: dict) -> dict:
         "row_count": row["row_count"],
         "metrics": metrics,
         "coverage": {"calls_with_rows": row["calls_with_rows"]},
+        "warnings": warnings,
     }
 
 
@@ -444,7 +485,9 @@ def _aggregate(db, request: QueryRequest, dataset: Dataset, where: str, where_va
     group_columns, group_values = [], []
     for index, field in enumerate(request.group_by):
         resolved = _field(dataset, field)
-        if resolved is None or not (resolved[0].groupable or field in _PER_CALL_GROUPS):
+        if resolved is None:
+            raise _unknown_field(request.dataset, field)
+        if not (resolved[0].groupable or field in _PER_CALL_GROUPS):
             raise ValueError(f"Cannot group by {field}")
         group_columns.append(f"{resolved[1]} AS g{index}")
         group_values += resolved[2]
@@ -468,6 +511,7 @@ def _aggregate(db, request: QueryRequest, dataset: Dataset, where: str, where_va
     result = {
         "dataset": request.dataset, "row_unit": dataset.row_unit, "total_count": totals["row_count"],
         "index": status, "next_cursor": None,
+        "period": {"from": request.from_time, "to": request.to_time},
         "coverage": {"calls_active": active, "calls_with_rows": totals["calls_with_rows"]},
     }
     if not request.group_by:
@@ -516,13 +560,15 @@ def query(index: AnalysisSource, request: QueryRequest, *, scope: str = "") -> Q
     clauses = [f"{time_column} >= ?", f"{time_column} < ?"]
     where_values = [parse_timestamp(request.from_time), parse_timestamp(request.to_time)]
     for comparison in request.filters:
-        clause, values = _condition(dataset, comparison)
+        clause, values = _condition(request.dataset, comparison)
         clauses.append(clause)
         where_values += values
     where = " AND ".join(clauses)
     if not request.metrics:
         sort_field = request.sort.field if request.sort else dataset.window_field
-        if sort_field not in dataset.fields or not dataset.fields[sort_field].sortable:
+        if sort_field not in dataset.fields:
+            raise _unknown_field(request.dataset, sort_field)
+        if not dataset.fields[sort_field].sortable:
             raise ValueError(f"Cannot sort by {sort_field}")
 
     key = hashlib.sha256((scope + request.model_dump_json(exclude={"cursor"})).encode()).hexdigest()[:32]
@@ -542,6 +588,7 @@ def query(index: AnalysisSource, request: QueryRequest, *, scope: str = "") -> Q
         )
         return {
             "dataset": request.dataset, "row_unit": dataset.row_unit, "total_count": total, "index": status,
+            "period": {"from": request.from_time, "to": request.to_time},
             "rows": [_row(request.dataset, row) for row in _named_rows(rows)],
             "next_cursor": _next_cursor(offset + request.limit, total, key, status),
         }
@@ -627,8 +674,8 @@ class SQLAnalysisReader:
     def __init__(self, index: AnalysisSource):
         self.index = index
 
-    def catalog(self) -> Catalog:
-        return catalog(self.index)
+    def catalog(self, dataset: DatasetName | None = None) -> Catalog:
+        return catalog(self.index, dataset)
 
     def query(self, request: QueryRequest, *, scope: str = "") -> QueryResult:
         return query(self.index, request, scope=scope)

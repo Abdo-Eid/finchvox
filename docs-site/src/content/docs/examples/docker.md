@@ -49,7 +49,7 @@ Run `docker compose up -d` again to apply port changes; add `--build` for ffmpeg
 
 ### Finchvox settings in Docker
 
-The image sets `FINCHVOX_SERVER__HOST=0.0.0.0` and `FINCHVOX_SERVER__DATA_DIR=/data` inside the container. These environment values override `server.host` and `server.data_dir` in a mounted YAML file. To change either value, override the container environment or pass the corresponding CLI flag. If you move the data directory, mount its volume at the new path. Compose passes through `FINCHVOX_COLLECTOR__MAX_UPLOAD_MB` if set in the Compose environment. For other [Finchvox settings](../../reference/settings/), put this in `compose.override.yaml` beside `compose.yaml`:
+The image sets `FINCHVOX_SERVER__HOST=0.0.0.0` and `FINCHVOX_SERVER__DATA_DIR=/data` inside the container. These environment values override `server.host` and `server.data_dir` in a mounted YAML file. To change either value, override the container environment or pass the corresponding CLI flag. If you move the data directory, mount its volume at the new path. Compose passes through `FINCHVOX_SERVER__MAX_IMPORT_MB` if set in the Compose environment. For other [Finchvox settings](../../reference/settings/), put this in `compose.override.yaml` beside `compose.yaml`:
 
 ```yaml
 services:

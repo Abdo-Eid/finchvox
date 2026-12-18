@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% from "parts.html" import copy_line, error as show_error %}
+{% block intro %}<p>Give each assistant or script its own key. Keys last 30 days and can be revoked individually.</p>{% endblock %}
+{% block body %}
+{% if error %}{{ show_error(error) }}{% endif %}
+
+{% if issued %}
+<section class="account-notice assistant-setup" aria-labelledby="assistant-setup-title">
+  <h2 id="assistant-setup-title">{{ issued.client }} setup</h2>
+  <p>The key is shown once. Keep it in your own settings and out of Git.</p>
+  {% if issued.file %}
+    <p>Merge this block into your user settings in <code>{{ issued.file }}</code>{% if issued.client == clients.opencode %}, for OpenCode 2.6.1 or later{% endif %}.</p>
+  {% endif %}
+  {% if issued.script %}
+    <p>Set this variable for the Finchvox CLI, or send the key after <code>Authorization: Bearer</code> in your program.</p>
+  {% endif %}
+  {{ copy_line(issued.block) }}
+  {% if issued.client == clients.codex %}<p>Fully quit and reopen the app after saving.</p>{% endif %}
+  {% set client_label = "your script" if issued.script else issued.client %}
+  <p class="connect-waiting" role="status" data-assistant-key="{{ issued.id }}" data-assistant-client="{{ "Your script" if issued.script else issued.client }}">
+    <span class="connect-pulse" aria-hidden="true"></span><span>Waiting for {{ client_label }}’s first request…</span>
+  </p>
+</section>
+{% endif %}
+
+<section class="account-add">
+  <h2>Create a key</h2>
+  <form method="post" action="/settings/assistants" data-assistant-form>
+    <input type="hidden" name="form_id" value="{{ form_id }}">
+    <fieldset class="assistant-access">
+      <legend>What can this assistant see?</legend>
+      <label>
+        <input type="radio" name="access" value="everything" required>
+        <span><strong>Everything</strong><small>Transcripts, recordings, tool data, logs and numbers. Call content goes to your assistant’s AI provider.</small></span>
+      </label>
+      <label>
+        <input type="radio" name="access" value="numbers" required>
+        <span><strong>Numbers only</strong><small>Timings, counts, model names and errors.</small></span>
+      </label>
+    </fieldset>
+    <label>Key name<input name="name" placeholder="Claude Code" maxlength="80" required autocomplete="off"></label>
+    <label>Client
+      <select name="client" required>
+        <option value="" selected disabled>Choose a client</option>
+        {% for value, title in clients.items() %}<option value="{{ value }}">{{ title }}</option>{% endfor %}
+      </select>
+    </label>
+    <button type="submit" class="sessions-primary-button" name="action" value="create" disabled>Create key</button>
+  </form>
+</section>
+
+<section>
+  <h2>Your keys</h2>
+  <ul class="account-list">
+    {% for key in keys %}
+    <li>
+      <span class="account-name">{{ key.name }}</span>
+      <span class="account-state">{{ "Everything" if key.purpose == "content_key" else "Numbers only" }}</span>
+      <span class="account-state" data-key-last-used="{{ key.id }}">
+        {{ ("Last used " ~ relative_time([0, now - key.last_used] | max) ~ " ago") if key.last_used is not none else "Never used" }}
+      </span>
+      <span class="account-state">Expires in {{ relative_time(key.expires - now) }}</span>
+      <div class="account-row-actions">
+        <form method="post" action="/settings/assistants">
+          <input type="hidden" name="key_id" value="{{ key.id }}">
+          <button class="chrome-button chrome-button-danger" name="action" value="revoke" data-confirm="Revoke this key?">Revoke</button>
+        </form>
+      </div>
+    </li>
+    {% else %}
+    <li class="account-empty">No assistant keys yet.</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endblock %}

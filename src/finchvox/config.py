@@ -30,16 +30,12 @@ class ServerSettings(_Settings):
     data_dir: Path = Field(default_factory=lambda: Path.home() / ".finchvox")
     shutdown_grace_seconds: Annotated[int, Field(ge=1, le=300)] = 5
     log_file: bool = True
+    # The largest session ZIP an operator can import from the Sessions page.
+    max_import_mb: Annotated[int, Field(ge=1, le=4096)] = 1024
 
-    @model_validator(mode="before")
-    @classmethod
-    def _removed_grpc(cls, data):
-        if isinstance(data, dict) and "grpc_port" in data:
-            raise ValueError(
-                "grpc_port was removed: Finchvox receives all uploads over HTTP(S) at "
-                "http_port under /ingest. Delete this setting and point exporters at /ingest/otlp."
-            )
-        return data
+    @property
+    def max_import_bytes(self) -> int:
+        return self.max_import_mb * BYTES_PER_MIB
 
     @field_validator("host")
     @classmethod
@@ -58,14 +54,6 @@ class ServerSettings(_Settings):
         if isinstance(value, str) and value.strip():
             return Path(value)
         return value
-
-
-class CollectorSettings(_Settings):
-    max_upload_mb: Annotated[int, Field(ge=1, le=4096)] = 1024
-
-    @property
-    def max_upload_bytes(self) -> int:
-        return self.max_upload_mb * BYTES_PER_MIB
 
 
 class S3Settings(_Settings):
@@ -195,20 +183,9 @@ def is_loopback_host(host: str | None) -> bool:
 class FinchvoxConfig(_Settings):
     version: Annotated[int, Field(ge=1, le=1)] = 1
     server: ServerSettings = Field(default_factory=ServerSettings)
-    collector: CollectorSettings = Field(default_factory=CollectorSettings)
     recording_store: RecordingStoreSettings = Field(default_factory=RecordingStoreSettings)
     maintenance: MaintenanceSettings = Field(default_factory=MaintenanceSettings)
     access: AccessSettings = Field(default_factory=AccessSettings)
-
-    @model_validator(mode="before")
-    @classmethod
-    def _renamed_shared(cls, data):
-        if isinstance(data, dict) and "shared" in data:
-            raise ValueError(
-                "the shared section was renamed to access (FINCHVOX_SHARED__* is now FINCHVOX_ACCESS__*): "
-                "accounts apply to every install, so the settings only describe how clients reach Finchvox"
-            )
-        return data
 
     @model_validator(mode="after")
     def _network_access(self):
@@ -335,8 +312,6 @@ def resolve_config(
 
     env_fields = {"FINCHVOX_" + "__".join(key).upper(): key for key in defaults}
     for name, value in os.environ.items():
-        if name.startswith("FINCHVOX_SHARED__"):
-            raise ConfigurationError(f"{name}: renamed to FINCHVOX_ACCESS__{name.removeprefix('FINCHVOX_SHARED__')}")
         if name.startswith("FINCHVOX_") and "__" in name and name not in env_fields:
             raise ConfigurationError(f"{name}: unknown Finchvox configuration variable")
         if name in env_fields:

@@ -120,7 +120,7 @@ class TestContainerSmoke:
         env = {
             **os.environ,
             "FINCHVOX_HTTP_PORT": str(http_port),
-            "FINCHVOX_COLLECTOR__MAX_UPLOAD_MB": "128",
+            "FINCHVOX_SERVER__MAX_IMPORT_MB": "128",
         }
         base = ["docker", "compose", "-p", project, "-f", str(ROOT / "compose.yaml")]
 
@@ -200,7 +200,7 @@ class TestContainerSmoke:
         client = self._sign_in(compose, base_url)
 
         settings = client.get("/api/settings/server").json()
-        assert settings["max_upload_mb"] == 128
+        assert settings["max_import_mb"] == 128
         assert settings["data_dir"] == "/data"
 
         # The UI and its assets are served from the installed package.
@@ -212,7 +212,10 @@ class TestContainerSmoke:
         team = client.post("/settings/team", data={"action": "issue-uploader", "username": "docker"}).text
         token = issued(team, "FINCHVOX_UPLOAD_TOKEN=")
         upload = {"Authorization": f"Bearer {token}"}
-        timing_page = client.post("/settings/timing", data={"action": "issue"}).text
+        timing_page = client.post("/settings/assistants", data={
+            "action": "create", "name": "Docker smoke test", "access": "numbers", "client": "script",
+            "form_id": uuid.uuid4().hex,
+        }).text
         timing = {"Authorization": "Bearer " + issued(timing_page)}
 
         # A span sent from this machine becomes a session.
@@ -275,7 +278,7 @@ class TestContainerSmoke:
                 break
             assert time.monotonic() < deadline, "SDK recording did not attach"
             time.sleep(0.2)
-        assert client.get(f"/api/sessions/{sdk_trace}/audio").content == audio_path.read_bytes()
+        assert client.get(f"/api/v1/sessions/{sdk_trace}/audio").content == audio_path.read_bytes()
 
         # The server runs as a non-root user.
         user_id = compose("exec", "-T", "finchvox", "id", "-u").stdout.strip()

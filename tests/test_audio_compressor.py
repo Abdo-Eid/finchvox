@@ -199,12 +199,13 @@ class TestPartialAudioIsNeverPublished:
     def test_playback_uses_chunks_until_compression_finishes(
         self, temp_data_dir, session_with_chunks, session_dir, client
     ):
-        audio_url = f"/api/sessions/{session_with_chunks}/audio"
+        audio_url = f"/api/v1/sessions/{session_with_chunks}/audio"
+        status_url = f"/api/sessions/{session_with_chunks}/audio/status"
         during_write = {}
 
         def check_routes():
             during_write["audio"] = client.get(audio_url)
-            during_write["status"] = client.get(f"{audio_url}/status")
+            during_write["status"] = client.get(status_url)
 
         with patch(
             "finchvox.audio_compressor.subprocess.run", self._fake_ffmpeg(check_routes)
@@ -218,7 +219,7 @@ class TestPartialAudioIsNeverPublished:
         finished = client.get(audio_url)
         assert finished.headers["content-type"] == "audio/opus"
         assert finished.content == b"complete"
-        assert client.get(f"{audio_url}/status").json()["finalized"] is True
+        assert client.get(status_url).json()["finalized"] is True
 
     def test_session_size_ignores_a_partial_file(
         self, temp_data_dir, session_with_chunks, session_dir

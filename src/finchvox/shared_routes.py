@@ -3,7 +3,9 @@
 import json
 import logging
 import re
+import secrets
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
@@ -11,7 +13,8 @@ from typing import Annotated
 from urllib.parse import urlencode, urlsplit
 
 import anyio
-from fastapi import Form, HTTPException, Request
+from fastapi import Form, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -20,33 +23,50 @@ from loguru import logger
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
+from finchvox.analysis_types import API_PREFIX
 from finchvox.collector.ingest_routes import connection_settings
 from finchvox.shared_accounts import (
     BROWSER_SESSION_SECONDS,
+    CLI_TOKEN,
+    CONTENT_KEY,
+    TIMING_KEY,
     AccountError,
-    Identity,
     account_name,
     secret_digest,
 )
 
 COOKIE = "__Host-finchvox"
 _READ = {"GET", "HEAD"}
-_REPLAY = re.compile(r"/api/sessions/([^/]+)/(trace|raw|logs|conversation|exceptions|audio/status|metrics|download|environment)")
-_AUDIO = re.compile(r"/api/sessions/([^/]+)/audio")
+_REPLAY = re.compile(
+    r"/api/sessions/([^/]+)/(trace|raw|logs|conversation|exceptions|audio/status|metrics|download|environment)"
+)
+# The stable reads of one call's content, for integrations. Same permission as
+# replay: a browser sign-in or a content key, never a timing key.
+_CALL_CONTENT = re.compile(r"/api/v1/sessions/([^/]+)/(transcript|exchanges|audio)")
 # Routes that return a call's content (transcript, tool payloads, logs, audio).
 # Timing-only views (metrics, environment, audio/status) are not content reads.
 _CONTENT = {"trace", "raw", "logs", "conversation", "exceptions"}
 # One content_read per account and call in this window: the replay page alone
 # makes many requests, and an audio player asks for many ranges.
 CONTENT_READ_WINDOW_SECONDS = 15 * 60
+# Raise when an audit line's fields change meaning; adding a field keeps it.
+AUDIT_FORMAT = 1
 _PAGE = re.compile(r"/sessions/([^/]+)")
 _SPAN = re.compile(r"/api/v1/sessions/[^/]+/spans(?:/[^/]+)?")
+_SUMMARY = re.compile(r"/api/v1/sessions/([^/]+)/summary")
 _SESSION = re.compile(r"/api/sessions/([^/]+)")
 # LiveKit's SDK cannot send a Finchvox header, so its base URL carries the
 # upload credential: LIVEKIT_OBSERVABILITY_URL=<origin>/ingest/livekit/<token>.
 _PATH_CREDENTIAL = re.compile(r"/ingest/livekit/([^/]*)(/observability/.*)")
 _PUBLIC_FORMS = {"/auth/sign-in", "/auth/setup", "/auth/invite", "/auth/reset"}
-_PRIVATE_FORMS = {"/auth/sign-out", "/auth/cli", "/settings/timing"}
+_ASSISTANTS = "/settings/assistants"
+_ASSISTANT_STATUS = f"{_ASSISTANTS}/status"
+_PRIVATE_FORMS = {"/auth/sign-out", "/auth/cli", _ASSISTANTS}
+_ASSISTANT_ACCESS = {"numbers": TIMING_KEY, "everything": CONTENT_KEY}
+_ASSISTANT_CLIENTS = {
+    "claude": "Claude Code", "opencode": "OpenCode", "codex": "ChatGPT desktop or Codex",
+    "script": "A script or another program",
+}
 
 
 class FailedSignIns:
@@ -119,8 +139,14 @@ def _operation(method: str, path: str) -> tuple[str, str | None, str | None]:
         return "timing", "cli_sign_out", None
     if method == "POST" and path == "/api/v1/query":
         return "timing", "timing_query", None
+    if method in {"POST", "GET", "DELETE"} and path == "/mcp":
+        return "timing", None, None
+    if method in _READ and (match := _CALL_CONTENT.fullmatch(path)):
+        return "browser", "content_read", match[1]
     if method == "GET" and (path == "/api/v1/catalog" or _SPAN.fullmatch(path)):
         return "timing", None, None
+    if method == "GET" and (match := _SUMMARY.fullmatch(path)):
+        return "timing", None, match[1]
     if method == "POST" and path == "/api/sessions/upload":
         return "operator", "zip_import", None
     if method == "DELETE" and (match := _SESSION.fullmatch(path)):
@@ -134,14 +160,12 @@ def _operation(method: str, path: str) -> tuple[str, str | None, str | None]:
     if method == "GET" and (match := _REPLAY.fullmatch(path)):
         action = "zip_download" if match[2] == "download" else "content_read" if match[2] in _CONTENT else None
         return "browser", action, match[1]
-    if method in _READ and (match := _AUDIO.fullmatch(path)):
-        return "browser", "content_read", match[1]
     if method == "GET" and path in {
-        "/", "/settings", "/settings/timing", "/api/sessions", "/api/access", "/auth/cli", "/openapi.json",
+        "/", "/settings", _ASSISTANTS, _ASSISTANT_STATUS, "/api/sessions", "/api/access", "/auth/cli", "/openapi.json",
     } or (
         method == "POST" and path in _PRIVATE_FORMS
     ):
-        return "browser", "timing_credential_change" if method == "POST" and path == "/settings/timing" else None, None
+        return "browser", "assistant_key_change" if method == "POST" and path == _ASSISTANTS else None, None
     return "closed", None, None
 
 
@@ -153,7 +177,7 @@ class RedactAccessLog(logging.Filter):
     """
 
     _SECRETS = (
-        (re.compile(r"(/ingest/livekit/)(?!observability/|session-report\b)[^/?]+"), r"\1[redacted]"),
+        (re.compile(r"(/ingest/livekit/)(?!observability/)[^/?]+"), r"\1[redacted]"),
         (re.compile(r"([?&](?:code|state|challenge)=)[^&]*"), r"\1[redacted]"),
     )
 
@@ -178,6 +202,8 @@ class AuditLog:
         self.max_bytes = max_bytes
         self.lock = Lock()
         self.failed = False
+        self._read_lock = Lock()
+        self._content_reads: dict[tuple[str, str, str | None], float] = {}
         self.prune()
 
     def prune(self):
@@ -197,7 +223,9 @@ class AuditLog:
                     else:
                         files.append((path, path.stat().st_size))
                 line = (
-                    (json.dumps({"time": now.isoformat(), **event}, ensure_ascii=True) + "\n").encode()
+                    # "version" is the line format, for tools that ship the audit log.
+                    (json.dumps({"version": AUDIT_FORMAT, "time": now.isoformat(), **event}, ensure_ascii=True)
+                     + "\n").encode()
                     if event is not None else b""
                 )
                 total = sum(size for _, size in files) + len(line)
@@ -224,9 +252,34 @@ class AuditLog:
                     logger.info("Finchvox audit logging recovered")
                     self.failed = False
 
-    def record(self, identity, action, call_id, status):
+    def record(self, identity, action, call_id, status, *, key_id=None, key_name=None):
+        if action in {"replay_open", "content_read"} and not self._first_read(action, identity, call_id, key_id):
+            return
         safe_id = call_id if call_id and re.fullmatch(r"[A-Za-z0-9_-]{1,256}", call_id) else None
-        self._write({"identity": identity, "action": action, "call_id": safe_id, "status": status})
+        event = {"identity": identity, "action": action, "call_id": safe_id, "status": status}
+        if key_id is not None:
+            event.update(key_id=key_id, key_name=key_name)
+        self._write(event)
+
+    def _first_read(self, action, name, call_id, key_id=None) -> bool:
+        """Whether this replay open or content read starts a new audit window.
+
+        Opening the replay page is always recorded and starts the window, so the
+        page's own content requests don't add lines; reads through the API alone
+        are recorded once per window. Each named key has its own window, so a
+        second key reading the same call is still recorded."""
+        with self._read_lock:
+            now = time.monotonic()
+            if len(self._content_reads) > 10_000:
+                self._content_reads = {
+                    key: seen for key, seen in self._content_reads.items() if now - seen < CONTENT_READ_WINDOW_SECONDS
+                }
+            key = (name, call_id, key_id)
+            seen = self._content_reads.get(key)
+            if action == "content_read" and seen is not None and now - seen < CONTENT_READ_WINDOW_SECONDS:
+                return False
+            self._content_reads[key] = now
+            return True
 
 
 class SharedAccess:
@@ -242,27 +295,15 @@ class SharedAccess:
         self.hosts = frozenset(urlsplit(origin).netloc for origin in origins)
         self.secure = urlsplit(self.origin).scheme == "https"
         self.cookie, _ = cookie(self.origin)
-        # (account, call) -> when its content was last audited. In memory: after a
-        # restart the next read is recorded again, which only adds one line.
-        self.content_reads: dict[tuple[str, str], float] = {}
 
-    def _first_read(self, action, name, call_id) -> bool:
-        """Whether this replay open or content read starts a new audit window.
-
-        Opening the replay page is always recorded and starts the window, so the
-        page's own content requests don't add lines; reads through the API alone
-        are recorded once per window."""
-        now = time.monotonic()
-        if len(self.content_reads) > 10_000:
-            self.content_reads = {
-                key: seen for key, seen in self.content_reads.items() if now - seen < CONTENT_READ_WINDOW_SECONDS
-            }
-        key = (name, call_id)
-        seen = self.content_reads.get(key)
-        if action == "content_read" and seen is not None and now - seen < CONTENT_READ_WINDOW_SECONDS:
+    async def _numbers_only(self, request) -> bool:
+        """Whether an /api/ request carries a valid key or CLI sign-in that reads numbers only."""
+        if not request.url.path.startswith("/api/") or not (key := bearer(request)):
             return False
-        self.content_reads[key] = now
-        return True
+        for purpose in (TIMING_KEY, CLI_TOKEN):
+            if await run_in_threadpool(self.accounts.identify, key, purpose) is not None:
+                return True
+        return False
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "websocket":
@@ -289,7 +330,7 @@ class SharedAccess:
         role, action, call_id = _operation(method, path)
         identity = None
         response = None
-        via_key = False
+        credential_purpose = role
         if role == "closed":
             response = JSONResponse({"detail": "Not found"}, 404)
         elif role in {"browser", "operator"}:
@@ -299,16 +340,20 @@ class SharedAccess:
             if identity is None and role == "browser" and method in _READ and path.startswith("/api/") and (
                 key := bearer(request)
             ):
-                identity = await run_in_threadpool(self.accounts.identify, key, "reader")
-                via_key = identity is not None
-                if via_key:
+                identity = await run_in_threadpool(self.accounts.identify, key, CONTENT_KEY)
+                if identity is not None:
+                    credential_purpose = CONTENT_KEY
                     # Even an operator's key reads as a teammate: it never gets operator-only data.
-                    identity = Identity(identity.name, False)
+                    identity = replace(identity, operator=False)
             if identity is None:
-                if method == "GET" and not path.startswith("/api/"):
+                if method == "GET" and not path.startswith("/api/") and path != _ASSISTANT_STATUS:
                     setup = await run_in_threadpool(self.accounts.needs_setup)
                     query = urlencode({"next": request.url.path + ("?" + request.url.query if request.url.query else "")})
                     response = RedirectResponse("/auth/setup" if setup else "/auth/sign-in?" + query, 303)
+                elif await self._numbers_only(request):
+                    # A valid key that can't read call content: 403, so a client doesn't take it for a dead key.
+                    response = JSONResponse({"detail": "This needs an Everything key or a browser sign-in; "
+                                                       "a Numbers only key can't read call content."}, 403)
                 else:
                     response = JSONResponse({"detail": "Browser sign-in required."}, 401)
             elif role == "operator" and not identity.operator:
@@ -317,18 +362,38 @@ class SharedAccess:
             # A path credential replaces the header: the LiveKit SDK sends its
             # own LiveKit token there, which means nothing to Finchvox.
             token = upload_token if upload_token is not None else bearer(request)
-            identity = await run_in_threadpool(self.accounts.identify, token, role)
+            if role == "upload":
+                identity = await run_in_threadpool(self.accounts.identify, token, "upload")
+            else:
+                identity = await run_in_threadpool(self.accounts.identify, token, CLI_TOKEN)
+                credential_purpose = CLI_TOKEN
             if role == "timing" and identity is None and path != "/auth/cli/logout":
-                identity = await run_in_threadpool(self.accounts.identify, bearer(request), "script")
-                if identity is None:
+                identity = await run_in_threadpool(self.accounts.identify, bearer(request), TIMING_KEY)
+                if identity is not None:
+                    credential_purpose = TIMING_KEY
+                else:
                     # A content key already reads transcripts and audio, so the
                     # read-only analysis routes give it nothing more sensitive.
-                    identity = await run_in_threadpool(self.accounts.identify, bearer(request), "reader")
-                    via_key = identity is not None
-                    if via_key:
-                        identity = Identity(identity.name, False)
+                    identity = await run_in_threadpool(self.accounts.identify, bearer(request), CONTENT_KEY)
+                    if identity is not None:
+                        credential_purpose = CONTENT_KEY
+                        identity = replace(identity, operator=False)
+            if role == "timing" and identity is None and path.startswith("/api/v1/") and not bearer(request):
+                # A signed-in person asks the same questions in the browser that
+                # their keys can. MCP stays key-only: it is for assistants.
+                identity = await run_in_threadpool(
+                    self.accounts.identify, request.cookies.get(self.cookie, ""), "browser",
+                )
+                if identity is not None:
+                    credential_purpose = "browser"
+                    # Every method that isn't a read needs the same origin, so a
+                    # future write route under /api/v1 can't take the cookie alone.
+                    if method not in _READ and request.headers.get("origin") not in self.origins:
+                        response = JSONResponse({"detail": "Same-origin request required."}, 403)
             if identity is None:
-                response = JSONResponse({"detail": f"{role.capitalize()} credential required."}, 401)
+                detail = ("Check your Finchvox assistant key or create a new one in Settings → Connect an assistant."
+                          if path == "/mcp" else f"{role.capitalize()} credential required.")
+                response = JSONResponse({"detail": detail}, 401)
 
         if method in {"POST", "DELETE"} and role not in {"timing", "upload", "closed"} and (
             path != "/auth/cli/exchange" and request.headers.get("origin") not in self.origins
@@ -343,17 +408,24 @@ class SharedAccess:
             return
 
         request.state.identity = identity
+        request.state.credential_purpose = credential_purpose
+        key_id = identity.credential_id if identity else None
+        key_name = identity.credential_name if identity else None
+        request.state.credential_id = key_id
+        request.state.credential_name = key_name
+        if key_id is not None and path != "/mcp":
+            await run_in_threadpool(self.accounts.mark_key_used, identity)
         if role == "timing":
-            request.state.analysis_scope = secret_digest(bearer(request))
+            # Pages and cursors belong to the credential that asked.
+            request.state.analysis_scope = secret_digest(
+                request.cookies.get(self.cookie, "") if credential_purpose == "browser" else bearer(request)
+            )
         # The audit names the account either way and says when a key, not the browser, read the call.
-        audit_name = f"{identity.name} (content key)" if via_key else None
-        if action in {"replay_open", "content_read"} and not self._first_read(
-            action, audit_name or identity.name, call_id,
-        ):
-            action = None
-
+        audit_name = f"{identity.name} (content key)" if credential_purpose == CONTENT_KEY else None
         async def send_response(message):
             if message["type"] == "http.response.start":
+                if path == "/mcp" and key_id is not None and 200 <= message["status"] < 300:
+                    await run_in_threadpool(self.accounts.mark_key_used, identity)
                 if role != "public" or path.startswith("/auth/"):
                     headers = [(key, value) for key, value in message["headers"] if key != b"cache-control"]
                     # Browsers can send an opaque Origin for form submissions
@@ -363,11 +435,18 @@ class SharedAccess:
                         (b"x-frame-options", b"DENY"), (b"x-content-type-options", b"nosniff"),
                     ])
                     message["headers"] = headers
-                if action:
+                audited_action = action
+                if getattr(request.state, "audit_content_read", False):
+                    audited_action = "content_read"
+                if audited_action:
                     name = getattr(request.state, "signed_in", None) or audit_name or (
                         identity.name if identity else None
                     )
-                    await run_in_threadpool(self.audit.record, name, action, call_id, message["status"])
+                    audited_id, audited_name = getattr(request.state, "changed_key", (key_id, key_name))
+                    await run_in_threadpool(
+                        self.audit.record, name, audited_action, call_id, message["status"],
+                        key_id=audited_id, key_name=audited_name,
+                    )
             await send(message)
 
         await self.app(scope, receive, send_response)
@@ -426,6 +505,37 @@ class Exchange(BaseModel):
     verifier: str = Field(max_length=64)
 
 
+def _assistant_setup(client: str, origin: str, token: str) -> dict:
+    url = origin + "/mcp"
+    headers = {"Authorization": f"Bearer {token}"}
+    if client == "claude":
+        config = {"mcpServers": {"finchvox": {"type": "http", "url": url, "headers": headers}}}
+        return {"file": "~/.claude.json", "block": json.dumps(config, indent=2)}
+    if client == "opencode":
+        # The layout tested with OpenCode 2.6.1; older versions use another one.
+        config = {"mcp": {"servers": {"finchvox": {
+            "type": "remote", "url": url, "headers": headers, "oauth": False,
+        }}}}
+        return {"file": "~/.config/opencode/opencode.json", "block": json.dumps(config, indent=2)}
+    if client == "codex":
+        return {
+            "file": "~/.codex/config.toml",
+            "block": (
+                f'[mcp_servers.finchvox]\nurl = {json.dumps(url)}\n'
+                f'http_headers = {{ Authorization = "Bearer {token}" }}\ntool_timeout_sec = 300'
+            ),
+        }
+    return {"block": f"FINCHVOX_API_KEY={token}"}
+
+
+def _relative_time(seconds: int) -> str:
+    for size, label in ((86400, "day"), (3600, "hour"), (60, "minute")):
+        amount = seconds // size
+        if amount:
+            return f"{amount} {label}" + ("s" if amount != 1 else "")
+    return "less than a minute"
+
+
 def register_shared_routes(app, accounts, audit, origin):
     failed_sign_ins = FailedSignIns()
     # Password checks get two threads of their own. A sign-in waiting for one is a
@@ -437,9 +547,11 @@ def register_shared_routes(app, accounts, audit, origin):
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, error):
         if request.url.path.startswith("/auth/") or request.url.path in {
-            "/settings/team", "/settings/timing", "/settings/connect",
+            "/settings/team", _ASSISTANTS, _ASSISTANT_STATUS, "/settings/connect",
         }:
             return JSONResponse({"detail": "Invalid access request."}, 422)
+        if request.url.path.startswith(f"{API_PREFIX}/"):  # The same code as analysis_routes' errors.
+            return JSONResponse({"detail": jsonable_encoder(error.errors()), "code": "invalid_request"}, 422)
         return await request_validation_exception_handler(request, error)
 
     def signed_in(request, token, target):
@@ -497,7 +609,7 @@ def register_shared_routes(app, accounts, audit, origin):
 
     @app.post("/auth/cli/logout", max_body_size=1024)
     def cli_logout(request: Request):
-        accounts.revoke(bearer(request), "timing")
+        accounts.revoke(bearer(request), CLI_TOKEN)
         return {"revoked": True}
 
     @app.get("/auth/{purpose}")
@@ -582,27 +694,76 @@ def register_shared_routes(app, accounts, audit, origin):
             return connect_page()
         return connect_page(connection_settings(origin, accounts.deployment(first_deployment)))
 
-    def timing_page(notice=None):
-        """`notice` is {"kind": "script"|"reader", "token": str|None}: a new key, or a revoked one."""
-        return _page("timing.html", "Script and agent access", eyebrow="Settings", signed_in=True,
-                     script="/js/connect.js", notice=notice or {}, origin=origin)
+    # Each rendered form has its own ID, so refreshing the page that shows a new
+    # key can't quietly create another one. The secret itself is never kept.
+    used_forms: dict[tuple[str, str], float] = {}
+    used_forms_lock = Lock()
 
-    @app.get("/settings/timing")
-    def script_page():
-        return timing_page()
+    def claim_form(owner: str, form_id: str) -> bool:
+        with used_forms_lock:
+            now = time.monotonic()
+            if len(used_forms) > 10_000:
+                for key in [key for key, seen in used_forms.items() if now - seen > 86_400]:
+                    del used_forms[key]
+            if (owner, form_id) in used_forms:
+                return False
+            used_forms[(owner, form_id)] = now
+            return True
 
-    # A browser session, not a key, issues keys: a content key cannot create another key.
-    @app.post("/settings/timing", max_body_size=4096)
-    def script_credential(request: Request, action: _TEXT):
-        actions = {
-            "issue": ("script", False), "revoke": ("script", True),
-            "issue-reader": ("reader", False), "revoke-reader": ("reader", True),
-        }
-        if action not in actions:
-            raise HTTPException(400)
-        purpose, revoke = actions[action]
+    def release_form(owner: str, form_id: str) -> None:
+        with used_forms_lock:
+            used_forms.pop((owner, form_id), None)
+
+    def assistants_page(owner, *, issued=None, error="", status=200):
+        return _page(
+            "assistants.html", "Connect an assistant", eyebrow="Settings", signed_in=True,
+            script="/js/connect.js", keys=accounts.assistant_keys(owner), clients=_ASSISTANT_CLIENTS,
+            issued=issued, error=error, status=status, now=int(time.time()), relative_time=_relative_time,
+            form_id=secrets.token_hex(16),
+        )
+
+    @app.get(_ASSISTANTS)
+    def assistants(request: Request):
+        return assistants_page(request.state.identity.name)
+
+    @app.get(_ASSISTANT_STATUS)
+    def assistant_key_status(request: Request, key_id: Annotated[str, Query(pattern=r"^[a-f0-9]{32}$")]):
+        for key in accounts.assistant_keys(request.state.identity.name):
+            if key.id == key_id:
+                return {"last_used": key.last_used}
+        raise HTTPException(404, "Key is no longer available.")
+
+    @app.post(_ASSISTANTS, max_body_size=4096)
+    def change_assistant_key(
+        request: Request, action: _TEXT, name: _TEXT = "", access: _TEXT = "", client: _TEXT = "", key_id: _TEXT = "",
+        form_id: _TEXT = "",
+    ):
+        owner = request.state.identity.name
+        if action == "revoke":
+            revoked = accounts.revoke_assistant_key(owner, key_id)
+            if revoked is None:
+                raise HTTPException(404, "Key is no longer available.")
+            request.state.changed_key = (key_id, revoked)
+            return RedirectResponse(_ASSISTANTS, 303)
+        purpose = _ASSISTANT_ACCESS.get(access)
+        if action != "create" or purpose is None or client not in _ASSISTANT_CLIENTS:
+            raise HTTPException(422, "Choose an access level and a client.")
+        if not re.fullmatch(r"[a-f0-9]{32}", form_id):
+            raise HTTPException(422, "Reload the page and create the key again.")
+        if not claim_form(owner, form_id):
+            return assistants_page(owner, status=409, error=(
+                "This form already created a key, and a key is shown only once. "
+                "If you didn't save it, revoke it below and create a new one."
+            ))
         try:
-            token = accounts.script_credential(request.state.identity.name, revoke=revoke, purpose=purpose)
+            key_id, token = accounts.issue_assistant_key(
+                owner, name, purpose, browser_token=request.cookies.get(cookie_name, ""),
+            )
         except AccountError as error:
-            raise HTTPException(401, str(error)) from error
-        return timing_page({"kind": purpose, "token": token})
+            release_form(owner, form_id)
+            return assistants_page(owner, error=str(error), status=400)
+        request.state.changed_key = (key_id, name.strip())
+        setup = _assistant_setup(client, origin, token)
+        return assistants_page(owner, issued={
+            **setup, "id": key_id, "client": _ASSISTANT_CLIENTS[client], "script": client == "script",
+        })

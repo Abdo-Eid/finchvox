@@ -12,7 +12,7 @@ from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
 from finchvox.call_catalog import deployment_storage_id
 from finchvox.collector import ingest_routes, livekit_recording
 from finchvox.server import UnifiedServer
-from tests.auth_helpers import client_for
+from tests.auth_helpers import audio_url, client_for
 
 # Every upload below comes from the default test credential, so its calls are
 # stored under this deployment and its trace IDs are namespaced by it.
@@ -52,7 +52,7 @@ def _upload_report(client, report, audio: bytes | None = None, filename: str = "
     files = {"report": ("report.json", json.dumps(report), "application/json")}
     if audio is not None:
         files["audio"] = (filename, audio, "application/octet-stream")
-    return client.post("/ingest/livekit/session-report", files=files)
+    return client.post("/ingest/v1/livekit/session-report", files=files)
 
 
 def _put_recording(client, trace_id: str, filename: str, data: bytes):
@@ -107,7 +107,7 @@ def test_livekit_audio_accepts_supported_finalized_recording(livekit_collector):
 
     assert response.status_code == 204
     assert response.content == b""
-    assert client.get(f"{session(trace_id)}/audio").content == audio
+    assert client.get(audio_url(session(trace_id))).content == audio
     assert client.get(f"{session(trace_id)}/audio/status").json()["finalized"]
 
 
@@ -156,7 +156,7 @@ def test_livekit_audio_enforces_final_recording_limit_and_cleans_partial_file(
 
         assert direct.status_code == 413
         assert queued.status_code == 413
-        assert client.get(f"{session(trace_id)}/audio").status_code == 404
+        assert client.get(audio_url(session(trace_id))).status_code == 404
         assert not list(server.capture.staging_dir.glob("*"))
         assert _pending_uploads(client) == []
 
@@ -203,7 +203,7 @@ class TestAudioBodyLimits:
         assert response.status_code == 413
         # This wording comes from the body limit, not the route's later file check.
         assert response.text == "Content Too Large"
-        assert client.get(f"{session(self.TRACE_ID)}/audio").status_code == 404
+        assert client.get(audio_url(session(self.TRACE_ID))).status_code == 404
 
     def test_oversized_part_is_refused_on_arrival(self, limited_collector):
         client = limited_collector
@@ -304,7 +304,7 @@ class TestRecordingReplacement:
             yield client
 
     def _audio_url(self):
-        return f"{session(self.TRACE_ID)}/audio"
+        return audio_url(session(self.TRACE_ID))
 
     def _upload(self, client, filename: str, data: bytes):
         return _put_recording(client, self.TRACE_ID, filename, data)
@@ -400,7 +400,7 @@ def _post_session_report(client, body: bytes, *, streamed: bool = False):
         yield payload
 
     return client.post(
-        "/ingest/livekit/session-report",
+        "/ingest/v1/livekit/session-report",
         content=body_chunks() if streamed else payload,
         headers={"Content-Type": f"multipart/form-data; boundary={_BOUNDARY}"},
     )
@@ -606,23 +606,23 @@ def test_two_deployments_with_the_same_trace_and_job_ids_stay_separate(tmp_path)
             deployment = f"upload:{name}"
             assert _wait_for_report(client, trace_id, reports[name], deployment) == reports[name]
             deadline = time.monotonic() + 8
-            while client.get(f"{sessions[name]}/audio").status_code == 404 and time.monotonic() < deadline:
+            while client.get(audio_url(sessions[name])).status_code == 404 and time.monotonic() < deadline:
                 time.sleep(0.02)
-            assert client.get(f"{sessions[name]}/audio").content == audio[name]
+            assert client.get(audio_url(sessions[name])).content == audio[name]
             assert client.get(f"{sessions[name]}/environment").json() == {"worker": name}
         assert len(first.get("/api/sessions").json()["sessions"]) == 2
 
         # Replacing one deployment's recording leaves the other's alone.
         assert _put_recording(workers["worker-a"], trace_id, "new.ogg", b"replacement").status_code == 204
-        assert first.get(f"{sessions['worker-a']}/audio").content == b"replacement"
-        assert first.get(f"{sessions['worker-b']}/audio").content == audio["worker-b"]
+        assert first.get(audio_url(sessions['worker-a'])).content == b"replacement"
+        assert first.get(audio_url(sessions['worker-b'])).content == audio["worker-b"]
 
         # Deleting one call retires only its own job.
         assert first.delete(sessions["worker-a"]).status_code == 204
         assert first.get(f"{sessions['worker-a']}/trace").status_code == 404
-        assert first.get(f"{sessions['worker-b']}/audio").content == audio["worker-b"]
+        assert first.get(audio_url(sessions['worker-b'])).content == audio["worker-b"]
         assert _upload_report(workers["worker-a"], reports["worker-a"], audio["worker-a"]).status_code == 400
         assert _upload_report(workers["worker-b"], reports["worker-b"], audio["worker-b"]).status_code == 202
         assert _put_recording(workers["worker-a"], trace_id, "again.ogg", b"late").status_code == 404
-        assert first.get(f"{sessions['worker-b']}/audio").content == audio["worker-b"]
+        assert first.get(audio_url(sessions['worker-b'])).content == audio["worker-b"]
         assert _report_of(first, trace_id, "upload:worker-b") == reports["worker-b"]

@@ -1,4 +1,4 @@
-"""Finchvox: local session replay for voice agents.
+"""Finchvox: open-source observability for LiveKit voice agents.
 
 Send calls from your framework with its module:
 

@@ -161,11 +161,11 @@ def proof(tmp_path_factory):
                 response = uploader.post("/ingest/livekit/observability/traces/otlp/v0", content=payload,
                                          headers=uploader.upload)
                 assert response.status_code == 200, response.text
-        report = uploader.post("/ingest/livekit/session-report", headers=uploader.upload, files={
+        report = uploader.post("/ingest/v1/livekit/session-report", headers=uploader.upload, files={
             "report": ("report.json", json.dumps(restarted_report(3)), "application/json"),
         })
         assert report.status_code == 202
-    key = server.accounts.script_credential(OPERATOR, revoke=False, purpose="reader")
+    _, key = server.accounts.issue_assistant_key(OPERATOR, "Test content client", "content_key")
     with http_client(server, base_url=url, credential=None) as client:
         client.headers["Authorization"] = f"Bearer {key}"
         client.cookies.clear()  # Only the key, as an analyst agent would call.
@@ -196,7 +196,10 @@ def test_the_done_when_question(proof):
     r41, r42 = result["groups"]
     assert values(result["groups"], "heard") == {"r41": 5, "r42": 3}
     # quantile_disc gives a real reply: 3.4 s and 4.2 s happened, nothing was interpolated.
-    assert values(result["groups"], "p95_reply_latency_ms") == {"r41": 3400, "r42": 4200}
+    assert values(result["groups"], "p95_reply_latency_ms") == {
+        "r41": {"value": 3400, "measured": 4, "of": 5},
+        "r42": {"value": 4200, "measured": 3, "of": 3},
+    }
     assert values(result["groups"], "over_3s") == {
         "r41": {"share": 0.25, "matching": 1, "of": 4},  # Out of the 4 timed replies; "Got it" wasn't timed.
         "r42": {"share": 1 / 3, "matching": 1, "of": 3},
@@ -211,7 +214,7 @@ def test_the_done_when_question(proof):
     assert totals["coverage"] == result["coverage"] == {"calls_active": 6, "calls_with_rows": 6}
     traces = proof.ask(dataset="calls", **WINDOW, metrics=[{"function": "count"},
                                                            {"function": "sum", "field": "trace_count"}])
-    assert traces["groups"][0]["metrics"] == {"count": 6, "sum_trace_count": 7}
+    assert traces["groups"][0]["metrics"] == {"count": 6, "sum_trace_count": {"value": 7, "measured": 6, "of": 6}}
 
 
 def test_every_slowest_link_opens_its_turn(proof):
@@ -231,7 +234,7 @@ def test_untimed_replies_are_estimated_apart(proof):
                         metrics=[{"function": "count"}, {"function": "max", "field": "estimated_reply_latency_ms"}])[
         "groups"]
     assert group["metrics"]["count"] == 1
-    assert round(group["metrics"]["max_estimated_reply_latency_ms"]) == 2500
+    assert round(group["metrics"]["max_estimated_reply_latency_ms"]["value"]) == 2500
 
 
 def test_tokens_by_model_and_release(proof):
@@ -241,7 +244,12 @@ def test_tokens_by_model_and_release(proof):
                            {"function": "sum", "field": "input_tokens"},
                            {"function": "sum", "field": "output_tokens"},
                        ])
-    assert [(tuple(group["values"].values()), tuple(group["metrics"].values())) for group in result["groups"]] == [
+    assert [
+        (tuple(group["values"].values()),
+         (group["metrics"]["requests"], group["metrics"]["sum_input_tokens"]["value"],
+          group["metrics"]["sum_output_tokens"]["value"]))
+        for group in result["groups"]
+    ] == [
         (("model-a", "r41"), (2, 180, 30)),
         (("model-a", "r42"), (1, 90, 25)),
         (("model-b", "r41"), (1, 60, 15)),
@@ -276,7 +284,7 @@ def test_interruptions_per_call_by_release(proof):
 def run_cli(proof, *args, stdin=None):
     result = subprocess.run(
         [sys.executable, "-m", "finchvox", *args, "--url", proof.url], input=stdin, capture_output=True, text=True,
-        timeout=60, check=False, env={**os.environ, "FINCHVOX_TIMING_TOKEN": proof.key},
+        timeout=60, check=False, env={**os.environ, "FINCHVOX_API_KEY": proof.key},
     )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
@@ -288,4 +296,6 @@ def test_the_cli_gives_the_same_answer_and_follows_a_link(proof):
     [first, *_] = answer["totals"]["metrics"]["slowest_reply_latency_ms"]
     detail = run_cli(proof, "span", first["session_id"], first["span_id"])
     assert detail["turn"]["timings"]["reply_latency_ms"] == first["value"] == 4200
-    assert run_cli(proof, "catalog")["version"] == 2
+    catalog = run_cli(proof, "catalog", "--dataset", "turns")
+    assert catalog["version"] == 3
+    assert list(catalog["datasets"]) == ["turns"]

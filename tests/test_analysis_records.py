@@ -355,8 +355,18 @@ def test_discover_search_count_compare_and_open_evidence(tmp_path):
         assert catalog["datasets"]["calls"]["row_unit"].startswith("call:")
         assert catalog["datasets"]["turns"]["fields"]["reply_latency_ms"]["unit"] == "ms"
         assert catalog["datasets"]["turns"]["fields"]["call_id"]["returned"] is False
-        assert len([route for route in client.get("/openapi.json").json()["paths"]
-                    if route.startswith(PREFIX)]) == 4
+        paths = client.get("/openapi.json").json()["paths"]
+        assert sorted(route for route in paths if route.startswith(PREFIX)) == [
+            f"{PREFIX}/catalog", f"{PREFIX}/query", f"{PREFIX}/sessions/{{session_id}}/audio",
+            f"{PREFIX}/sessions/{{session_id}}/exchanges", f"{PREFIX}/sessions/{{session_id}}/spans",
+            f"{PREFIX}/sessions/{{session_id}}/spans/{{span_id}}", f"{PREFIX}/sessions/{{session_id}}/summary",
+            f"{PREFIX}/sessions/{{session_id}}/transcript",
+        ]
+        # Every stable JSON answer is described, so a client can be generated from the schema.
+        for route in paths:
+            if route.startswith(PREFIX) and not route.endswith("/audio"):
+                answer = paths[route].get("get", paths[route].get("post"))["responses"]["200"]
+                assert answer["content"]["application/json"]["schema"], route
         assert query_api(client, "calls")["total_count"] == 3  # The Pipecat trace is outside analysis.
         rows = query_api(client, "turns", filters=[
             {"field": "reply_latency_ms", "op": "gt", "value": 3000},
@@ -491,7 +501,7 @@ def test_index_tracks_ingest_late_report_zip_replacement_and_deletion(tmp_path):
         ready_catalog(client, lambda status: status["revision"] != initial["index"]["revision"])
         current = query_api(client, "spans")
         assert current["total_count"] == 1
-        report = client.post("/ingest/livekit/session-report", headers=client.upload, files={
+        report = client.post("/ingest/v1/livekit/session-report", headers=client.upload, files={
             "report": ("report.json", json.dumps({**report_reply(1.5), "job_id": job_id}), "application/json"),
         })
         assert report.status_code == 202
@@ -537,7 +547,7 @@ def test_report_after_timed_spans_adds_estimates_to_the_index(tmp_path):
                            headers=client.upload).status_code == 200
         timed = ready_catalog(client, lambda status: status["revision"] != initial["index"]["revision"])
         report = restarted_reply_report(ORIGIN // 1_000_000_000, job_id)
-        assert client.post("/ingest/livekit/session-report", headers=client.upload, files={
+        assert client.post("/ingest/v1/livekit/session-report", headers=client.upload, files={
             "report": ("report.json", json.dumps(report), "application/json"),
         }).status_code == 202
         ready_catalog(client, lambda status: status["revision"] != timed["index"]["revision"])

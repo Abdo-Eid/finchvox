@@ -60,6 +60,11 @@ def issued(page: str, after: str = "") -> str:
     return match[1]
 
 
+def audio_url(session_path: str) -> str:
+    """The recording's address for a session path such as ``/api/sessions/<id>``."""
+    return session_path.replace("/api/sessions/", "/api/v1/sessions/", 1) + "/audio"
+
+
 def upload_token(server, name="test-worker"):
     """The deployment credential a worker uses for traces, logs and recordings."""
     cache = server.__dict__.setdefault("_test_credentials", {})
@@ -83,9 +88,8 @@ def timing_headers(server, name=OPERATOR):
     cache = server.__dict__.setdefault("_test_credentials", {})
     key = ("timing", name)
     if key not in cache:
-        cache[key] = {
-            "Authorization": f"Bearer {server.accounts.script_credential(name, revoke=False)}"
-        }
+        _, token = server.accounts.issue_assistant_key(name, "Test timing client", "timing_key")
+        cache[key] = {"Authorization": f"Bearer {token}"}
     return cache[key]
 
 

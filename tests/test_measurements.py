@@ -215,7 +215,7 @@ def test_a_second_measurement_needs_no_code_change(bookings):
         metrics=[{"function": "sum", "field": "value"}, {"function": "slowest", "field": "value", "n": 1}],
     ).json()
     [group] = corrected["groups"]
-    assert group["metrics"]["sum_value"] == 2
+    assert group["metrics"]["sum_value"] == {"value": 2, "measured": 1, "of": 1}
     [example] = group["metrics"]["slowest_value"]
     assert example["url"].endswith(f"#trace?span={bytes([2, 2]).hex() * 4}")
 

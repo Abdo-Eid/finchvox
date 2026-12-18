@@ -57,7 +57,7 @@ def _run_upload_against(status, **upload_kwargs):
 
     async def run():
         app = web.Application(client_max_size=10 * 1024 * 1024)
-        app.router.add_post("/ingest/livekit/session-report", session_report)
+        app.router.add_post("/ingest/v1/livekit/session-report", session_report)
         runner = web.AppRunner(app)
         await runner.setup()
         site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -89,7 +89,7 @@ def test_report_and_recording_are_posted_with_the_bearer_credential(tmp_path):
     assert received == [
         {
             "authorization": f"Bearer {TOKEN}",
-            "path": "/ingest/livekit/session-report",
+            "path": "/ingest/v1/livekit/session-report",
             "report": REPORT,
             "audio": RECORDING,
         }

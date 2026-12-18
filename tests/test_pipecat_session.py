@@ -27,7 +27,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 
 from finchvox.client import Connection
 from finchvox.server import UnifiedServer
-from tests.auth_helpers import http_client, upload_token
+from tests.auth_helpers import audio_url, http_client, upload_token
 from tests.file_session_fixtures import register_file_fixture_routes
 
 SESSION_ID = "0123456789abcdef0123456789abcdef"
@@ -200,7 +200,7 @@ def test_chunked_audio_is_reported_and_merged_for_playback(client):
     assert status["finalized"] is False
     assert status["chunk_count"] == 2
 
-    audio = client.get(f"/api/sessions/{SESSION_ID}/audio")
+    audio = client.get(f"/api/v1/sessions/{SESSION_ID}/audio")
     assert audio.status_code == 200
     assert audio.content[:4] == b"RIFF"
 
@@ -318,12 +318,12 @@ def test_a_pipecat_session_sent_by_the_client_replays_end_to_end(listening_serve
             lambda: client.get(f"{call}/audio/status").json(), lambda found: found.get("finalized") is True
         )
         assert status["finalized"] is True
-        audio = client.get(f"{call}/audio")
+        audio = client.get(audio_url(call))
         assert audio.status_code == 200
         assert audio.content[:4] == b"OggS"
 
         assert client.delete(call).status_code == 204
-        assert client.get(f"{call}/audio").status_code == 404
+        assert client.get(audio_url(call)).status_code == 404
         # A late part for a deleted call is refused, not stored again.
         assert asyncio.run(processor._upload_chunk(trace_id, 2, pcm, metadata)) is False
-        assert client.get(f"{call}/audio").status_code == 404
+        assert client.get(audio_url(call)).status_code == 404

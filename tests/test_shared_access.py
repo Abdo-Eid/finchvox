@@ -29,7 +29,7 @@ from finchvox.config import AccessSettings, FinchvoxConfig
 from finchvox.server import UnifiedServer
 from finchvox.shared_accounts import proof_challenge
 from finchvox.shared_routes import AuditLog
-from tests.auth_helpers import issued
+from tests.auth_helpers import audio_url, issued
 from tests.test_livekit_recording_upload import JOB_ID, OTHER_TRACE_ID, TRACE_ID, header
 
 ORIGIN = "https://127.0.0.1:3443"
@@ -44,8 +44,8 @@ def server_at(path):
     )))
 
 
-def post(client, route, **data):
-    return client.post(route, data=data, headers=ORIGIN_HEADER, follow_redirects=False)
+def post(http, route, **data):
+    return http.post(route, data=data, headers=ORIGIN_HEADER, follow_redirects=False)
 
 
 def signin(client, name, password=PASSWORD):
@@ -216,7 +216,8 @@ def test_account_recovery_and_revocation(shared):
         assert teammate.get("/api/v1/catalog", headers=timing).status_code == 401
         assert signin(teammate, "maya", new_password).status_code == 303
         timing = timing_session(teammate)
-        script = post(teammate, "/settings/timing", action="issue")
+        script = post(teammate, "/settings/assistants", action="create", name="Test script",
+                      access="numbers", client="script", form_id=secrets.token_hex(16))
         assert script.status_code == 200
         script_headers = bearer(issued(script.text))
         assert teammate.get("/api/v1/catalog", headers=script_headers).status_code == 200
@@ -291,7 +292,7 @@ def recording(uploader, marker):
 def wait_for_replay(client, session_id):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        result = client.get(f"/api/sessions/{session_id}/audio")
+        result = client.get(f"/api/v1/sessions/{session_id}/audio")
         if result.status_code == 200:
             return result.content
         assert result.status_code == 404
@@ -321,7 +322,7 @@ def test_permissions_namespacing_and_delete(shared):
             ("PUT", f"/ingest/v1/calls/{TRACE_ID}/recording"),
             ("PUT", f"/ingest/v1/calls/{TRACE_ID}/recording/parts/0"),
             ("POST", f"/ingest/v1/calls/{TRACE_ID}/recording/complete"),
-            ("POST", "/ingest/livekit/session-report"),
+            ("POST", "/ingest/v1/livekit/session-report"),
         ):
             assert uploader.request(method, route).status_code == 401
             assert uploader.request(method, route, headers=timing).status_code == 401
@@ -350,12 +351,14 @@ def test_permissions_namespacing_and_delete(shared):
         assert wait_for_replay(teammate, second_id) == second_audio
         assert teammate.get(second_url + "/logs").json()["total_count"] == 1
         assert "B" in teammate.get(second_url + "/conversation").text
-        assert teammate.get(first_url + "/audio", headers={"Range": "bytes=0-7"}).status_code == 206
-        for suffix in ("/trace", "/raw", "/audio", "/audio/status", "/download", "/environment"):
-            path = first_url + suffix
-            for headers in ({}, timing, a[1], bearer("invalid")):
+        assert teammate.get(audio_url(first_url), headers={"Range": "bytes=0-7"}).status_code == 206
+        for path in (*(first_url + suffix for suffix in ("/trace", "/raw", "/audio/status", "/download", "/environment")),
+                     audio_url(first_url)):
+            for headers in ({}, a[1], bearer("invalid")):
                 assert uploader.get(path, headers=headers).status_code == 401
-            assert uploader.head(first_url + "/audio", headers=timing).status_code == 401
+            # A valid timing credential is known but can't read content: 403, not 401.
+            assert uploader.get(path, headers=timing).status_code == 403
+            assert uploader.head(audio_url(first_url), headers=timing).status_code == 403
         assert uploader.get(f"/sessions/{first_id}", headers=timing).status_code == 303
         for removed in ("/docs", "/redoc", "/collector/health", f"/collector/audio/{TRACE_ID}/chunks"):
             assert operator.get(removed).status_code == 404
@@ -379,10 +382,10 @@ def test_permissions_namespacing_and_delete(shared):
         assert operator.delete(first_url, headers={"Origin": "https://other.invalid"}).status_code == 403
         assert operator.delete(first_url, headers=ORIGIN_HEADER).status_code in {202, 204}
         assert teammate.get(first_url + "/trace").status_code == 404
-        assert teammate.get(first_url + "/audio").status_code == 404
+        assert teammate.get(audio_url(first_url)).status_code == 404
         assert teammate.post("/api/v1/query", json={**QUERY, "cursor": cursor}, headers=timing).status_code == 409
         assert recording(a, b"A")[0].status_code == 400
-        assert teammate.get(second_url + "/audio").content == second_audio
+        assert teammate.get(audio_url(second_url)).content == second_audio
         server.accounts.deployment("worker-b", revoke=True)
         assert recording(b, b"B")[0].status_code == 401
         audit = "\n".join(path.read_text() for path in server.audit.directory.glob("*.jsonl"))
@@ -603,8 +606,10 @@ def test_reading_a_call_through_the_api_is_audited_once_per_window(shared, monke
                 if entry["identity"] == name and entry["action"] in {"content_read", "replay_open"}]
 
     # An agent reading through the API: several content routes, one line.
-    for route in ("conversation", "trace", "raw", "logs", "conversation"):
+    for route in ("trace", "raw", "logs", "conversation"):
         assert operator.get(f"/api/sessions/{call}/{route}").status_code == 200
+    for route in ("transcript", "exchanges"):
+        assert operator.get(f"/api/v1/sessions/{call}/{route}").status_code == 200
     operator.get(f"/api/sessions/{call}/metrics")  # timing only, not content
     assert entries("operator") == [("content_read", call)]
 
@@ -629,12 +634,14 @@ def test_content_key_reads_calls_like_its_owner_and_nothing_else(shared):
     call = deployment_storage_id("upload:bot-a", TRACE_ID)
     with closing(TestClient(server.app, base_url=ORIGIN, follow_redirects=False)) as teammate:
         join(operator, teammate, "maya")
-        page = post(teammate, "/settings/timing", action="issue-reader")
-        assert page.status_code == 200 and "Content key" in page.text
+        page = post(teammate, "/settings/assistants", action="create", name="Maya's test client",
+                    access="everything", client="script", form_id=secrets.token_hex(16))
+        assert page.status_code == 200 and "Everything" in page.text
         key = bearer(issued(page.text))
 
     # Even the operator's own key reads as a teammate, never with operator rights.
-    operator_key = bearer(issued(post(operator, "/settings/timing", action="issue-reader").text))
+    operator_key = bearer(issued(post(operator, "/settings/assistants", action="create", name="Operator client",
+                                     access="everything", client="script", form_id=secrets.token_hex(16)).text))
     with closing(TestClient(server.app, base_url=ORIGIN, follow_redirects=False)) as agent:
         assert agent.get("/api/access", headers=operator_key).json() == {"operator": False}
         assert agent.get("/api/settings/server", headers=operator_key).status_code == 401
@@ -644,6 +651,9 @@ def test_content_key_reads_calls_like_its_owner_and_nothing_else(shared):
         assert agent.get("/api/sessions", headers=key).status_code == 200
         for route in ("conversation", "trace", "logs", "audio/status", "download"):
             assert agent.get(f"/api/sessions/{call}/{route}", headers=key).status_code == 200, route
+        # The stable reads of one call's content, under /api/v1.
+        for route in ("transcript", "exchanges"):
+            assert agent.get(f"/api/v1/sessions/{call}/{route}", headers=key).status_code == 200, route
         # The same key asks questions across calls: one key for an analyst agent.
         assert agent.get("/api/v1/catalog", headers=key).status_code == 200
         question = agent.post("/api/v1/query", headers=key, json={**QUERY, "metrics": [{"function": "count"}]})
@@ -655,7 +665,8 @@ def test_content_key_reads_calls_like_its_owner_and_nothing_else(shared):
         assert agent.get("/api/settings/server", headers=key).status_code == 401
         assert agent.delete(f"/api/sessions/{call}", headers={**key, **ORIGIN_HEADER}).status_code == 401
         # It can't make keys or invite anyone, even with a same-origin header.
-        assert agent.post("/settings/timing", data={"action": "issue-reader"},
+        assert agent.post("/settings/assistants", data={"action": "create", "name": "Denied",
+                                                      "access": "everything", "client": "script"},
                           headers={**key, **ORIGIN_HEADER}).status_code == 401
         assert agent.post("/settings/team", data={"action": "invite", "username": "bot"},
                           headers={**key, **ORIGIN_HEADER}).status_code == 401
@@ -669,9 +680,17 @@ def test_content_key_reads_calls_like_its_owner_and_nothing_else(shared):
 
     # A timing key still reads timings only.
     with closing(TestClient(server.app, base_url=ORIGIN, follow_redirects=False)) as script:
-        timing = bearer(server.accounts.script_credential("maya", revoke=False))
+        _, timing_key = server.accounts.issue_assistant_key("maya", "Test script", "timing_key")
+        timing = bearer(timing_key)
         assert script.get("/api/v1/catalog", headers=timing).status_code == 200
-        assert script.get(f"/api/sessions/{call}/conversation", headers=timing).status_code == 401
+        assert script.get(f"/api/sessions/{call}/conversation", headers=timing).status_code == 403
+        # Content under /api/v1 needs a content key, though the analysis routes beside it take a timing key.
+        # A valid timing key is refused with 403, so a client doesn't mistake it for a dead key (401).
+        upload = bearer(server.accounts.deployment("bot-a"))
+        for route in ("transcript", "exchanges", "audio"):
+            assert script.get(f"/api/v1/sessions/{call}/{route}", headers=timing).status_code == 403, route
+            assert script.get(f"/api/v1/sessions/{call}/{route}", headers=upload).status_code == 401, route
+        assert script.head(f"/api/v1/sessions/{call}/audio", headers=timing).status_code == 403
 
     # Revoking it, or removing the account, ends it at once.
     with closing(TestClient(server.app, base_url=ORIGIN, follow_redirects=False)) as agent:
@@ -700,9 +719,9 @@ def test_access_log_never_shows_credentials_or_codes():
     assert all(token not in line for line in lines)
     assert "/ingest/livekit/[redacted]/observability/traces/otlp/v0" in lines[0]
     kept = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d',
-                             ("127.0.0.1:1", "POST", "/ingest/livekit/session-report", "1.1", 202), None)
+                             ("127.0.0.1:1", "POST", "/ingest/v1/livekit/session-report", "1.1", 202), None)
     RedactAccessLog().filter(kept)
-    assert "/ingest/livekit/session-report" in kept.getMessage()
+    assert "/ingest/v1/livekit/session-report" in kept.getMessage()
 
 
 def test_audit_drops_expired_and_oldest_files_and_reports_write_failure(tmp_path):

@@ -20,6 +20,16 @@ from obstore.exceptions import BaseError
 
 from finchvox.recording_store import Recording
 
+FINALIZED_AUDIO_MEDIA_TYPES = {
+    ".opus": "audio/opus",
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".webm": "audio/webm",
+    ".m4a": "audio/mp4",
+}
+
 _RANGE_HEADER = re.compile(r"bytes=(\d*)-(\d*)", re.IGNORECASE)
 
 

@@ -7,16 +7,28 @@ import re
 import secrets
 import time
 from dataclasses import dataclass
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
+from uuid import uuid4
 
 import duckdb
+from loguru import logger
 from pwdlib import PasswordHash
 
 from finchvox.recording_store import RecordingStoreMismatch
 
 # The accounts schema holds password hashes and digests of keys that can never be
 # issued again, so it is migrated in place: never rebuilt, dropped or exported.
-ACCOUNTS_VERSION = 1
+ACCOUNTS_VERSION = 2
+# The stored purpose of each reading credential. A timing key ("Numbers only")
+# reads timings, counts and names; a content key ("Everything") also reads what
+# was said. A CLI token comes from `finchvox login` and reads like a timing key.
+TIMING_KEY = "timing_key"
+CONTENT_KEY = "content_key"
+CLI_TOKEN = "cli"
+ASSISTANT_KEYS = (TIMING_KEY, CONTENT_KEY)
+# An upload key lives until it is replaced or revoked: it sits inside every
+# deployed agent's settings, so an expiry would stop all uploads at once.
+NO_EXPIRY = 2**62
 _TABLES = """
     CREATE TABLE IF NOT EXISTS shared.accounts (
         name VARCHAR PRIMARY KEY, password_hash VARCHAR NOT NULL,
@@ -24,12 +36,24 @@ _TABLES = """
     );
     CREATE TABLE IF NOT EXISTS shared.credentials (
         digest VARCHAR PRIMARY KEY, purpose VARCHAR NOT NULL, owner VARCHAR NOT NULL,
-        expires BIGINT NOT NULL, proof VARCHAR
+        expires BIGINT NOT NULL, proof VARCHAR,
+        id VARCHAR, name VARCHAR, last_used BIGINT
     );
 """
 # The statements that move the schema from each version to the next, applied in
 # order inside the startup transaction. Add one entry whenever _TABLES changes.
-_MIGRATIONS: dict[int, tuple[str, ...]] = {}
+_MIGRATIONS = {
+    1: (
+        "ALTER TABLE shared.credentials ADD COLUMN id VARCHAR",
+        "ALTER TABLE shared.credentials ADD COLUMN name VARCHAR",
+        "ALTER TABLE shared.credentials ADD COLUMN last_used BIGINT",
+        "UPDATE shared.credentials SET id = replace(uuid()::VARCHAR, '-', '') WHERE purpose IN ('script', 'reader')",
+        "UPDATE shared.credentials SET purpose = 'timing_key' WHERE purpose = 'script'",
+        "UPDATE shared.credentials SET purpose = 'content_key' WHERE purpose = 'reader'",
+        "UPDATE shared.credentials SET purpose = 'cli' WHERE purpose = 'timing'",
+        f"UPDATE shared.credentials SET expires = {NO_EXPIRY} WHERE purpose = 'upload'",
+    ),
+}
 _NAME = re.compile(r"[a-z0-9][a-z0-9_.@-]{0,79}")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 _DAY = 86400
@@ -37,6 +61,8 @@ _DAY = 86400
 # on every replay and audio request. Sign-out, reset and removal still end a
 # session at once.
 BROWSER_SESSION_SECONDS = 30 * _DAY
+MAX_ASSISTANT_KEYS = 10
+_KEY_USE_INTERVAL = 60
 
 
 class AccountError(ValueError):
@@ -62,6 +88,18 @@ def proof_challenge(verifier: str) -> str:
 class Identity:
     name: str
     operator: bool
+    credential_id: str | None = None
+    credential_name: str | None = None
+    last_used: int | None = None
+
+
+@dataclass(frozen=True)
+class AssistantKey:
+    id: str
+    name: str
+    purpose: str
+    expires: int
+    last_used: int | None
 
 
 def _layout(db) -> str:
@@ -126,6 +164,8 @@ class SharedAccounts:
         self.hasher = PasswordHash.recommended()
         self.dummy_hash = self.hasher.hash(secrets.token_urlsafe())
         self.password_slots = BoundedSemaphore(2)
+        self._key_use_lock = Lock()
+        self._key_uses: dict[str, int] = {}
         with capture.write():
             _open_schema(capture.db)
 
@@ -133,13 +173,18 @@ class SharedAccounts:
         with self.capture.read() as db:
             return db.execute("SELECT NOT EXISTS (SELECT 1 FROM shared.accounts)").fetchone()[0]
 
-    def _issue(self, purpose: str, owner: str, seconds: int, proof: str | None = None) -> str:
+    def _issue(
+        self, purpose: str, owner: str, seconds: int, proof: str | None = None,
+        *, key_id: str | None = None, name: str | None = None,
+    ) -> str:
         token = secrets.token_urlsafe(32)
         db = self.capture.db
         now = int(time.time())
         db.execute("DELETE FROM shared.credentials WHERE expires <= ?", [now])
-        db.execute("INSERT INTO shared.credentials VALUES (?, ?, ?, ?, ?)",
-                   [secret_digest(token), purpose, owner, now + seconds, proof])
+        db.execute("""
+            INSERT INTO shared.credentials (digest, purpose, owner, expires, proof, id, name)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, [secret_digest(token), purpose, owner, now + seconds, proof, key_id, name])
         return token
 
     def setup_code(self) -> str | None:
@@ -160,7 +205,8 @@ class SharedAccounts:
         if not _TOKEN.fullmatch(token):
             return None
         return db.execute("""
-            SELECT owner, proof FROM shared.credentials WHERE digest = ? AND purpose = ? AND expires > ?
+            SELECT owner, proof, id, name, last_used
+            FROM shared.credentials WHERE digest = ? AND purpose = ? AND expires > ?
         """, [secret_digest(token), purpose, int(time.time())]).fetchone()
 
     def create_first_admin(self, username: str, password: str) -> bool:
@@ -227,7 +273,34 @@ class SharedAccounts:
             if purpose == "upload":
                 return Identity(grant[0], False)
             account = db.execute("SELECT operator FROM shared.accounts WHERE name = ?", [grant[0]]).fetchone()
-            return Identity(grant[0], account[0]) if account else None
+            if not account:
+                return None
+            _, _, key_id, key_name, last_used = grant
+            return Identity(grant[0], account[0], key_id, (key_name or "Unnamed key") if key_id else None, last_used)
+
+    def mark_key_used(self, identity: Identity) -> None:
+        key_id = identity.credential_id
+        now = int(time.time())
+        if key_id is None or (identity.last_used is not None and now - identity.last_used < _KEY_USE_INTERVAL):
+            return
+        with self._key_use_lock:
+            seen = self._key_uses.get(key_id)
+            if seen is not None and now - seen < _KEY_USE_INTERVAL:
+                return
+            try:
+                with self.capture.write():
+                    self.capture.db.execute("""
+                        UPDATE shared.credentials SET last_used = ?
+                        WHERE id = ? AND expires > ?
+                    """, [now, key_id, now])
+            except duckdb.Error:
+                logger.exception("Could not save the assistant key's last use")
+                return
+            if len(self._key_uses) >= 4096:
+                self._key_uses = {
+                    key: stamp for key, stamp in self._key_uses.items() if now - stamp < _KEY_USE_INTERVAL
+                }
+            self._key_uses[key_id] = now
 
     def team(self):
         with self.capture.read() as db:
@@ -288,13 +361,13 @@ class SharedAccounts:
             if claim is None or not secrets.compare_digest(challenge, claim[1]):
                 raise AccountError("Invalid CLI exchange.")
             db.execute("DELETE FROM shared.credentials WHERE digest = ?", [secret_digest(code)])
-            return self._issue("timing", claim[0], 30 * _DAY)
+            return self._issue(CLI_TOKEN, claim[0], 30 * _DAY)
 
     def deployment(self, username: str, *, revoke: bool = False) -> str | None:
         name = account_name(username)
         with self.capture.write():
             self.capture.db.execute("DELETE FROM shared.credentials WHERE purpose = 'upload' AND owner = ?", [name])
-            return None if revoke else self._issue("upload", name, 365 * _DAY)
+            return None if revoke else self._issue("upload", name, NO_EXPIRY - int(time.time()))
 
     def deployments(self) -> list[str]:
         with self.capture.read() as db:
@@ -302,17 +375,49 @@ class SharedAccounts:
                 SELECT owner FROM shared.credentials WHERE purpose = 'upload' AND expires > ? ORDER BY owner
             """, [int(time.time())]).fetchall()]
 
-    def script_credential(self, name: str, *, revoke: bool, purpose: str = "script") -> str | None:
-        """One key per account for scripts: ``script`` reads timings, ``reader``
-        also reads call content the way the account's own replay page does."""
-        if purpose not in {"script", "reader"}:
+    def issue_assistant_key(
+        self, owner: str, name: str, purpose: str, *, browser_token: str | None = None,
+    ) -> tuple[str, str]:
+        """Create a separate key; only return its secret here."""
+        if purpose not in ASSISTANT_KEYS:
             raise AccountError("Unknown key type.")
+        name = name.strip()
+        if not 1 <= len(name) <= 80 or not name.isprintable():
+            raise AccountError("Enter a key name of 1 to 80 printable characters.")
+        key_id = uuid4().hex
         with self.capture.write():
             db = self.capture.db
-            if not db.execute("SELECT 1 FROM shared.accounts WHERE name = ?", [name]).fetchone():
+            if not db.execute("SELECT 1 FROM shared.accounts WHERE name = ?", [owner]).fetchone():
                 raise AccountError("Sign in again.")
-            db.execute("DELETE FROM shared.credentials WHERE purpose = ? AND owner = ?", [purpose, name])
-            return None if revoke else self._issue(purpose, name, 30 * _DAY)
+            if browser_token is not None:
+                session = self._active(db, browser_token, "browser")
+                if session is None or session[0] != owner:
+                    raise AccountError("Sign in again.")
+            count = db.execute("""
+                SELECT count(*) FROM shared.credentials
+                WHERE owner = ? AND purpose IN ('timing_key', 'content_key') AND expires > ?
+            """, [owner, int(time.time())]).fetchone()[0]
+            if count >= MAX_ASSISTANT_KEYS:
+                raise AccountError(f"You can have up to {MAX_ASSISTANT_KEYS} keys. Revoke one before creating another.")
+            token = self._issue(purpose, owner, 30 * _DAY, key_id=key_id, name=name)
+        return key_id, token
+
+    def assistant_keys(self, owner: str) -> list[AssistantKey]:
+        with self.capture.read() as db:
+            rows = db.execute("""
+                SELECT id, coalesce(name, 'Unnamed key'), purpose, expires, last_used
+                FROM shared.credentials WHERE owner = ? AND purpose IN ('timing_key', 'content_key') AND expires > ?
+                ORDER BY expires DESC, id
+            """, [owner, int(time.time())]).fetchall()
+        return [AssistantKey(*row) for row in rows]
+
+    def revoke_assistant_key(self, owner: str, key_id: str) -> str | None:
+        with self.capture.write():
+            row = self.capture.db.execute("""
+                DELETE FROM shared.credentials WHERE owner = ? AND id = ? AND purpose IN ('timing_key', 'content_key')
+                RETURNING name
+            """, [owner, key_id]).fetchone()
+        return (row[0] or "Unnamed key") if row else None
 
     def reset_restored_access(self) -> None:
         """An older evidence copy must not reactivate old accounts or grants."""

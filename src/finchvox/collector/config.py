@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from finchvox.config import BYTES_PER_MIB, CollectorSettings, ServerSettings
+from finchvox.config import BYTES_PER_MIB, ServerSettings
 
 LOG_BATCH_DIRECTORY = "log-batches"
 
@@ -32,8 +32,8 @@ MAX_JSON_BODY_BYTES = 64 * BYTES_PER_MB
 MAX_OTLP_BYTES = 64 * BYTES_PER_MB
 
 # Largest session zip accepted by the UI upload. Change it at startup with
-# `finchvox start --max-upload-mb N`; the two limits below scale with it.
-DEFAULT_MAX_UPLOAD_BYTES = CollectorSettings().max_upload_bytes
+# `finchvox start --max-import-mb N`; the two limits below scale with it.
+DEFAULT_MAX_UPLOAD_BYTES = ServerSettings().max_import_bytes
 
 # A small zip can expand enormously, so unzipped sizes are limited as well.
 # Total unzipped size is capped to protect the disk. JSON and JSONL get a much

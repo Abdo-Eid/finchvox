@@ -1,6 +1,6 @@
 # Working on Finchvox
 
-Instructions for AI coding agents (and humans) changing this repository. Finchvox is a local session replay for voice agents: a Python server (FastAPI on one HTTP(S) listener, with uploads under `/ingest`) and a no-build-step web UI in `ui/`. Start with [README.md](README.md). See [Architecture](docs/ARCHITECTURE.md) for how a call gets from the agent to replay.
+Instructions for AI coding agents (and humans) changing this repository. Finchvox is open-source observability for LiveKit voice agents, running on your own machine: a Python server (FastAPI on one HTTP(S) listener, with uploads under `/ingest`) and a no-build-step web UI in `ui/`. Start with [README.md](README.md). See [Architecture](docs/ARCHITECTURE.md) for how a call gets from the agent to replay.
 
 ## How to work
 

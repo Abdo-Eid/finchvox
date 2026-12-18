@@ -161,7 +161,7 @@ def _agreed(sources) -> dict[str, str]:
 
 
 @dataclass(frozen=True)
-class _AgentLabels:
+class AgentLabels:
     """The agent's finchvox.label.<key> attributes in one trace, by scope.
 
     A step's labels come from its deployment (the resource), then the labels the
@@ -175,7 +175,7 @@ class _AgentLabels:
     dropped: int
 
     @classmethod
-    def read(cls, spans: dict[str, dict]) -> "_AgentLabels":
+    def read(cls, spans: dict[str, dict]) -> "AgentLabels":
         deployment, own, dropped = {}, {}, set()
         for span_id, span in spans.items():
             resource = span.get("resource")
@@ -258,7 +258,7 @@ def _by_span(measurements: list[ReplyMeasurement], turn_ids: set[str]):
 
 
 def _turn_rows(
-    session_id: str, unique: list[dict], metrics: Metrics, labels_by_id: dict, agent_labels: _AgentLabels,
+    session_id: str, unique: list[dict], metrics: Metrics, labels_by_id: dict, agent_labels: AgentLabels,
 ) -> list[TurnRecord]:
     # Older LiveKit versions name the reply span "turn"; the adapter marks it as a reply, as the transcript uses.
     turns = sorted(
@@ -331,7 +331,7 @@ def build_analysis_records(
     unique = adapter.normalize_spans([span.copy() for span in unique_spans(spans)])
     origin, end = trace_bounds(unique)
     by_id = {span_id: span for span in unique if (span_id := _text(span.get("span_id_hex")))}
-    agent_labels = _AgentLabels.read(by_id)
+    agent_labels = AgentLabels.read(by_id)
     span_rows, measurement_rows = [], []
     skipped, dropped = 0, agent_labels.dropped
     labels_by_id = {}

@@ -87,7 +87,7 @@ function audioPlayerMixin() {
                 console.error('Audio loading error:', error);
                 this.audioError = true;
             });
-            this.loadAudio(`/api/sessions/${this.sessionId}/audio`);
+            this.loadAudio(`/api/v1/sessions/${this.sessionId}/audio`);
         },
 
         async loadAudio(url) {
@@ -437,7 +437,7 @@ function audioPlayerMixin() {
             const player = this.getAudioPlayer();
             if (player && !player.isPlaying()) {
                 console.log('Reloading audio waveform (synchronized with spans)');
-                const audioUrl = `/api/sessions/${this.sessionId}/audio?t=${Date.now()}`;
+                const audioUrl = `/api/v1/sessions/${this.sessionId}/audio?t=${Date.now()}`;
                 await this.loadAudio(audioUrl);
             } else if (player) {
                 console.log('Audio is playing, skipping reload');

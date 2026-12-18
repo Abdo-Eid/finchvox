@@ -32,7 +32,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 )
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
 
-from finchvox import duckdb_analysis
+from finchvox import duckdb_analysis, duckdb_capture
 from finchvox.call_catalog import deployment_storage_id
 from finchvox.collector import ingest_routes
 from finchvox.collector.otlp_records import log_record, span_record
@@ -51,6 +51,7 @@ from finchvox.shared_accounts import SharedAccounts
 from tests import test_pipecat_session as saved_pipecat
 from tests.auth_helpers import (
     async_http_client,
+    audio_url,
     client_for,
     http_client,
     livekit_url,
@@ -153,7 +154,7 @@ def upload_report(client, summary, audio=None):
     files = {"report": ("report.json", json.dumps(summary), "application/json")}
     if audio is not None:
         files["audio"] = ("call.wav", audio, "audio/wav")
-    return client.post("/ingest/livekit/session-report", files=files, headers=client.upload)
+    return client.post("/ingest/v1/livekit/session-report", files=files, headers=client.upload)
 
 
 def put_recording(client, audio, trace_id=None, filename="call.wav"):
@@ -194,7 +195,7 @@ def wait_for_report(client, session_id=SESSION_ID, *, start=None):
 def wait_for_audio(client, session_id=SESSION_ID):
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
-        response = client.get(f"/api/sessions/{session_id}/audio")
+        response = client.get(f"/api/v1/sessions/{session_id}/audio")
         if response.status_code == 200:
             return response.content
         time.sleep(0.02)
@@ -240,7 +241,7 @@ def evidence(client, session_id=None):
     )
     assert detail.status_code == 200, detail.text
     result["turn"] = detail.json()["turn"]
-    audio = client.get(f"{session}/audio", headers={"Range": "bytes=0-63"})
+    audio = client.get(audio_url(session), headers={"Range": "bytes=0-63"})
     assert audio.status_code == 206
     result["range"] = audio.content
     return result
@@ -278,12 +279,12 @@ def test_early_python_audio_stays_private_until_its_trace_is_published(tmp_path)
     with client_for(UnifiedServer(data_dir=tmp_path)) as client:
         assert upload_report(client, report(), audio).status_code == 202
         assert client.get(f"{SESSION}/trace").status_code == 404
-        assert client.get(f"{SESSION}/audio").status_code == 404
+        assert client.get(audio_url(SESSION)).status_code == 404
         assert not client.get(f"{SESSION}/audio/status").json()["finalized"]
 
     # The queued upload survives a restart and attaches once the trace arrives.
     with client_for(UnifiedServer(data_dir=tmp_path)) as client:
-        assert client.get(f"{SESSION}/audio").status_code == 404
+        assert client.get(audio_url(SESSION)).status_code == 404
         send(client, "traces", traces())
         assert wait_for_audio(client) == audio
         assert client.get(f"{SESSION}/trace").json()["audio_start_time_unix_nano"] == 1796893200500000000
@@ -345,7 +346,7 @@ def test_duckdb_replays_the_same_call_after_retry_and_restart(tmp_path):
         send(client, "traces", traces())
         send(client, "logs", logs())
         wait_for_call(client)
-        assert client.get(f"{SESSION}/audio").content == audio
+        assert client.get(audio_url(SESSION)).content == audio
         expected = evidence(client)
 
     assert not (candidate / "sessions").exists()
@@ -355,13 +356,13 @@ def test_duckdb_replays_the_same_call_after_retry_and_restart(tmp_path):
         send(client, "logs", logs())
         wait_for_call(client)
         assert evidence(client) == expected
-        assert client.get(f"{SESSION}/audio").content == audio
+        assert client.get(audio_url(SESSION)).content == audio
         assert expected["logs"]["total_count"] == 2
         assert expected["trace"]["audio_start_time_unix_nano"] == 1796893200500000000
         assert expected["spans"][1][1]["trace_url"] == f"/sessions/{SESSION_ID}#trace?span={TURN.hex()}"
 
         assert client.delete(SESSION).status_code == 204
-        assert client.get(f"{SESSION}/audio").status_code == 404
+        assert client.get(audio_url(SESSION)).status_code == 404
         assert client.get(f"{SESSION}/trace").status_code == 404
         assert analysis(client, "spans").json()["total_count"] == 0
         assert upload_recording(client, audio).status_code == 400
@@ -463,21 +464,21 @@ def test_duckdb_http_capture_survives_process_kills_and_isolated_restore(tmp_pat
         wait_for_call(client)
         expected = evidence(client)
         assert expected["logs"]["total_count"] == 2
-        assert client.get(f"{SESSION}/audio").content == recording()
+        assert client.get(audio_url(SESSION)).content == recording()
         send(client, "traces", traces())
         send(client, "logs", logs())
         assert evidence(client) == expected
 
-    with duckdb.connect(source / "evidence.duckdb") as connection:
+    with duckdb.connect(source / "finchvox.duckdb") as connection:
         connection.execute("CHECKPOINT")
     restored = tmp_path / "restored"
     shutil.copytree(source / "recordings", restored / "recordings")
-    shutil.copyfile(source / "evidence.duckdb", restored / "evidence.duckdb")
+    shutil.copyfile(source / "finchvox.duckdb", restored / "finchvox.duckdb")
     shutil.copyfile(source / "recording-store.json", restored / "recording-store.json")
     source.rename(tmp_path / "capture-offline")
     with client_for(UnifiedServer(data_dir=restored)) as client:
         assert evidence(client) == expected
-        assert client.get(f"{SESSION}/audio").content == recording()
+        assert client.get(audio_url(SESSION)).content == recording()
 
 
 def _run_shutdown_probe(data_dir, pipe, blocked):
@@ -555,14 +556,14 @@ def test_cli_shutdown_deadline_preserves_interrupted_recording_cleanup(tmp_path,
 
 @pytest.mark.parametrize("has_journal", [False, True])
 def test_start_rejects_a_recording_without_a_write_journal_entry(tmp_path, has_journal):
-    database = tmp_path / "evidence.duckdb"
+    database = tmp_path / "finchvox.duckdb"
     with duckdb.connect(database) as connection:
         connection.execute("CREATE TABLE recording_refs (trace_id VARCHAR, artifact VARCHAR, playback_start BIGINT)")
         connection.execute("INSERT INTO recording_refs VALUES ('saved-call', 'original.wav', 42)")
         if has_journal:
             connection.execute("ALTER TABLE recording_refs ADD COLUMN size_bytes BIGINT")
             connection.execute("CREATE TABLE recording_writes (trace_id VARCHAR, artifact VARCHAR, uncertain BOOLEAN)")
-    with pytest.raises(RecordingStoreMismatch, match="Start with a clean data directory"):
+    with pytest.raises(RecordingStoreMismatch, match="start with a clean data directory"):
         UnifiedServer(data_dir=tmp_path)
     assert not (tmp_path / "recording-store.json").exists()
     with duckdb.connect(database) as connection:
@@ -570,18 +571,18 @@ def test_start_rejects_a_recording_without_a_write_journal_entry(tmp_path, has_j
 
 
 def test_start_rejects_an_unversioned_analysis_schema(tmp_path):
-    with duckdb.connect(tmp_path / "evidence.duckdb") as connection:
+    with duckdb.connect(tmp_path / "finchvox.duckdb") as connection:
         connection.execute("CREATE TABLE sessions (session_id VARCHAR PRIMARY KEY, start_time BIGINT)")
-    with pytest.raises(RecordingStoreMismatch, match="Start with a clean data directory"):
+    with pytest.raises(RecordingStoreMismatch, match="start with a clean data directory"):
         UnifiedServer(data_dir=tmp_path)
     assert not (tmp_path / "recording-store.json").exists()
 
 
 def test_start_rejects_evidence_tables_with_missing_columns(tmp_path):
     DuckDBCapture(tmp_path).close()
-    with duckdb.connect(tmp_path / "evidence.duckdb") as connection:
+    with duckdb.connect(tmp_path / "finchvox.duckdb") as connection:
         connection.execute("ALTER TABLE recording_refs DROP COLUMN size_bytes")
-    with pytest.raises(RecordingStoreMismatch, match="Start with a clean data directory"):
+    with pytest.raises(RecordingStoreMismatch, match="layout that doesn't match"):
         UnifiedServer(data_dir=tmp_path)
 
 
@@ -593,7 +594,7 @@ def saved_call(data_dir):
 
 
 def analysis_rows(data_dir):
-    with duckdb.connect(data_dir / "evidence.duckdb", read_only=True) as connection:
+    with duckdb.connect(data_dir / "finchvox.duckdb", read_only=True) as connection:
         return {
             table: connection.execute(f"SELECT * FROM analysis.{table} ORDER BY ALL").fetchall()
             for table in ("traces", "turns", "spans")
@@ -604,7 +605,7 @@ def test_a_changed_analysis_layout_is_rebuilt_from_the_saved_call(tmp_path):
     saved_call(tmp_path).close()
     expected = analysis_rows(tmp_path)
     assert expected["turns"]
-    with duckdb.connect(tmp_path / "evidence.duckdb") as connection:
+    with duckdb.connect(tmp_path / "finchvox.duckdb") as connection:
         connection.execute("ALTER TABLE analysis.traces DROP COLUMN duration_ms")
         connection.execute("DELETE FROM analysis.turns")
     DuckDBCapture(tmp_path).close()
@@ -614,7 +615,7 @@ def test_a_changed_analysis_layout_is_rebuilt_from_the_saved_call(tmp_path):
 def test_a_new_analysis_version_rebuilds_rows(tmp_path, monkeypatch):
     saved_call(tmp_path).close()
     expected = analysis_rows(tmp_path)
-    with duckdb.connect(tmp_path / "evidence.duckdb") as connection:
+    with duckdb.connect(tmp_path / "finchvox.duckdb") as connection:
         connection.execute("DELETE FROM analysis.turns")
     DuckDBCapture(tmp_path).close()
     assert analysis_rows(tmp_path)["turns"] == []  # Same version and layout: nothing to rebuild.
@@ -622,7 +623,7 @@ def test_a_new_analysis_version_rebuilds_rows(tmp_path, monkeypatch):
     monkeypatch.setattr(duckdb_analysis, "ANALYSIS_VERSION", duckdb_analysis.ANALYSIS_VERSION + 1)
     DuckDBCapture(tmp_path).close()
     assert analysis_rows(tmp_path) == expected
-    with duckdb.connect(tmp_path / "evidence.duckdb", read_only=True) as connection:
+    with duckdb.connect(tmp_path / "finchvox.duckdb", read_only=True) as connection:
         assert connection.execute("SELECT analysis_version FROM analysis.index_state").fetchone() == (
             duckdb_analysis.ANALYSIS_VERSION,
         )
@@ -641,7 +642,7 @@ def test_an_interrupted_rebuild_keeps_the_previous_tables(tmp_path, monkeypatch)
         with pytest.raises(RuntimeError, match="stopped during the rebuild"):
             DuckDBCapture(tmp_path)
     assert analysis_rows(tmp_path) == before
-    with duckdb.connect(tmp_path / "evidence.duckdb", read_only=True) as connection:
+    with duckdb.connect(tmp_path / "finchvox.duckdb", read_only=True) as connection:
         assert connection.execute("SELECT analysis_version FROM analysis.index_state").fetchone() == (
             duckdb_analysis.ANALYSIS_VERSION - 1,
         )
@@ -655,11 +656,11 @@ def test_a_folder_from_0_0_19_is_sent_to_0_0_20_without_changes(tmp_path):
     accounts.redeem("setup", accounts.setup_code(), "owner", "a long synthetic password")
     capture.close()
     # 0.0.19 stamped its evidence tables as version 2.
-    with duckdb.connect(tmp_path / "evidence.duckdb") as connection:
+    with duckdb.connect(tmp_path / "finchvox.duckdb") as connection:
         connection.execute("UPDATE finchvox_schema SET version = 2")
 
     def contents():
-        with duckdb.connect(tmp_path / "evidence.duckdb", read_only=True) as connection:
+        with duckdb.connect(tmp_path / "finchvox.duckdb", read_only=True) as connection:
             return [connection.execute(query).fetchall() for query in (
                 "SELECT * FROM finchvox_schema", "SELECT * FROM shared.accounts",
                 "SELECT trace_id FROM call_traces ORDER BY trace_id", "SELECT * FROM analysis.index_state",
@@ -672,9 +673,66 @@ def test_a_folder_from_0_0_19_is_sent_to_0_0_20_without_changes(tmp_path):
     assert before[2]
 
 
+def test_a_0_0_20_database_file_is_renamed_once_and_opened_in_place_offline(tmp_path):
+    saved_call(tmp_path).close()
+    before = analysis_rows(tmp_path)
+    (tmp_path / "finchvox.duckdb").rename(tmp_path / "evidence.duckdb")
+    # The offline CLI only reads: it opens the old name and renames nothing.
+    DuckDBCapture(tmp_path, existing_only=True).close()
+    assert (tmp_path / "evidence.duckdb").is_file() and not (tmp_path / "finchvox.duckdb").exists()
+    # A server start renames it, and the saved calls are still there.
+    DuckDBCapture(tmp_path).close()
+    assert not (tmp_path / "evidence.duckdb").exists()
+    assert analysis_rows(tmp_path) == before
+    # Two databases are refused rather than guessed between.
+    shutil.copyfile(tmp_path / "finchvox.duckdb", tmp_path / "evidence.duckdb")
+    with pytest.raises(RecordingStoreMismatch, match="Both"):
+        DuckDBCapture(tmp_path)
+
+
+def test_a_later_evidence_version_upgrades_saved_calls_in_place(tmp_path, monkeypatch):
+    saved_call(tmp_path).close()
+    before = analysis_rows(tmp_path)
+    # A future build adds a column: its creation code and its one migration agree.
+    added = "ALTER TABLE raw_logs ADD COLUMN note VARCHAR"
+    create = duckdb_capture._create_evidence_tables
+
+    def create_next(db):
+        create(db)
+        db.execute(added)
+
+    monkeypatch.setattr(duckdb_capture, "_create_evidence_tables", create_next)
+    monkeypatch.setattr(duckdb_capture, "SCHEMA_VERSION", duckdb_capture.SCHEMA_VERSION + 1)
+    monkeypatch.setattr(duckdb_capture, "_MIGRATIONS", {duckdb_capture.SCHEMA_VERSION - 1: (added,)})
+    DuckDBCapture(tmp_path).close()
+    with duckdb.connect(tmp_path / "finchvox.duckdb", read_only=True) as connection:
+        assert connection.execute("SELECT version FROM finchvox_schema").fetchone() == (duckdb_capture.SCHEMA_VERSION,)
+        assert "note" in [row[0] for row in connection.execute("DESCRIBE raw_logs").fetchall()]
+    assert analysis_rows(tmp_path) == before  # The saved calls are still there.
+    DuckDBCapture(tmp_path).close()  # Opening again changes nothing.
+
+
+def test_an_evidence_version_without_a_migration_or_from_a_newer_build_is_refused(tmp_path, monkeypatch):
+    saved_call(tmp_path).close()
+    monkeypatch.setattr(duckdb_capture, "SCHEMA_VERSION", duckdb_capture.SCHEMA_VERSION + 1)
+    with pytest.raises(RecordingStoreMismatch, match="cannot upgrade"):
+        DuckDBCapture(tmp_path)
+    monkeypatch.setattr(duckdb_capture, "SCHEMA_VERSION", duckdb_capture.SCHEMA_VERSION - 2)
+    with pytest.raises(RecordingStoreMismatch, match="newer Finchvox"):
+        DuckDBCapture(tmp_path)
+
+
+def test_a_changed_layout_without_a_migration_is_refused(tmp_path):
+    saved_call(tmp_path).close()
+    with duckdb.connect(tmp_path / "finchvox.duckdb") as connection:
+        connection.execute("ALTER TABLE raw_logs ADD COLUMN unexpected VARCHAR")
+    with pytest.raises(RecordingStoreMismatch, match="layout that doesn't match"):
+        DuckDBCapture(tmp_path)
+
+
 def test_offline_capture_does_not_create_a_store_at_a_mistyped_path(tmp_path):
     missing = tmp_path / "typo"
-    with pytest.raises(FileNotFoundError, match="evidence.duckdb"):
+    with pytest.raises(FileNotFoundError, match="finchvox.duckdb"):
         DuckDBCapture(missing, existing_only=True)
     assert not missing.exists()
 
@@ -703,7 +761,7 @@ def test_the_same_call_replays_from_s3_storage(tmp_path, store_factory):
         wait_for_call(client)
         expected = evidence(client)
         assert len(store.list(f"{namespace(TRACE.hex())}/")) == 1
-        assert client.get(f"{SESSION}/audio").content == recording()
+        assert client.get(audio_url(SESSION)).content == recording()
         archive = client.get(f"{SESSION}/download")
         assert archive.status_code == 200
         with ZipFile(io.BytesIO(archive.content)) as zipped:
@@ -712,7 +770,7 @@ def test_the_same_call_replays_from_s3_storage(tmp_path, store_factory):
     with client_for(UnifiedServer(data_dir=tmp_path / "import", store=store_factory("import"))) as client:
         imported = client.post("/api/sessions/upload", files={"file": ("session.zip", archive.content)})
         assert imported.status_code == 200, imported.text
-        assert client.get(f"{SESSION}/audio").content == recording()
+        assert client.get(audio_url(SESSION)).content == recording()
 
     with client_for(UnifiedServer(data_dir=data_dir, store=store)) as client:
         assert evidence(client) == expected
@@ -720,7 +778,7 @@ def test_the_same_call_replays_from_s3_storage(tmp_path, store_factory):
     with client_for(UnifiedServer(data_dir=data_dir, store=store)) as client:
         assert client.delete(SESSION).status_code == 204
         assert client.get(f"{SESSION}/trace").status_code == 404
-        assert client.get(f"{SESSION}/audio").status_code == 404
+        assert client.get(audio_url(SESSION)).status_code == 404
 
     with client_for(UnifiedServer(data_dir=data_dir, store=store)) as client:
         assert client.get(f"{SESSION}/trace").status_code == 404
@@ -738,12 +796,12 @@ def test_s3_recording_publication_survives_process_kill(tmp_path, stage, store_f
     assert len(store.list(prefix)) == (0 if stage == "journaled" else 1)
     with client_for(UnifiedServer(data_dir=data_dir, store=store)) as client:
         if stage == "published":
-            assert client.get(f"{SESSION}/audio").content == recording()
+            assert client.get(audio_url(SESSION)).content == recording()
         else:
-            assert client.get(f"{SESSION}/audio").status_code == 404
+            assert client.get(audio_url(SESSION)).status_code == 404
             assert store.list(prefix) == []
         assert put_recording(client, recording()).status_code == 204
-        assert client.get(f"{SESSION}/audio").content == recording()
+        assert client.get(audio_url(SESSION)).content == recording()
         assert len(store.list(prefix)) == 1
 
 
@@ -775,7 +833,7 @@ def test_delete_wins_over_a_replacement_in_flight(tmp_path, store_factory, monke
             assert replacing.wait(10)
             removal = pool.submit(client.delete, SESSION)
             assert hidden.wait(10)
-            assert client.get(f"{SESSION}/audio").status_code == 404
+            assert client.get(audio_url(SESSION)).status_code == 404
             assert removal.result(timeout=2).status_code == 202
         finally:
             proceed.set()
@@ -836,7 +894,7 @@ def test_old_upload_cannot_replace_evidence_imported_from_zip(tmp_path, store_fa
         assert len(store.list(f"{namespace(TRACE.hex())}/")) == 1
         send_old()
         assert len(store.list(f"{namespace(TRACE.hex())}/")) == 1
-        assert client.get(f"{SESSION}/audio").content == replacement
+        assert client.get(audio_url(SESSION)).content == replacement
         if upload_kind != "explicit":
             assert analysis(client, "turns", filters=TIMED).json()["rows"][0]["reply_latency_ms"] == 3500
 
@@ -856,12 +914,12 @@ def test_case_distinct_zip_traces_have_separate_recordings(tmp_path, store_facto
                 archive.writestr(f"{alias}/audio.wav", audio)
             response = client.post("/api/sessions/upload", files={"file": ("session.zip", bundle.getvalue())})
             assert response.status_code == 200, response.text
-            assert client.get(f"/api/sessions/{alias}/audio").content == audio
+            assert client.get(f"/api/v1/sessions/{alias}/audio").content == audio
 
         keys = [item["path"].casefold() for item in server.capture.store.list() if item["path"].endswith(".wav")]
         assert len(set(keys)) == 2
         assert client.delete("/api/sessions/first").status_code == 204
-        assert client.get("/api/sessions/second/audio").content == audio
+        assert client.get("/api/v1/sessions/second/audio").content == audio
 
 
 @pytest.mark.parametrize("backend", ["s3"])
@@ -888,7 +946,7 @@ def test_late_s3_put_is_reconciled_while_deleted_call_stays_hidden(tmp_path, sto
         store.put(key, path)  # The provider finishes the earlier write after deletion.
         server.capture.reconcile_recordings()
         assert store.list(prefix) == []
-        assert client.get(f"{SESSION}/audio").status_code == 404
+        assert client.get(audio_url(SESSION)).status_code == 404
         assert client.delete(SESSION).status_code == 202
         with server.capture.read() as db:
             assert db.execute("SELECT purged FROM deleted_traces WHERE trace_id = ?", [SESSION_ID]).fetchone() == (False,)
@@ -916,7 +974,7 @@ def test_delete_retries_until_storage_cleanup_succeeds(tmp_path, monkeypatch):
 
             patch.setattr(server.capture.store, "delete", unavailable)
             assert client.delete(SESSION).status_code == 202
-            assert client.get(f"{SESSION}/audio").status_code == 404
+            assert client.get(audio_url(SESSION)).status_code == 404
         assert client.delete(SESSION).status_code == 204
         assert client.delete(SESSION).status_code == 204
         assert not server.capture.store.list(f"{namespace(TRACE.hex())}/")
@@ -956,7 +1014,7 @@ def test_older_s3_database_cannot_open_live_prefix(tmp_path, store_factory):
         server.capture.write_deletion_ledger(ledger)
         with pytest.raises(RecordingStoreMismatch, match="snapshot"):
             DuckDBCapture(backup, store)
-        assert client.get(f"{kept_route}/audio").content == after
+        assert client.get(audio_url(kept_route)).content == after
     restored = DuckDBCapture(backup, isolated_store, isolated_restore=True)
     try:
         wrong = tmp_path / "wrong-deletions.json"
@@ -968,8 +1026,8 @@ def test_older_s3_database_cannot_open_live_prefix(tmp_path, store_factory):
         restored.close()
     with client_for(UnifiedServer(data_dir=backup, store=isolated_store)) as client:
         assert client.get(f"{SESSION}/trace").status_code == 404
-        assert client.get(f"{SESSION}/audio").status_code == 404
-        assert client.get(f"{kept_route}/audio").content == before
+        assert client.get(audio_url(SESSION)).status_code == 404
+        assert client.get(audio_url(kept_route)).content == before
         assert client.get(
             f"/api/v1/sessions/{stored(kept_trace.hex())}/spans/{TURN.hex()}", headers=client.timing,
         ).status_code == 200
@@ -977,7 +1035,7 @@ def test_older_s3_database_cannot_open_live_prefix(tmp_path, store_factory):
         assert put_recording(client, before).status_code == 404
     assert isolated_store.list(f"{namespace(TRACE.hex())}/") == []
     with client_for(UnifiedServer(data_dir=live_dir, store=store)) as client:
-        assert client.get(f"{kept_route}/audio").content == after
+        assert client.get(audio_url(kept_route)).content == after
 
 
 def test_failed_commit_cleanup_can_race_a_retry_without_removing_published_bytes(tmp_path, monkeypatch):
@@ -1060,12 +1118,12 @@ def test_restore_before_deletion_applies_later_ledger_before_serving(tmp_path):
 
     restored = tmp_path / "restored"
     shutil.copytree(source / "recordings", restored / "recordings")
-    shutil.copyfile(source / "evidence.duckdb", restored / "evidence.duckdb")
+    shutil.copyfile(source / "finchvox.duckdb", restored / "finchvox.duckdb")
     shutil.copyfile(source / "recording-store.json", restored / "recording-store.json")
     _kill_at(source, "hidden")
     assert list((source / "recordings" / namespace(TRACE.hex())).iterdir())
     with client_for(UnifiedServer(data_dir=source)) as client:
-        assert client.get(f"{SESSION}/audio").status_code == 404
+        assert client.get(audio_url(SESSION)).status_code == 404
         assert not (source / "recordings" / namespace(TRACE.hex())).exists()
 
     ledger = tmp_path / "later-deletions.json"
@@ -1085,8 +1143,8 @@ def test_restore_before_deletion_applies_later_ledger_before_serving(tmp_path):
         for removed in (TRACE, related_id):
             assert client.get(f"/api/sessions/{stored(removed.hex())}/trace").status_code == 404
             assert not (restored / "recordings" / namespace(removed.hex())).exists()
-        assert client.get(f"{SESSION}/audio").status_code == 404
-        assert client.get(f"/api/sessions/{stored(other_trace.hex())}/audio").content == recording()
+        assert client.get(audio_url(SESSION)).status_code == 404
+        assert client.get(f"/api/v1/sessions/{stored(other_trace.hex())}/audio").content == recording()
         rows = analysis(client, "spans").json()["rows"]
         assert len(rows) == 3
         assert all(row["session_id"] == stored(other_trace.hex()) for row in rows)
@@ -1117,18 +1175,18 @@ def test_recording_replacement_preserves_previous_bytes_and_timing_until_commit(
         with monkeypatch.context() as patch:
             patch.setattr(server.capture.store, "put", fail_copy)
             assert put_recording(client, new_audio).status_code == 500
-        assert client.get(f"{SESSION}/audio").content == old_audio
+        assert client.get(audio_url(SESSION)).content == old_audio
         assert client.get(f"{SESSION}/trace").json()["audio_start_time_unix_nano"] == 1796893200500000000
         assert put_recording(client, new_audio).status_code == 204
         assert put_recording(client, old_audio).status_code == 204
-        assert client.get(f"{SESSION}/audio").content == new_audio
+        assert client.get(audio_url(SESSION)).content == new_audio
         assert client.get(f"{SESSION}/trace").json()["audio_start_time_unix_nano"] == replacement_start
 
     recordings = tmp_path / "recordings" / namespace(TRACE.hex())
     assert len(list(recordings.iterdir())) == 2
     with client_for(UnifiedServer(data_dir=tmp_path)) as client:
         assert [path.read_bytes() for path in recordings.iterdir()] == [new_audio]
-        assert client.get(f"{SESSION}/audio").content == new_audio
+        assert client.get(audio_url(SESSION)).content == new_audio
 
 
 def test_slow_audio_uses_the_report_start_at_journaling(tmp_path, monkeypatch):
@@ -1205,10 +1263,10 @@ def test_session_zips_round_trip_on_a_fresh_server(tmp_path):
             response = client.post("/api/sessions/upload", files={"file": ("session.zip", sources[session_id])})
             assert response.status_code == 200, response.text
         expected = evidence(client, alias)
-        pipecat_audio = client.get(f"{pipecat_view}/audio").content
+        pipecat_audio = client.get(audio_url(pipecat_view)).content
         pipecat_expected = {kind: client.get(f"{pipecat_view}/{kind}").json()
                             for kind in ("conversation", "logs", "trace")}
-        assert client.get(f"{backup_view}/audio").content == recording()
+        assert client.get(audio_url(backup_view)).content == recording()
         assert client.get(f"{backup_view}/environment").json() == {"sdk": "synthetic"}
         assert f"/sessions/{alias}#trace?span={TURN.hex()}" in json.dumps(expected["spans"])
         downloads = {path: client.get(f"{path}/download").content for path in (backup_view, pipecat_view)}
@@ -1219,7 +1277,7 @@ def test_session_zips_round_trip_on_a_fresh_server(tmp_path):
             assert response.status_code == 200, response.text
             assert response.json()["session_id"] == path.split("/")[-1]
         assert evidence(client, alias) == expected
-        assert client.get(f"{pipecat_view}/audio").content == pipecat_audio
+        assert client.get(audio_url(pipecat_view)).content == pipecat_audio
         for kind, content in pipecat_expected.items():
             assert client.get(f"{pipecat_view}/{kind}").json() == content
         assert client.delete(backup_view).status_code == 204
@@ -1416,7 +1474,7 @@ async def test_python_otlp_and_redirected_uploads_use_the_same_catalog_and_repla
             assert environment.status_code == 204
             assert (await client.get(f"{SESSION}/environment")).json() == {"runtime": "test"}
             async with asyncio.timeout(8):
-                while (await client.get(f"{SESSION}/audio")).status_code == 404:
+                while (await client.get(audio_url(SESSION))).status_code == 404:
                     await asyncio.sleep(0.02)
 
             def read_evidence():
@@ -1451,25 +1509,25 @@ async def test_python_otlp_and_redirected_uploads_use_the_same_catalog_and_repla
             })
             assert response.status_code == 202
             other = f"/api/sessions/{stored(other_trace.hex())}"
-            assert (await client.get(f"{other}/audio")).status_code == 404
+            assert (await client.get(audio_url(other))).status_code == 404
             for span in request.resource_spans[0].scope_spans[0].spans:
                 span.trace_id = other_trace
                 if span.name == "agent_session":
                     span.attributes[0].value.string_value = other_job
             await export(client, "traces", request.SerializeToString(), ExportTraceServiceResponse)
             async with asyncio.timeout(8):
-                while (attached := await client.get(f"{other}/audio")).status_code == 404:
+                while (attached := await client.get(audio_url(other))).status_code == 404:
                     await asyncio.sleep(0.02)
             assert attached.content == other_audio
             assert (await client.get(f"{other}/logs")).json()["total_count"] == 1
-            assert (await client.get(f"{SESSION}/audio")).content == recording()
+            assert (await client.get(audio_url(SESSION))).content == recording()
             assert (await client.delete(SESSION)).status_code == 204
             # A deleted call's job is retired, so its report is refused rather than queued.
-            retired = await client.post("/ingest/livekit/session-report", files={
+            retired = await client.post("/ingest/v1/livekit/session-report", files={
                 "report": ("report.json", json.dumps(report()), "application/json"),
             })
             assert retired.status_code == 400
-            assert (await client.get(f"{other}/audio")).content == other_audio
+            assert (await client.get(audio_url(other))).content == other_audio
 
             # Use Finchvox's real Python SDK configuration and exporters in an isolated process.
             sdk = await asyncio.to_thread(
@@ -1499,7 +1557,7 @@ print(trace_id)
             assert sdk.returncode == 0, sdk.stderr
             sdk_session = f"/api/sessions/{stored(sdk.stdout.strip().splitlines()[-1])}"
             async with asyncio.timeout(8):
-                while (sdk_audio := await client.get(f"{sdk_session}/audio")).status_code == 404:
+                while (sdk_audio := await client.get(audio_url(sdk_session))).status_code == 404:
                     await asyncio.sleep(0.02)
             assert sdk_audio.content == recording()
             assert "Python SDK log" in (await client.get(f"{sdk_session}/logs")).text
@@ -1523,7 +1581,7 @@ async def test_duckdb_accepts_the_installed_livekit_sdks_redirected_uploads(tmp_
             [session] = (await client.get("/api/sessions")).json()["sessions"]
             path = f"/api/sessions/{session['session_id']}"
             async with asyncio.timeout(8):
-                while (audio := await client.get(f"{path}/audio")).status_code == 404:
+                while (audio := await client.get(audio_url(path))).status_code == 404:
                     await asyncio.sleep(0.02)
             assert audio.content == recording()
             assert "مرحبا" in (await client.get(f"{path}/conversation")).text

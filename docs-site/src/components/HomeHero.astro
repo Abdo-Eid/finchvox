@@ -27,15 +27,49 @@ const screenshots = [
     alt: 'The trace timeline focused on a booking tool timeout with its details open.',
   },
 ];
+const jobs = [
+  {
+    title: 'Replay one call',
+    description: 'Hear the call and see every step behind each reply.',
+    example: 'Why did the agent wait four seconds here?',
+    href: `${base}start/replay/`,
+  },
+  {
+    title: 'Ask across calls',
+    description: 'Compare releases, models and tools with numbers you can open.',
+    example: 'p95 reply time per release, with how many calls it covers',
+    href: `${base}guides/ask-across-calls/`,
+  },
+  {
+    title: 'Let an assistant investigate',
+    description: 'Claude Code, OpenCode or ChatGPT desktop read your calls through MCP.',
+    example: 'Find a slow reply from the last hour and link me to the call.',
+    href: `${base}guides/connect-an-assistant/`,
+  },
+];
 ---
 
 <section class="home-hero">
   <div class="intro">
     <p class="eyebrow"><Image src={bird} width={32} alt="" /> FINCHVOX / DOCUMENTATION</p>
     <h1 id="_top">Debug voice agents</h1>
-    <p class="lede">Replay a LiveKit session with audio, transcripts, traces, and logs on one timeline. See what happened without leaving your machine.</p>
-    <LinkButton href={`${base}start/overview/`} icon="right-arrow">Start here</LinkButton>
+    <p class="lede">Open-source observability for LiveKit voice agents. Replay any call, ask questions across all of them, and let your coding assistant investigate what went wrong, on your own machine.</p>
+    <div class="actions">
+      <LinkButton href={`${base}start/overview/`} icon="right-arrow">Start here</LinkButton>
+      <LinkButton href="https://github.com/Abdo-Eid/finchvox" variant="secondary" icon="github" iconPlacement="start">GitHub</LinkButton>
+    </div>
   </div>
+  <ul class="job-cards" aria-label="What Finchvox does">
+    {jobs.map(({ title, description, example, href }) => (
+      <li>
+        <a class="job-card" href={href}>
+          <span>{title}</span>
+          <p>{description}</p>
+          <q>{example}</q>
+        </a>
+      </li>
+    ))}
+  </ul>
   <ul class="screenshot-gallery" aria-label="Finchvox screenshots from synthetic calls">
     {screenshots.map(({ title, description, image, alt }) => (
       <li>
@@ -88,21 +122,30 @@ const screenshots = [
   }
 
   .lede {
-    max-width: 50ch;
+    max-width: 56ch;
     margin: 1.35rem auto 0;
+    text-wrap: balance;
     color: var(--sl-color-gray-2);
     font-size: clamp(1rem, 2vw, 1.2rem);
     line-height: 1.6;
   }
 
-  .intro :global(.sl-link-button) {
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.75rem;
     margin-top: 1.6rem;
+  }
+
+  .intro :global(.sl-link-button) {
     border-radius: 0.55rem;
     padding: 0.6rem 1rem;
     font-size: 0.9rem;
     font-weight: 650;
   }
 
+  .job-cards,
   .screenshot-gallery {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
@@ -112,6 +155,7 @@ const screenshots = [
     list-style: none;
   }
 
+  .job-card,
   .screenshot-card {
     display: block;
     height: 100%;
@@ -123,8 +167,26 @@ const screenshots = [
     text-decoration: none;
   }
 
+  .job-card { padding: 1rem 1.1rem 1.1rem; }
+
+  .job-card span { font-weight: 650; }
+
+  .job-card p {
+    margin: 0.3rem 0 0.75rem;
+    color: var(--sl-color-gray-3);
+    font-size: 0.9rem;
+  }
+
+  .job-card q {
+    display: block;
+    color: var(--sl-color-accent-high);
+    font: 0.8rem / 1.5 var(--sl-font-mono);
+  }
+
+  .job-card:hover,
   .screenshot-card:hover { border-color: var(--sl-color-accent); }
 
+  .job-card:focus-visible,
   .screenshot-card:focus-visible {
     outline: 2px solid var(--sl-color-accent);
     outline-offset: 3px;
@@ -150,6 +212,7 @@ const screenshots = [
   }
 
   @media (min-width: 52rem) {
+    .job-cards,
     .screenshot-gallery { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   }
 </style>

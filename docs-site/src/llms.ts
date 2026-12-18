@@ -5,7 +5,9 @@ import { base, site } from 'astro:config/server';
 // base, so moving the site only changes the Astro config.
 const index = `# Finchvox
 
-> Finchvox is a local session replay tool for LiveKit voice agents. It shows audio, transcripts, traces, logs, tool calls, and latency on one timeline.
+> Finchvox is open-source observability for LiveKit voice agents. Replay any call, ask questions across all of them, and let your coding assistant investigate what went wrong over MCP. It runs on your own machine.
+
+Install it with \`docker run -d --name finchvox -p 127.0.0.1:3000:3000 -v finchvox-data:/data ghcr.io/abdo-eid/finchvox:main\`. There is nothing to build from source.
 
 These links point to the public documentation. The dashboard, collector, and session API run on your machine by default. This site does not provide access to your local instance or saved calls.
 
@@ -15,6 +17,16 @@ These links point to the public documentation. The dashboard, collector, and ses
 - [Install Finchvox](start/install/): Start the local dashboard with Docker or install it from Git with uv.
 - [Connect a LiveKit agent](start/connect/): Redirect SDK observability uploads to your local collector.
 - [Replay your first call](start/replay/): Walk through a synthetic session before replaying your own call.
+
+## Ask across calls
+
+- [Ask questions across calls](guides/ask-across-calls/): Compare releases, find and cite slow replies or failed tools, count tokens by model, and analyse calls in a Python notebook.
+- [Read one call](guides/read-a-call/): Read a call's setup, transcript and exchanges, and cut a turn from its recording.
+- [Label and measure calls](guides/label-and-measure/): Name releases, label prompt versions or variants, and record facts such as confirmed bookings.
+
+## Connect an assistant
+
+- [Connect an assistant](guides/connect-an-assistant/): Give Claude Code, OpenCode, ChatGPT desktop or a script a key to read saved calls through \`/mcp\` or the API.
 
 ## Setup & troubleshooting
 
@@ -29,7 +41,7 @@ These links point to the public documentation. The dashboard, collector, and ses
 
 ## Reference
 
-- [Analysis API and CLI](reference/analysis/): Find and cite slow replies or tool errors, and query a local Finchvox instance from a script.
+- [Analysis API reference](reference/analysis/): Every stable \`/api/v1\` route and the access it needs, how to read an answer, the limits, and CLI sign-in.
 - [LiveKit capture and uploads](reference/livekit-capture/): See what the collector receives and how recordings and reports attach to calls.
 - [Server and UI settings](reference/settings/): Look up ports, storage, upload limits, and display options.
 - [Data and privacy](reference/data-and-privacy/): Understand what is stored locally and what may go to LiveKit Cloud.

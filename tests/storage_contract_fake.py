@@ -12,11 +12,10 @@ from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 from uuid import uuid4
 
-from finchvox.analysis_query import _span_trace_url
 from finchvox.analysis_records import AnalysisRecords, build_analysis_records
 from finchvox.analysis_types import QueryRequest, format_timestamp, parse_timestamp
 from finchvox.call_catalog import CallMatchConflict, TraceKey
-from finchvox.trace_fields import timestamp_nano
+from finchvox.trace_fields import span_trace_url, timestamp_nano
 from tests.call_catalog_fake import InMemoryCallCatalog
 
 
@@ -470,7 +469,7 @@ class ReadView:
     def span_url(self, span: Span) -> str | None:
         link = self.link(span.trace)
         if link is not None and span.span_id:
-            return _span_trace_url(link.session_id, span.span_id)
+            return span_trace_url(link.session_id, span.span_id)
         return None
 
     def _page[T](self, rows: list[T], total: int, limit: int, shape: str, cursor: str | None) -> Page[T]:

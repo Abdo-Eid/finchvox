@@ -18,7 +18,7 @@ finchvox config show --config finchvox.yaml
 finchvox start --config finchvox.yaml
 ```
 
-Explicit CLI flags override environment variables, which override YAML and then built-in defaults. The retained flags are `--host`, `--port`, `--data-dir`, and `--max-upload-mb`. There is no gRPC port: Finchvox removed it, and `server.grpc_port` is now a configuration error. Use `FINCHVOX_` and double underscores between sections and field names in environment variables: for example, `FINCHVOX_SERVER__HTTP_PORT=8181` or `FINCHVOX_RECORDING_STORE__S3__ALLOW_HTTP=false`. Both inspection commands accept the same overrides as `start`.
+Explicit CLI flags override environment variables, which override YAML and then built-in defaults. The flags are `--host`, `--port`, `--data-dir`, and `--max-import-mb`. Use `FINCHVOX_` and double underscores between sections and field names in environment variables: for example, `FINCHVOX_SERVER__HTTP_PORT=8181` or `FINCHVOX_RECORDING_STORE__S3__ALLOW_HTTP=false`. Both inspection commands accept the same overrides as `start`.
 
 Relative `data_dir` paths in YAML are relative to the YAML file. Relative paths supplied by a flag or environment variable are relative to the working directory. `~` expands to your home directory. Use `true` and `false` for booleans and unquoted integers for numeric settings. Unknown fields and duplicate YAML keys are errors.
 
@@ -34,12 +34,11 @@ This example lists all settings and their defaults. The ranges in comments are i
 version: 1                          # optional; only version 1 is supported
 server:
   host: 127.0.0.1                   # bind address; anything else requires access.origin
-  http_port: 3000                   # 1–65535; UI, timing API and uploads (/ingest)
+  http_port: 3000                   # 1–65535; UI, API and uploads (/ingest)
   data_dir: ~/.finchvox             # DuckDB, local recordings, and upload staging
   shutdown_grace_seconds: 5        # 1–300; CLI process shutdown deadline after a stop signal
   log_file: true                   # short-term debugging log in <data_dir>/logs (3 MB, 24 hours)
-collector:
-  max_upload_mb: 1024              # 1–4096 MiB; UI ZIP request limit
+  max_import_mb: 1024              # 1–4096 MiB; largest session ZIP the Sessions page imports
 recording_store:
   backend: local                   # local or s3
   stream_min_chunk_kib: 64         # 1–1024; obstore stream buffering threshold
@@ -142,7 +141,7 @@ The settings are used only while no account exists. Once one does, they change n
 
 ### Let a deployment send calls
 
-Every upload goes to the one listener under `/ingest` and needs an upload credential for the deployment that sends it, such as `worker-a`. The pages call this credential the agent's **upload key**. As an operator, open **Settings → Team**, type the name under **Add an agent**, and choose **Create key**. Finchvox shows copy-ready settings once. With Finchvox stopped, `finchvox accounts issue-uploader worker-a --config finchvox.yaml` prints the same text. The key lasts one year. Each listed agent has **New key** and **Stop accepting calls** buttons; both ask for confirmation and invalidate the old key on later requests. Calls already accepted stay with that deployment. See [Connect a LiveKit agent](../../start/connect/#send-your-first-call) for the three ways to use it.
+Every upload goes to the one listener under `/ingest` and needs an upload credential for the deployment that sends it, such as `worker-a`. The pages call this credential the agent's **upload key**. As an operator, open **Settings → Team**, type the name under **Add an agent**, and choose **Create key**. Finchvox shows copy-ready settings once. With Finchvox stopped, `finchvox accounts issue-uploader worker-a --config finchvox.yaml` prints the same text. The key doesn't expire, because every deployed agent carries it. Each listed agent has **New key** and **Stop accepting calls** buttons; both ask for confirmation and invalidate the old key on later requests. Calls already accepted stay with that deployment. See [Connect a LiveKit agent](../../start/connect/#send-your-first-call) for the three ways to use it.
 
 The deployment always comes from the credential, never from the request. Two deployments that send the same trace or job IDs stay separate calls.
 
@@ -152,25 +151,14 @@ Finchvox checks the caller before it routes a request or reads an upload body. A
 
 | Caller | Routes |
 | --- | --- |
-| Browser account | `GET /api/sessions`, the replay pages and their read routes, `GET` or `HEAD` for recording audio, and `GET /openapi.json`. |
-| Content key (an account's, for an agent) | The browser account's `GET` and `HEAD` routes under `/api/`: the sessions list, each call's read routes, recording audio, and the download. Also the four [analysis operations](../analysis/#operations). Not the replay pages, operator routes or any write. |
-| Timing credential | The four [analysis operations](../analysis/#operations), including the read-only `POST /api/v1/query`. |
-| Upload credential (deployment) | Everything under `/ingest`: `POST /ingest/otlp/v1/{traces,logs,metrics}`, `PUT /ingest/v1/calls/{trace_id}/environment`, `PUT /ingest/v1/calls/{trace_id}/recording`, `PUT /ingest/v1/calls/{trace_id}/recording/parts/{n}`, `POST /ingest/v1/calls/{trace_id}/recording/complete`, `GET /ingest/v1/whoami`, `POST /ingest/livekit/session-report`, and the LiveKit SDK routes under `/ingest/livekit/<token>/observability/`. |
+| Browser account | The replay pages and their read routes under `/api/sessions/`, `GET /openapi.json`, and every [operation in `/api/v1`](../analysis/#operations), with `POST /api/v1/query` only from the same origin. Not `/mcp`, which takes assistant keys only. |
+| Everything key (an account's, for an assistant or script) | Every [operation in `/api/v1`](../analysis/#operations) and all five tools at `/mcp`. The replay page's `GET` reads under `/api/sessions/` also accept it, but they are not a supported surface and can change in any release. Not the replay pages, operator routes or any write. |
+| Numbers only key or CLI sign-in | The [Numbers only operations](../analysis/#operations) in `/api/v1`, including the read-only `POST /api/v1/query` and the call summary without instructions. At `/mcp`, a key gets the catalog, questions, and a call's timings and setup. |
+| Upload credential (deployment) | Everything under `/ingest`: `POST /ingest/otlp/v1/{traces,logs,metrics}`, `PUT /ingest/v1/calls/{trace_id}/environment`, `PUT /ingest/v1/calls/{trace_id}/recording`, `PUT /ingest/v1/calls/{trace_id}/recording/parts/{n}`, `POST /ingest/v1/calls/{trace_id}/recording/complete`, `GET /ingest/v1/whoami`, `POST /ingest/v1/livekit/session-report`, and the LiveKit SDK routes under `/ingest/livekit/<token>/observability/`. |
 | Operator's browser | Team settings and the server configuration summary, `POST /api/sessions/upload`, and `DELETE /api/sessions/{session_id}`. |
 | No credential | `GET /health`, the sign-in, setup, invite and reset pages, and static files. |
 
-For the routes in detail, see [LiveKit capture and uploads](../livekit-capture/#send-calls-to-finchvox). For staff who need timing from a shell, see [timing access](../analysis/#timing-access).
-
-### Let an AI agent read calls
-
-An AI agent that reviews calls needs what you see in replay: transcripts, logs, the trace and audio. A timing key can't read those. Instead, sign in as the person responsible for the agent, open **Settings → Script and agent access**, and choose **Create content key**. Finchvox shows the key once, with an example:
-
-```sh
-curl -H "Authorization: Bearer <content key>" http://127.0.0.1:3000/api/sessions
-curl -H "Authorization: Bearer <content key>" http://127.0.0.1:3000/api/sessions/<session-id>/conversation
-```
-
-The same key also asks [questions across calls](../analysis/) through the analysis API, so one key covers both finding the slow calls and reading them. The agent sends the key in the `Authorization` header and needs no cookie, form or `Origin` header. It can make the same reads as your replay page, the session download, and the analysis questions, and nothing else. It can't open pages, change or delete anything, create keys, or invite anyone. Inviting stays in the browser on purpose, so an agent can't add an account for itself. The audit log records its reads under your name, marked `(content key)`, for example `"identity": "maya (content key)"`. The key lasts 30 days; creating a new one, **Revoke**, a password reset, or removing the account ends it. Give the agent its own account if you want its reads listed separately from yours.
+For the routes in detail, see [LiveKit capture and uploads](../livekit-capture/#send-calls-to-finchvox). For staff who need numbers from a shell, see [Sign in the CLI or use a script key](../analysis/#sign-in-the-cli-or-use-a-script-key). To create keys for Claude Code, OpenCode, ChatGPT desktop or a script, see [Connect an assistant](../../guides/connect-an-assistant/).
 
 ## Display preferences
 

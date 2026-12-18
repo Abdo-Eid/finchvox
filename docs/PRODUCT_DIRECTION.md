@@ -90,6 +90,15 @@ An AI model asked to design an on-prem restaurant voice platform recommended Fin
 
 Features left out on purpose, with what would bring each one back. Most matter only beyond one team on one instance.
 
+### Dashboards in the browser
+
+The browser shows one call at a time; questions across calls go through the HTTP API, the CLI or an assistant. Add dashboards when people need to see the same answers without writing a question, such as an engineer comparing releases or an operator watching bookings through the evening. Monitoring, alerts, experiments and evaluations stay outside them.
+
+- **Same questions, no queries of their own.** Every chart is one question the analysis API answers, and shows it, so anyone can rerun it from the CLI or an assistant. A widget that can't be one question is a new API feature first.
+- **Built-in views first:** latency, failures and model usage, each saying which calls and measurements it covers and keeping its filters when it opens the evidence behind a number.
+- **Then saved team dashboards.** Try them on an engineering view (reply time and tool errors by release) and an operations view (booking outcomes by time window). A teammate can reproduce the numbers and follow the evidence links their own permissions allow. Saving or sharing a dashboard grants no access to calls, transcripts or recordings.
+- **Three question features come with them.** Time buckets per hour or day, with an explicit time zone (DuckDB's ICU extension is bundled, so this works offline). Histograms (DuckDB keys the overflow bucket by the largest integer, so rename it before display). And a call-level filter on `turns`, `spans` and `calls` for calls with, or without, a measurement, optionally with a label value: today "p95 reply time only for calls that ended in `booking_confirmed`" takes two questions, and booked and unbooked calls can't be compared in one answer with coverage for both.
+
 ### Roles
 
 Accounts are either an admin or an ordinary teammate, with fixed permissions. Add configurable roles when teammates need different actions on the same data, such as allowing replay while reserving ZIP downloads for a smaller group.
@@ -170,6 +179,30 @@ An assistant connected over MCP returns replay links: the developer opens the mo
 
 The CLI ships in the Finchvox package. Offer a separate client install when someone needs to query a shared server without installing the server. Signing in from the CLI through the browser doesn't depend on splitting the package.
 
+## Ideas not yet weighed
+
+Suggestions from early reviews that nobody has checked against today's Finchvox or decided on. Check each one before planning it.
+
+### From the outside review
+
+The AI model in [Market evidence](#market-evidence) suggested three things beyond what Finchvox does:
+
+- **Turn a failed call into a regression test.** An assistant reads a failed call and writes a test that replays it against the agent. It needs a call export shaped like a test fixture. Try [LiveKit's own test tools](https://docs.livekit.io/testing/overview/) before building a runner.
+- **Sort failed calls by stage automatically:** speech-to-text, model, tool or turn-taking, as in [which stage failed](#the-product), and compare a confirmed order with what the caller said.
+- **Phone-line (SIP) quality next to the call,** so a bad line can be told apart from a slow agent. Live alerting and sentiment, which it also suggested, are out of scope.
+
+### From the first call reviews
+
+Comparing early calls in Finchvox with LiveKit's Agent Insights:
+
+- A stacked latency breakdown for each reply, and stage-by-stage dot plots across replies.
+- Interruption and backchannel markers on the waveform.
+- Playback speed and zoom in replay.
+- The session's options in one row, next to richer turn timings.
+- Keeping LiveKit's raw OpenTelemetry metrics, not only traces and session reports.
+- Blocked-event-loop warnings read from the logs when the span is missing. Replay already shows the span when it arrives.
+- A playback latency of zero, reported in a terminal call: find out whether it was real or a missing value shown as zero.
+
 ## Ideas to discuss
 
 Directions that came up and were set aside, with why.
@@ -191,6 +224,14 @@ Could "calls where `place_order` returned *placed*" replace an agent measurement
 - **Probing.** A payload filter would let a key holder test for customer content.
 
 Grouping by tool name and error per release, and reading one call's payloads with a content key, cover most of the need. If this comes back, it is a new permission over call content, not an analysis field.
+
+### Invites and keys from the CLI
+
+An assistant that can run the CLI on the server must not be able to invite itself or mint more keys. Only a signed-in person creates keys and invites teammates, in the browser.
+
+### Warning counts from the logs for a numbers-only key
+
+Counting log warnings by kind per release would help find noisy releases, but sorting log lines into kinds is new analysis, and log text is call content: every new field over it is another way for content to reach a key that shouldn't read it. Read a call's logs with a content key instead.
 
 ### Prompt fingerprint, an automatic label
 

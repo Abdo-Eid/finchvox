@@ -230,6 +230,9 @@ class LiveKitAdapter(BaseTraceAdapter):
         normalized = span["_normalized"]
         span_name = span.get("name", "")
 
+        if span_name in ("user_speaking", "agent_speaking"):
+            normalized["speaking_role"] = "user" if span_name == "user_speaking" else "assistant"
+
         normalized.update(
             {
                 "event_kind": (
@@ -238,6 +241,14 @@ class LiveKitAdapter(BaseTraceAdapter):
                     else "handoff"
                     if span_name == "update_agent"
                     else "span"
+                ),
+                "tts_input_text": (
+                    self._coerce_text(self._get_attribute(span, "lk.pii.input_text"))
+                    if span_name == "tts_request" else None
+                ),
+                "final_transcript": (
+                    self._coerce_text(self._get_attribute(span, "lk.pii.user_transcript"))
+                    if span_name == "user_turn" else None
                 ),
                 "interrupted": bool(self._get_attribute(span, "lk.interrupted")),
                 "tool_name": self._first_attribute(

@@ -90,6 +90,10 @@ class DuckDBSession(Session):
         chunks = find_chunks(self._chunk_session.parent, self._chunk_session.name)
         return sum(path.stat().st_size for _, path in chunks) if chunks else None
 
+    def finalized_recording(self) -> Recording | None:
+        """Return the recording read in the same snapshot as this session's report and start."""
+        return self._recording
+
     def to_zip(self):
         output = tempfile.TemporaryFile()  # noqa: SIM115 - closed by the response
         prefix = self.session_id

@@ -3,6 +3,8 @@ name: Publish Finchvox image
 on:
   push:
     branches: [main]
+    # A release tag such as v0.1.0 also publishes the image as :0.1.0.
+    tags: ['v*.*.*']
   workflow_dispatch:
 
 permissions: {}
@@ -16,7 +18,9 @@ env:
 
 jobs:
   build:
-    if: github.repository == 'Abdo-Eid/finchvox' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'Abdo-Eid/finchvox'
+      && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     name: Test and publish Linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
@@ -85,15 +89,20 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish the main and commit tags
+      - name: Publish the main, release and commit tags
         run: |
           commit="${IMAGE}:sha-${GITHUB_SHA}"
           sources=("${commit}-amd64" "${commit}-arm64")
           docker buildx imagetools create --tag "$commit" "${sources[@]}"
 
+          # A release tag v0.1.0 publishes :0.1.0, which never moves afterwards.
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            docker buildx imagetools create --tag "${IMAGE}:${GITHUB_REF_NAME#v}" "$commit"
+          fi
+
           # A rerun for an older commit must not replace the current main image.
           head="$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/main | cut -f1)"
-          if [[ "$head" == "$GITHUB_SHA" ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/main && "$head" == "$GITHUB_SHA" ]]; then
             docker buildx imagetools create --tag "${IMAGE}:main" "$commit"
           fi
           docker buildx imagetools inspect "$commit"

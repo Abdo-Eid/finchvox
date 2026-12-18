@@ -22,7 +22,7 @@ def catalog(request, tmp_path):
         yield InMemoryCallCatalog()
     else:
         duckdb = pytest.importorskip("duckdb")
-        with duckdb.connect(tmp_path / "evidence.duckdb") as db:
+        with duckdb.connect(tmp_path / "finchvox.duckdb") as db:
             yield DuckDBCallCatalog(db)
 
 

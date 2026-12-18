@@ -54,6 +54,16 @@
   text-transform: uppercase;
 }
 
+/* Inline code: a quiet tint and the body text colour, so field names don't outshine the prose. */
+.sl-markdown-content :not(pre) > code {
+  padding: 0.05em 0.3em;
+  border-radius: 0.25rem;
+  background: color-mix(in srgb, var(--sl-color-gray-5) 45%, transparent);
+  color: inherit;
+  font-size: 0.86em;
+  font-weight: 400;
+}
+
 .sidebar-content a {
   border-radius: 0.45rem;
 }

@@ -1,6 +1,7 @@
 """Shared facts about saved spans, independent of replay and the analysis index."""
 
 from math import isfinite
+from urllib.parse import quote
 
 MAX_TIMESTAMP = 2**63 - 1
 TURN_STAGE_FIELDS = {
@@ -9,6 +10,14 @@ TURN_STAGE_FIELDS = {
     "turn_hook": ("on_user_turn_completed_delay_seconds", "turn_hook_ms"),
     "queue_wait": ("queue_wait_seconds", "queue_wait_ms"),
 }
+
+
+def session_url(session_id: str) -> str:
+    return f"/sessions/{quote(session_id, safe='')}"
+
+
+def span_trace_url(session_id: str, span_id: str) -> str:
+    return f"{session_url(session_id)}#trace?span={quote(span_id, safe='')}"
 
 
 def timestamp_nano(value: object) -> int | None:
@@ -123,3 +132,17 @@ def unique_spans(spans: list[dict]) -> list[dict]:
             seen.add(span_id)
         unique.append(span)
     return unique
+
+
+def span_ancestry(spans: list[dict], anchors: set[str]) -> dict[str, str | None]:
+    """Find each span's nearest saved anchor, stopping at missing parents or cycles."""
+    parents = {s["span_id_hex"]: s.get("parent_span_id_hex") for s in spans if s.get("span_id_hex")}
+    result = {anchor: anchor for anchor in anchors}
+    for span_id in parents:
+        path = set()
+        ancestor = span_id
+        while ancestor in parents and ancestor not in result and ancestor not in path:
+            path.add(ancestor)
+            ancestor = parents[ancestor]
+        result.update(dict.fromkeys(path, result.get(ancestor)))
+    return result

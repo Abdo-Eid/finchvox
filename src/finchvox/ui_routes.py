@@ -3,7 +3,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 from loguru import logger
@@ -11,24 +11,26 @@ from obstore.exceptions import BaseError
 
 from finchvox.adapters import get_adapter
 from finchvox.audio_utils import combine_chunks_to_temp_file
+from finchvox.call_summary import CallSummary, read_call_summary
 from finchvox.collector.config import (
     DEFAULT_MAX_UPLOAD_BYTES,
     get_default_data_dir,
 )
 from finchvox.collector.livekit_recording import LiveKitRecordingReceiver
-from finchvox.conversation import Conversation
-from finchvox.livekit_report import (
-    report_events,
-    report_messages,
-    report_usage,
-    with_caller_turns_missing_from_history,
-    with_unheard_agent_turns,
+from finchvox.conversation_replay import (
+    Transcript,
+    conversation_messages,
+    read_conversation,
+    transcript_lines,
 )
+from finchvox.exchanges import ExchangesAnswer, read_exchanges
+from finchvox.livekit_report import report_usage
 from finchvox.metrics import Metrics
-from finchvox.recording_response import recording_response
+from finchvox.recording_response import FINALIZED_AUDIO_MEDIA_TYPES, recording_response
 from finchvox.server_info import ServerInfo
 from finchvox.session import MALFORMED_SESSION_ERRORS, Session
 from finchvox.session_repository import ReplayRepository
+from finchvox.shared_accounts import CONTENT_KEY
 from finchvox.static_files import RevalidatedStaticFiles, page_response
 from finchvox.temp_file_response import TempFileResponse, TempPathResponse
 from finchvox.trace_fields import (
@@ -67,17 +69,6 @@ def _explains_damaged_session(handler):
             ) from e
 
     return wrapper
-
-
-_FINALIZED_AUDIO_MEDIA_TYPES = {
-    ".opus": "audio/opus",
-    ".wav": "audio/wav",
-    ".mp3": "audio/mpeg",
-    ".ogg": "audio/ogg",
-    ".flac": "audio/flac",
-    ".webm": "audio/webm",
-    ".m4a": "audio/mp4",
-}
 
 
 def _find_session_chunks(repository: ReplayRepository, session_id: str) -> list[tuple[int, Path]]:
@@ -183,27 +174,29 @@ def _read_session_conversation(
     repository: ReplayRepository, session_id: str
 ) -> JSONResponse:
     session = _get_session(repository, session_id, load_metadata=False)
-    spans = unique_spans(session.get_spans())
-    adapter = get_adapter(spans)
-    normalized_spans = adapter.normalize_spans(spans)
-    trace_messages = Conversation(normalized_spans).to_dict_list()
+    return JSONResponse(read_conversation(session, repository))
 
-    report = session.livekit_report()
-    if report:
-        enriched_messages = report_messages(report, trace_messages)
-        if enriched_messages:
-            messages = with_caller_turns_missing_from_history(enriched_messages, trace_messages)
-            return JSONResponse(
-                {
-                    "messages": with_unheard_agent_turns(messages, trace_messages),
-                    "events": report_events(report),
-                    "source": "livekit_session_report",
-                }
-            )
 
-    return JSONResponse(
-        {"messages": trace_messages, "events": [], "source": "opentelemetry"}
+def _read_session_transcript(
+    repository: ReplayRepository, session_id: str, from_seconds: float | None, to_seconds: float | None,
+) -> JSONResponse:
+    session = _get_session(repository, session_id, load_metadata=False)
+    return JSONResponse({"lines": transcript_lines(
+        session, repository, from_seconds=from_seconds, to_seconds=to_seconds,
+    )})
+
+
+def _read_session_exchanges(
+    repository: ReplayRepository, session_id: str, from_seconds: float | None, to_seconds: float | None,
+    exchange_id: str | None,
+) -> JSONResponse:
+    session = _get_session(repository, session_id, load_metadata=False)
+    result = read_exchanges(
+        session, repository, from_seconds=from_seconds, to_seconds=to_seconds, exchange_id=exchange_id,
     )
+    if exchange_id is not None and not result["exchanges"]:
+        raise HTTPException(404, "Exchange not found in the saved session")
+    return JSONResponse(result)
 
 
 @_explains_damaged_session
@@ -222,7 +215,7 @@ async def _handle_get_session_audio(
 
     finalized = repository.finalized_recording(session_id)
     if finalized is not None:
-        media_type = _FINALIZED_AUDIO_MEDIA_TYPES.get(
+        media_type = FINALIZED_AUDIO_MEDIA_TYPES.get(
             finalized.suffix, "application/octet-stream"
         )
         return await recording_response(
@@ -311,9 +304,8 @@ def _read_session_metrics(repository: ReplayRepository, session_id: str) -> JSON
     spans = unique_spans(session.get_spans())
     adapter = get_adapter(spans)
     normalized_spans = adapter.normalize_spans(spans)
-    trace_messages = Conversation(normalized_spans).to_dict_list()
     report = session.livekit_report()
-    report_message_list = report_messages(report, trace_messages) if report else []
+    _, report_message_list = conversation_messages(normalized_spans, report)
     usage = report_usage(report) if report else []
     metrics = Metrics(normalized_spans, report_messages=report_message_list, usage=usage)
     return JSONResponse(metrics.to_dict())
@@ -450,32 +442,82 @@ def register_ui_routes(
     async def get_session_logs(session_id: str, limit: int = 1000) -> JSONResponse:
         return await _handle_get_session_logs(repository, session_id, limit)
 
-    @app.get("/api/sessions/{session_id}/conversation")
+    @app.get("/api/sessions/{session_id}/conversation", tags=["Replay page (unstable)"])
     @_explains_damaged_session
     async def get_session_conversation(session_id: str) -> JSONResponse:
-        """Read the call's transcript.
+        """The replay page's transcript, with its internal fields. Not a stable contract.
 
-        For LiveKit, `messages` come from the session report's history when it
-        has any, plus turns from the trace that the history leaves out:
-        `turn_status` is `abandoned` for a draft dropped before it played,
-        `partly_played` for a reply cut off after it started, and
-        `not_in_history` for a caller turn LiveKit committed but left out of
-        its history, so the agent's model did not receive it. Caller turns are
-        added only when every caller message in the history is linked to its
-        trace turn. Added turns carry `source: "opentelemetry"`. `span_ids`
-        link a message to its trace steps.
+        Integrations read `GET /api/v1/sessions/{session_id}/transcript` instead.
         """
         return await run_in_threadpool(_read_session_conversation, repository, session_id)
+
+    # `responses` only documents each answer: a response_model would filter it.
+    @app.get("/api/v1/sessions/{session_id}/transcript", tags=["Call content"],
+             responses={200: {"model": Transcript}})
+    @_explains_damaged_session
+    async def get_session_transcript(
+        session_id: str,
+        from_seconds: Annotated[float | None, Query(ge=0, allow_inf_nan=False)] = None,
+        to_seconds: Annotated[float | None, Query(ge=0, allow_inf_nan=False)] = None,
+    ) -> JSONResponse:
+        """Read what the caller and the voice agent said, one line per turn.
+
+        Drafts dropped before they played are left out. `turn_status` is
+        `partly_played` for a reply cut off after it started and `not_in_history`
+        for a caller turn LiveKit committed but left out of its history.
+        `start_seconds` counts from the call's first trace step and is
+        `approximate` when it comes from the message time rather than recorded
+        speech; `from_seconds` and `to_seconds` select by it, end exclusive.
+
+        `audio_start_seconds` and `audio_end_seconds` count from the recording's
+        start. For standard stereo LiveKit Ogg Opus, `audio_channel` is 0 for the
+        caller or 1 for the agent. `ffmpeg_command` cuts the turn with 250 ms of
+        padding after replacing `<recording>` with a local path. A `missing`
+        object explains each null field. `trace_url` is relative and opens with
+        a browser sign-in.
+        """
+        if from_seconds is not None and to_seconds is not None and from_seconds >= to_seconds:
+            raise HTTPException(422, "'from_seconds' must be earlier than 'to_seconds'")
+        return await run_in_threadpool(_read_session_transcript, repository, session_id, from_seconds, to_seconds)
+
+    @app.get("/api/v1/sessions/{session_id}/exchanges", tags=["Call content"],
+             responses={200: {"model": ExchangesAnswer}})
+    @_explains_damaged_session
+    async def get_session_exchanges(
+        session_id: str,
+        from_seconds: Annotated[float | None, Query(ge=0, allow_inf_nan=False)] = None,
+        to_seconds: Annotated[float | None, Query(ge=0, allow_inf_nan=False)] = None,
+        exchange_id: Annotated[str | None, Query(min_length=1, max_length=256)] = None,
+    ) -> JSONResponse:
+        """Read LiveKit exchanges with transcripts, drafts, speech requests, tools and logs.
+
+        Select one saved exchange ID, or use `from_seconds` and `to_seconds`
+        (from the start of the trace, not the recording) to select overlapping
+        exchanges; `to_seconds` is exclusive. Guessed associations are marked in
+        the response. `flags` are short sentences for people to read; every flag
+        is derived from fields in the same exchange, so read those instead.
+        """
+        if exchange_id is not None and (from_seconds is not None or to_seconds is not None):
+            raise HTTPException(422, "Select an exchange ID or a time range, not both")
+        if from_seconds is not None and to_seconds is not None and from_seconds >= to_seconds:
+            raise HTTPException(422, "'from_seconds' must be earlier than 'to_seconds'")
+        return await run_in_threadpool(
+            _read_session_exchanges, repository, session_id, from_seconds, to_seconds, exchange_id,
+        )
 
     @app.get("/api/sessions/{session_id}/exceptions")
     async def get_session_exceptions(session_id: str) -> JSONResponse:
         return await _handle_get_session_exceptions(repository, session_id)
 
-    @app.get("/api/sessions/{session_id}/audio")
+    @app.get("/api/v1/sessions/{session_id}/audio", tags=["Call content"], response_class=Response, responses={
+        200: {"description": "The recording as saved, usually LiveKit's stereo Ogg Opus.",
+              "content": {media_type: {} for media_type in sorted(set(FINALIZED_AUDIO_MEDIA_TYPES.values()))}},
+    })
     async def get_session_audio(request: Request, session_id: str):
+        """Download the call's recording as saved. Supports byte ranges."""
         return await _handle_get_session_audio(request, repository, session_id)
 
-    @app.head("/api/sessions/{session_id}/audio", include_in_schema=False)
+    @app.head("/api/v1/sessions/{session_id}/audio", include_in_schema=False)
     async def head_session_audio(request: Request, session_id: str):
         return await _handle_get_session_audio(request, repository, session_id)
 
@@ -519,6 +561,20 @@ def register_ui_routes(
         report values are used only when the corresponding span series is empty.
         """
         return await run_in_threadpool(_read_session_metrics, repository, session_id)
+
+    @app.get("/api/v1/sessions/{session_id}/summary", tags=["Local analysis"],
+             responses={200: {"model": CallSummary}})
+    @_explains_damaged_session
+    async def get_call_summary(request: Request, session_id: str) -> JSONResponse:
+        """Read setup, recording availability, and reply timing for a saved LiveKit call."""
+        # A content key or a browser sign-in can read call content; a timing key can't.
+        include_instructions = getattr(request.state, "credential_purpose", None) in {CONTENT_KEY, "browser"}
+        session = await run_in_threadpool(_get_session, repository, session_id, load_metadata=False)
+        summary = await run_in_threadpool(read_call_summary, session, include_instructions=include_instructions)
+        if summary is None:
+            raise HTTPException(404, "LiveKit session not found")
+        request.state.audit_content_read = include_instructions and bool(summary.get("instructions"))
+        return JSONResponse(summary)
 
     @app.get("/api/sessions/{session_id}/download")
     async def download_session(session_id: str):

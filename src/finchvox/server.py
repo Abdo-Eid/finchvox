@@ -32,6 +32,8 @@ from finchvox.duckdb_capture import DuckDBCapture
 from finchvox.duckdb_replay import DuckDBReplay
 from finchvox.log_file import forward_uvicorn, open_log_file
 from finchvox.log_file import prune as prune_log_file
+from finchvox.mcp_server import create_mcp
+from finchvox.query_capacity import QueryCapacity
 from finchvox.recording_store import RecordingStore
 from finchvox.server_info import ServerInfo, package_version
 from finchvox.shared_accounts import AccountError, SharedAccounts
@@ -97,7 +99,7 @@ class UnifiedServer:
         self.port = settings.http_port if port is None else port
         self.host = settings.host if host is None else host
         self.data_dir = settings.data_dir if data_dir is None else data_dir
-        self.max_upload_bytes = self.config.collector.max_upload_bytes if max_upload_bytes is None else max_upload_bytes
+        self.max_upload_bytes = self.config.server.max_import_bytes if max_upload_bytes is None else max_upload_bytes
         if not is_loopback_host(self.host) and self.config.access.origin is None:
             # The same rule FinchvoxConfig applies, for a host passed directly here:
             # a network bind needs a stated origin, so plain HTTP stays on loopback.
@@ -184,7 +186,7 @@ class UnifiedServer:
                 running.write_text(json.dumps({"pid": os.getpid(), "origin": self.origin}), encoding="utf-8")
             except OSError:
                 logger.warning(f"Could not write {running}; a second start will not show this server's address")
-            async with self.recordings.lifespan(app):
+            async with self.recordings.lifespan(app), self.mcp.session_manager.run():
                 stop_cleanup = asyncio.Event()
                 self._cleanup_wake = asyncio.Event()
                 self._cleanup_pass = asyncio.Event()
@@ -242,7 +244,7 @@ class UnifiedServer:
         """
         app = FastAPI(
             title="FinchVox Unified Server",
-            description="Finchvox upload endpoints and session replay UI for voice agents",
+            description="Open-source observability for LiveKit voice agents: uploads, replay, analysis and MCP",
             version=package_version(),
             lifespan=self._lifespan,
             # The schema is served to signed-in browsers only (see SharedAccess).
@@ -264,7 +266,11 @@ class UnifiedServer:
             repository=self.sessions, delete_session=self._delete_session,
         )
         capture = self.capture
-        register_analysis_routes(app, SQLAnalysisReader(capture))
+        reader = SQLAnalysisReader(capture)
+        self.query_capacity = QueryCapacity()
+        register_analysis_routes(app, reader, self.query_capacity)
+        self.mcp, mcp_route = create_mcp(reader, self.sessions, self.audit, self.origins, self.query_capacity)
+        app.router.routes.insert(0, mcp_route)
 
         @app.get("/health")
         async def health():

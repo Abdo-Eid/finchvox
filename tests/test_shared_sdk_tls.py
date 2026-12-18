@@ -23,6 +23,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from finchvox.call_catalog import deployment_storage_id
 from finchvox.config import AccessSettings, FinchvoxConfig
 from finchvox.server import UnifiedServer
+from tests.auth_helpers import audio_url
 
 pytestmark = pytest.mark.skipif(
     os.getenv("FINCHVOX_SHARED_SDK_TEST") != "1", reason="Uses Docker and ffmpeg",
@@ -183,7 +184,7 @@ def test_worker_can_redirect_all_signals_through_an_upload_relay(tmp_path):
                 if sessions:
                     session_id = sessions[0]["session_id"]
                     base = f"/api/sessions/{session_id}"
-                    recording = browser.get(base + "/audio")
+                    recording = browser.get(audio_url(base))
                     if recording.status_code == 200:
                         break
                 time.sleep(.05)
@@ -195,7 +196,7 @@ def test_worker_can_redirect_all_signals_through_an_upload_relay(tmp_path):
             assert "agent_turn" in browser.get(base + "/trace").text
             raw = browser.get(base + "/raw").json()
             assert session_id == deployment_storage_id("upload:sdk-worker", raw["traces"][0]["trace_id_hex"])
-            assert httpx2.get(origin + base + "/audio", **client_options).status_code == 401
+            assert httpx2.get(origin + audio_url(base), **client_options).status_code == 401
     finally:
         server.should_exit = True
         thread.join(timeout=10)

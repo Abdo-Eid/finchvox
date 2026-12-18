@@ -11,7 +11,7 @@ Finchvox always uses accounts. By default it binds to `127.0.0.1` over plain HTT
 
 ### How long data is kept
 
-Finchvox never deletes a saved call on its own, so calls build up until you delete them. Stopping and restarting Finchvox keeps everything in the data directory: saved calls and audio, accounts, and upload credentials. A worker's upload address keeps working across restarts.
+Finchvox never deletes a saved call on its own, so calls build up until you delete them. Stopping and restarting Finchvox keeps everything in the data directory: saved calls and audio, accounts, and upload credentials. A worker's upload address keeps working across restarts, and an upload credential never expires: it ends only when you replace it or stop accepting calls from that agent.
 
 Only short-lived items expire:
 
@@ -20,7 +20,7 @@ Only short-lived items expire:
 | Uploads still waiting for a matching call, for example after Finchvox stopped mid-call | 24 hours ([`pending_upload_max_age_seconds`](../settings/)) |
 | Password-reset links / invite links | 30 minutes / 24 hours |
 | Browser sign-in | 30 days |
-| Upload credentials | 365 days |
+| Assistant and script keys | 30 days |
 | Audit files | 30 days, or sooner at the disk limit |
 
 Each `--data-dir` is a separate store with its own calls and accounts. If you pass a new folder on every run, for example a timestamped one for a demo, each run starts empty and the old folders stay on disk until you remove them. For day-to-day development, keep one data directory (the default `~/.finchvox` works). To start completely fresh, stop Finchvox and delete the data directory.
@@ -37,11 +37,13 @@ Finchvox looks up the saved call and streams the audio from the selected store. 
 
 ## API access
 
-The [analysis API and tools](../analysis/) return selected fields such as timing, model names, token counts, tool names, service labels, and replay links. They leave out transcripts, audio, and tool inputs and results. They also return the [labels your agent sets](../analysis/#label-calls) and the names and values of [measurements it records](../analysis/#count-what-your-agent-confirms), so a timing key can read them. Finchvox doesn't inspect label values, so keep personal data out of them; a measurement's own ID is only ever counted. Timing credentials grant only those analysis reads. A [content key](../settings/#let-an-ai-agent-read-calls) can make the same analysis reads, since it can already read the calls themselves. A replay link opens the full trace only with a browser session, and an upload credential can only write evidence for its own deployment.
+A **Numbers only** key or CLI sign-in reads timing, model names, token counts, tool names, service labels and replay links, but never transcripts, audio, instructions, or tool inputs and results. It does read the [labels your agent sets](../../guides/label-and-measure/#label-calls) and the names and values of [measurements it records](../../guides/label-and-measure/#count-what-your-agent-confirms). Finchvox doesn't inspect label values, so keep personal data out of them; a measurement's own ID is only ever counted. An **Everything** key reads what its owner's browser can read in replay. A replay link opens the full trace only with a browser session, and an upload credential can only write evidence for its own deployment. The [Operations table](../analysis/#operations) lists the access each route needs.
 
-Use test calls when trying an analyst client. A hosted model can receive data from its client even when Finchvox runs on your machine.
+Use test calls when trying a new [assistant](../../guides/connect-an-assistant/). A hosted model can receive data from its client even when Finchvox runs on your machine.
 
-The server records sign-in, CLI sign-out, replay opens, reads of a call's content, ZIP downloads, timing queries, denials and administrative changes in `<data-dir>/audit/`. A content read is any request for a call's trace, transcript, logs, exceptions, raw data or audio, so an agent reading a call through the API is recorded as well as a person opening it in the browser. To keep the log readable, Finchvox writes one `content_read` per account and call every 15 minutes, and opening the replay page counts as that call's read. These events include the verified account where available, action, call ID when relevant, time and HTTP status. Audit files never include credentials, query bodies, call content or individual audio ranges. Finchvox keeps up to 30 days and drops the oldest files sooner at the configured disk limit (32 MiB by default). Write failures appear in the server log and in **Settings → Team**.
+The server records sign-in, CLI sign-out, replay opens, reads of a call's content, ZIP downloads, timing queries, denials and administrative changes in `<data-dir>/audit/`. A content read includes a call's trace, transcript, exchanges, logs, exceptions, raw data, audio, and instruction excerpts in the call summary. To keep the log readable, Finchvox writes one `content_read` per account and call every 15 minutes, and opening the replay page counts as that call's read. Each named key has its own 15 minutes, so a second key reading the same call is still recorded. Each event is one JSON line with a format `version` (currently `1`), and includes the verified account where available, action, call ID when relevant, time and HTTP status. Reads made with a named key also record its name and ID. Audit files never include key secrets, query bodies, call content or individual audio ranges. Finchvox keeps up to 30 days and drops the oldest files sooner at the configured disk limit (32 MiB by default). Write failures appear in the server log and in **Settings → Team**.
+
+The assistant endpoint uses the same audit log. Each recording sent through `/mcp` also gets its own `recording_read` entry, even when a recent transcript read already covered that call.
 
 ## What goes to LiveKit Cloud
 
@@ -93,7 +95,7 @@ Finchvox rejects a session ID that has no deletion record. The operation retries
 
 ## Start with a clean data directory
 
-A data directory from Finchvox 0.0.20 or later opens in a newer version as it is. When a version changes the analysis tables (the rows the analysis API and CLI search), Finchvox rebuilds them from your saved calls at startup and logs its progress; with many saved calls this can take a few minutes. Calls, recordings, accounts, and keys are not changed, so everyone stays signed in and each agent's upload key keeps working.
+A data directory from Finchvox 0.0.20 or later opens in a newer version. The first start of 0.1.0 renames 0.0.20's `evidence.duckdb` to `finchvox.duckdb` and logs that it did. When a version changes how calls are stored, it upgrades the tables in place at startup, inside one transaction, and logs that it did. A version never opens a directory written by a newer one, and changes nothing when it refuses. When a version changes the analysis tables (the rows the analysis API and CLI search), Finchvox rebuilds them from your saved calls at startup and logs its progress; with many saved calls this can take a few minutes. Calls, recordings, accounts, and keys are not changed, so everyone stays signed in and each agent's upload key keeps working.
 
 A data directory last opened by 0.0.19 upgrades in two steps: start Finchvox 0.0.20 on it once, then the newer version. A newer version refuses the 0.0.19 folder without changing it and says which release to start first.
 
@@ -105,7 +107,7 @@ Finchvox does not create scheduled backups. An operator makes a copy of the data
 
 ```text
 Finchvox data directory/
-|-- evidence.duckdb        Call data and analysis
+|-- finchvox.duckdb        Call data and analysis
 |-- recording-store.json   Which recording store this database owns (no secrets)
 |-- running.json           While Finchvox runs: its process ID and address (no need to back up)
 |-- logs/                  Short-term server log, 3 MB and 24 hours at most (no need to back up)
@@ -123,9 +125,9 @@ Use a backup if the latest stored data is lost or unusable, for example after di
 
 A backup restores the data it captured. Restore it into a separate directory so you do not overwrite any later calls that still survive. Finchvox does not merge the two stores automatically. Use a newer backup if one exists, or transfer individual saved sessions as ZIPs.
 
-An older backup can contain calls deleted since it was made. Finchvox records deletion identifiers in the live `evidence.duckdb`. The offline export writes them to a JSON file at a path you supply; deleting a call does not automatically create that file. It contains no recording or transcript.
+An older backup can contain calls deleted since it was made. Finchvox records deletion identifiers in the live `finchvox.duckdb`. The offline export writes them to a JSON file at a path you supply; deleting a call does not automatically create that file. It contains no recording or transcript.
 
-For local disk, use this Python example to export deletion records from the current store and apply them before serving an older backup, so later deletions stay in effect. Both directories must contain their existing `evidence.duckdb` and `recording-store.json` files, and neither store can be open in a running server. Use a ledger exported by the current Finchvox version; it checks that the ledger belongs to the recording store.
+For local disk, use this Python example to export deletion records from the current store and apply them before serving an older backup, so later deletions stay in effect. Both directories must contain their existing `finchvox.duckdb` and `recording-store.json` files, and neither store can be open in a running server. Use a ledger exported by the current Finchvox version; it checks that the ledger belongs to the recording store.
 
 ```python
 from pathlib import Path

@@ -51,7 +51,7 @@ For redirected room uploads, keep traces enabled. Finchvox matches a recording t
 
 Search results are saved when traces and reports are published. Check that the query window covers the [start of the call](../../reference/analysis/#how-to-read-results): every dataset selects rows by when their call started. The analysis catalog (`finchvox catalog`) counts traces, turns and spans with no timestamp. A call whose traces have no start time cannot match a time window.
 
-Keep `evidence.duckdb`: it contains the saved calls as well as the search tables.
+Keep `finchvox.duckdb`: it contains the saved calls as well as the search tables.
 
 ## Every span appears twice
 
@@ -59,6 +59,6 @@ Check whether both `LIVEKIT_OBSERVABILITY_URL` and `finchvox.livekit.init()` are
 
 ## The Python report never attaches
 
-The report upload (`POST /ingest/livekit/session-report`) returns `202` as soon as Finchvox has saved it; it waits until the job's traces arrive. It must carry a LiveKit job ID (`400` otherwise). An earlier call in the same room does not count, and a report from a different deployment never attaches. The built-in session-end hook flushes queued traces before uploading. If you send reports yourself, call `finchvox.livekit.flush()` first. If the report still has not attached after the traces arrive, check that the traces came from the same deployment credential.
+The report upload (`POST /ingest/v1/livekit/session-report`) returns `202` as soon as Finchvox has saved it; it waits until the job's traces arrive. It must carry a LiveKit job ID (`400` otherwise). An earlier call in the same room does not count, and a report from a different deployment never attaches. The built-in session-end hook flushes queued traces before uploading. If you send reports yourself, call `finchvox.livekit.flush()` first. If the report still has not attached after the traces arrive, check that the traces came from the same deployment credential.
 
 See [how recordings match calls](../../reference/livekit-capture/#how-recordings-match-calls) for the pending queue, limits and expiry.

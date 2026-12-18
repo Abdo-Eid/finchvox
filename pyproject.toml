@@ -1,7 +1,7 @@
 [project]
 name = "finchvox"
-version = "0.0.20"
-description = "Local Voice AI session replay and observability for LiveKit Agents and Pipecat"
+version = "0.1.0"
+description = "Open-source observability for LiveKit voice agents: replay any call, ask questions across calls, and let your coding assistant investigate"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12,<3.15"
@@ -26,6 +26,7 @@ dependencies = [
     "pydantic>=2,<3",
     "pyyaml>=6.0.3,<7",
     "jinja2>=3.1.6,<4",
+    "mcp>=2.3,<3",
 ]
 
 [project.scripts]

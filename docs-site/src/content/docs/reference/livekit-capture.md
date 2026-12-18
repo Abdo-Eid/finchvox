@@ -17,7 +17,7 @@ Every upload goes to the one Finchvox listener (`http://127.0.0.1:3000` by defau
 | `PUT /ingest/v1/calls/{trace_id}/recording/parts/{n}` | One numbered WAV part, sent during the call. |
 | `POST /ingest/v1/calls/{trace_id}/recording/complete` | Finish the parts now, instead of waiting for the idle timer. |
 | `GET /ingest/v1/whoami` | Returns the deployment name for the credential, so a worker can check it at startup. |
-| `POST /ingest/livekit/session-report` | A LiveKit `SessionReport` (JSON) and its recording from the Python integration. |
+| `POST /ingest/v1/livekit/session-report` | A LiveKit `SessionReport` (JSON) and its recording from the Python integration. |
 | `/ingest/livekit/<token>/observability/...` | The LiveKit SDK's own uploads (below). |
 
 For example, any OpenTelemetry exporter works with three variables. The token is invented here:
@@ -39,7 +39,7 @@ ENV OTEL_RESOURCE_ATTRIBUTES=service.version=${GIT_SHA}
 
 Build with `docker build --build-arg GIT_SHA=$(git rev-parse --short HEAD) ...` and tag the image with the same value, so a rollback to an older image brings back its own release. This is the on-premises counterpart of LiveKit Cloud's deploy versions, and the [example's Dockerfile](https://github.com/Abdo-Eid/finchvox/blob/main/examples/livekit/Dockerfile) does it.
 
-For names you choose in code, such as a prompt version, use a [label](../analysis/#label-calls) instead: `metadata={"finchvox.label.prompt_version": "3"}`, in `finchvox.livekit.init()` or in LiveKit's own `set_tracer_provider()` at the top of `agent.py`. On redirected SDK uploads, give that provider a resource with your service name; without one, LiveKit names the service `livekit-agents`. The [no-package example](https://github.com/Abdo-Eid/finchvox/blob/main/examples/livekit/agent_no_package.py) shows it.
+For names you choose in code, such as a prompt version, use a [label](../../guides/label-and-measure/#label-calls) instead: `metadata={"finchvox.label.prompt_version": "3"}`, in `finchvox.livekit.init()` or in LiveKit's own `set_tracer_provider()` at the top of `agent.py`. On redirected SDK uploads, give that provider a resource with your service name; without one, LiveKit names the service `livekit-agents`. The [no-package example](https://github.com/Abdo-Eid/finchvox/blob/main/examples/livekit/agent_no_package.py) shows it.
 
 ## Redirected SDK uploads
 
@@ -96,7 +96,7 @@ The report and recording go in one request:
 
 | Artifact | HTTP path |
 |---|---|
-| Report and recording | `POST /ingest/livekit/session-report` (multipart: `report` as JSON, optional `audio`) |
+| Report and recording | `POST /ingest/v1/livekit/session-report` (multipart: `report` as JSON, optional `audio`) |
 | Environment tab data | `PUT /ingest/v1/calls/{trace_id}/environment` |
 
 For the report upload, the Python integration waits up to three seconds to connect and five seconds for a response once the request has been sent. These limits apply to each attempt and allow a large recording more time to upload. The trace and log exporters use a separate one-second deadline per batch. Export errors can still appear in local agent logs, but are not sent back to Finchvox by its own log exporter.
@@ -112,5 +112,7 @@ For application messages to appear in a replay with the Python exporter, emit th
 The trace groups SDK events by session, user turn, and agent turn. For example, `user_turn` can contain `user_speaking` and `eou_detection`; `agent_turn` can contain `llm_request`, `function_tool`, and `tts_request`. Finchvox also understands model fallback spans, streaming speech output, handoffs (`update_agent`), event loop stalls, answering-machine detection, and room connection and audio-track waits. Turn on **Show all spans** to inspect routine lifecycle steps such as `job_entrypoint`, `on_enter`, and `session_close` that the default view hides unless they fail.
 
 The Metrics tab can show end-to-end response time, transcription and end-of-turn delay, time to the language model's first output, time to the first synthesized audio, and job dispatch delay. If the SDK provides them, it also lists event loop stalls and per-model usage (tokens, characters, or audio seconds). The trace inspector can show tool arguments and results, interruption state, speech and generation IDs, exceptions, provider names, and job and room identifiers. Which data is available depends on the SDK, model, and recording settings.
+
+Replay displays Arabic text right to left in transcript messages, tool content, and logs. Each field uses its own text direction, so an Arabic message can sit next to an English one on the same timeline.
 
 For SDK details, see LiveKit's guides to [tracing](https://docs.livekit.io/deploy/observability/tracing/) and [session reports](https://docs.livekit.io/deploy/observability/data/).

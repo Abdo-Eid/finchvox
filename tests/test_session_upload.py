@@ -600,7 +600,7 @@ class TestUploadSizeLimits:
         response = _post_zip(limited_client, zip_bytes)
 
         assert response.status_code == 400
-        assert "--max-upload-mb" in response.json()["detail"]
+        assert "--max-import-mb" in response.json()["detail"]
         assert not (temp_data_dir / "sessions" / "bomb").exists()
 
     def test_highly_compressed_trace_over_text_limit_is_rejected(
@@ -614,7 +614,7 @@ class TestUploadSizeLimits:
         response = _post_zip(limited_client, zip_bytes)
 
         assert response.status_code == 400
-        assert "--max-upload-mb" in response.json()["detail"]
+        assert "--max-import-mb" in response.json()["detail"]
         assert not (temp_data_dir / "sessions" / "bomb").exists()
 
     def test_entry_lying_about_its_size_is_rejected(

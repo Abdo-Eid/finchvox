@@ -17,6 +17,7 @@ from finchvox.collector.config import (
     UNZIPPED_TEXT_DIVISOR,
 )
 from finchvox.livekit_report import load_livekit_report
+from finchvox.recording_store import Recording, recording_from_path
 from finchvox.trace_fields import (
     elapsed_ms,
     session_labels,
@@ -179,6 +180,10 @@ class Session:
         if not chunks:
             return None
         return sum(chunk_path.stat().st_size for _, chunk_path in chunks)
+
+    def finalized_recording(self) -> Recording | None:
+        audio = find_finalized_audio(self.session_dir)
+        return recording_from_path(audio) if audio is not None else None
 
     @staticmethod
     def audio_size_mb(audio_bytes: int | None) -> float | int | None:
@@ -403,7 +408,7 @@ class Session:
                 if not Session._fits_unzipped_limits(zf, max_upload_bytes):
                     return None, (
                         "Session is too large once unzipped. Restart Finchvox with "
-                        "a higher --max-upload-mb to allow it."
+                        "a higher --max-import-mb to allow it."
                     )
 
                 is_valid, error_msg = Session.validate_zip(zf)

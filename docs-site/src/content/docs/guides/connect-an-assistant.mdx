@@ -1,0 +1,156 @@
+---
+title: Connect an assistant
+description: Give Claude Code, OpenCode, ChatGPT desktop or a script a key so it can find slow replies, read calls and fetch recordings from your Finchvox server.
+---
+
+import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+Your coding assistant can look into calls for you. Ask it "Find a slow reply from the last hour and link me to the call", and it searches your saved calls, reads the one it finds, and gives you a link that opens the exact moment in replay.
+
+It connects through `/mcp`, the Model Context Protocol endpoint: a standard way for an assistant to use tools on a server. `/mcp` is on the same address as replay, so there is nothing else to install. You need Finchvox running with at least one saved call.
+
+## Set it up
+
+Pick your assistant. Each setup takes about a minute.
+
+<Tabs syncKey="assistant">
+<TabItem label="Claude Code">
+<Steps>
+
+1. In Finchvox, open **Settings → Connect an assistant**.
+
+2. Choose [what it can read](#choose-what-it-can-read), name the key `Claude Code`, choose **Claude Code** as the client, and select **Create key**.
+
+3. Copy the block Finchvox shows. It looks like this, with your own address and key in place of `<your key>`:
+
+   ```json
+   {
+     "mcpServers": {
+       "finchvox": {
+         "type": "http",
+         "url": "http://127.0.0.1:3000/mcp",
+         "headers": {"Authorization": "Bearer <your key>"}
+       }
+     }
+   }
+   ```
+
+4. Open `~/.claude.json` in your home folder. If it already has `"mcpServers"`, add the `"finchvox"` entry inside it; otherwise add the whole `"mcpServers"` section.
+
+5. Start a new Claude Code session and ask: “Find a slow reply from the last hour and link me to the call.”
+
+</Steps>
+</TabItem>
+<TabItem label="OpenCode">
+<Steps>
+
+1. In Finchvox, open **Settings → Connect an assistant**.
+
+2. Choose [what it can read](#choose-what-it-can-read), name the key `OpenCode`, choose **OpenCode** as the client, and select **Create key**.
+
+3. Copy the block Finchvox shows. It looks like this, with your own address and key in place of `<your key>`:
+
+   ```json
+   {
+     "mcp": {
+       "servers": {
+         "finchvox": {
+           "type": "remote",
+           "url": "http://127.0.0.1:3000/mcp",
+           "headers": {"Authorization": "Bearer <your key>"},
+           "oauth": false
+         }
+       }
+     }
+   }
+   ```
+
+4. Open `~/.config/opencode/opencode.json`. If it already has `"mcp"` and `"servers"`, add the `"finchvox"` entry inside them; otherwise add the whole section. This layout needs OpenCode 2.6.1 or later.
+
+5. Start a new OpenCode session and ask: “Find a slow reply from the last hour and link me to the call.” OpenCode's background service keeps its connection for each folder, so if the Finchvox tools don't appear, or stop working after you replace the key, fully quit OpenCode and start it again, or open it in another folder.
+
+</Steps>
+</TabItem>
+<TabItem label="ChatGPT desktop or Codex">
+<Steps>
+
+1. In Finchvox, open **Settings → Connect an assistant**.
+
+2. Choose [what it can read](#choose-what-it-can-read), name the key `ChatGPT`, choose **ChatGPT desktop or Codex** as the client, and select **Create key**.
+
+3. Copy the block Finchvox shows. It looks like this, with your own address and key in place of `<your key>`:
+
+   ```toml
+   [mcp_servers.finchvox]
+   url = "http://127.0.0.1:3000/mcp"
+   http_headers = { Authorization = "Bearer <your key>" }
+   tool_timeout_sec = 300
+   ```
+
+4. Paste it at the end of `~/.codex/config.toml`. Create the file if it doesn't exist.
+
+5. Fully quit the app and open it again, then ask: “Find a slow reply from the last hour and link me to the call.”
+
+</Steps>
+
+ChatGPT on the web can't connect, because it can't reach a Finchvox server on your machine or private network.
+</TabItem>
+<TabItem label="Your own script">
+For a program you write, such as a nightly report, a check after each deploy, or a [notebook](../ask-across-calls/#analyse-calls-in-a-notebook).
+
+<Steps>
+
+1. In Finchvox, open **Settings → Connect an assistant**.
+
+2. Choose [what it can read](#choose-what-it-can-read), name the key after the script, choose **A script or another program**, and select **Create key**.
+
+3. Send the key in the `Authorization` header. For example, with an **Everything** key, read a call's transcript and download its recording:
+
+   ```sh
+   curl -H "Authorization: Bearer <key>" http://127.0.0.1:3000/api/v1/sessions/<session-id>/transcript
+   curl -H "Authorization: Bearer <key>" -o call.ogg http://127.0.0.1:3000/api/v1/sessions/<session-id>/audio
+   ```
+
+   The bundled CLI reads the key from `FINCHVOX_API_KEY` instead.
+
+</Steps>
+
+A key needs no cookie, form or `Origin` header. The [API operations](../../reference/analysis/#operations) list every route and the access it needs.
+</TabItem>
+</Tabs>
+
+Settings Finchvox gives you are shown once. Keep them in your own settings files, outside any project that could be committed to Git. The **Connect an assistant** page shows when the key first reaches Finchvox, so you can tell the setup worked.
+
+## Choose what it can read
+
+| Access | The assistant can | Tools |
+| --- | --- | --- |
+| **Numbers only** | Find slow replies and failed tools, compare releases and models, and read a call's timings and setup. | `get_catalog`, `query`, `inspect_call` |
+| **Everything** | All of the above, plus read what the caller and the agent said and fetch the recording. | All five, adding `read_exchanges` and `get_recording` |
+
+Start with **Numbers only** if you only need timings. Choose **Everything** when you want the assistant to read or hear calls; whatever it reads goes to its AI provider, even when Finchvox runs on your own machine.
+
+## Things to ask
+
+- “Which release has the slowest replies this week, and how many calls is that based on?”
+- “Find a failed tool call from today and show me the step.”
+- With **Everything**: “What did the caller say just before the agent went quiet in this call?”
+- With **Everything**: “Get the recording and cut the caller's turn at 1:12 into a clip.”
+
+The assistant answers with full links, such as `http://127.0.0.1:3000/sessions/<id>#trace?span=<span>`, that open under your own browser sign-in.
+
+## How the tools behave
+
+- **`query`** takes the same question as [`POST /api/v1/query`](../ask-across-calls/#ask-a-question-across-calls). **`inspect_call`** reads a call's summary, pages through its timing steps, or opens one exact step.
+- **`read_exchanges`** returns a call's transcript lines, or its [exchanges](../read-a-call/#read-the-evidence-for-an-exchange): each caller turn with the replies, drafts, tools and timing behind it. `from_seconds`, `to_seconds` and each result's `start_seconds` count from the call's first trace step, while `audio_start_seconds` and `audio_end_seconds` count from the start of the recording.
+- **`get_recording`** sends a whole finished recording, up to 12 MB, as part of the answer, and the assistant cuts clips itself with the recording times. An account can receive up to six recordings a minute; a missing or oversized recording isn't sent and doesn't count.
+- Text answers stay under 50,000 characters. When a result includes `page_cursor`, the assistant repeats the call with it to read more. A single record too large to send is named as omitted; open its call in replay instead.
+- Assistants share the [work limit](../../reference/analysis/#limits) with the HTTP API. A busy server asks the assistant to retry in a few seconds.
+
+## Manage and protect keys
+
+Each person can have up to ten keys, and each lasts 30 days. Creating a key leaves the others working. **Revoke** ends just the selected key; a password reset or account removal ends them all.
+
+A key can't open pages, change or delete anything, create keys, or invite anyone. `/mcp` takes keys only; a browser sign-in doesn't work there. The [audit log](../../reference/data-and-privacy/#api-access) records each read of call content under your account, with the key's name.
+
+Try a new assistant on test calls first. An assistant that runs local commands may be able to read keys stored in your settings or environment, and it may save a copy of a recording on your machine; deleting the call in Finchvox doesn't remove that copy.

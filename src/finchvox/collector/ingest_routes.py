@@ -255,7 +255,7 @@ def register_ingest_routes(
     ):
         return await queue_report(lambda: recordings.receive(header, chat_history, audio, _deployment(request)))
 
-    @app.post("/ingest/livekit/session-report", max_body_size=report_limit)
+    @app.post("/ingest/v1/livekit/session-report", max_body_size=report_limit)
     async def receive_session_report(
         request: Request,
         report: Annotated[UploadFile, File(description="The LiveKit SessionReport as JSON")],

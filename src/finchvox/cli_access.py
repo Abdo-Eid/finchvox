@@ -33,7 +33,7 @@ def saved_token(origin: str) -> str | None:
     try:
         return keyring.get_password(_SERVICE, origin)
     except (KeyringError, RuntimeError) as error:
-        raise ValueError("OS credential store unavailable; use FINCHVOX_TIMING_TOKEN for scripts.") from error
+        raise ValueError("OS credential store unavailable; use FINCHVOX_API_KEY for scripts.") from error
 
 
 def login(client: AnalysisClient) -> None:

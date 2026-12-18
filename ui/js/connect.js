@@ -69,3 +69,40 @@ async function watchForCalls() {
 }
 
 if (notice) watchForCalls();
+
+const assistantForm = document.querySelector('[data-assistant-form]');
+if (assistantForm) {
+    const createKey = assistantForm.querySelector('button[type="submit"]');
+    function updateCreateButton() {
+        createKey.disabled = !assistantForm.querySelector('input[name="access"]:checked');
+    }
+    assistantForm.addEventListener('change', updateCreateButton);
+    updateCreateButton();
+}
+
+const assistantNotice = document.querySelector('[data-assistant-key]');
+if (assistantNotice) {
+    const keyId = assistantNotice.dataset.assistantKey;
+    const statusText = assistantNotice.lastElementChild;
+    const lastUsed = document.querySelector(`[data-key-last-used="${keyId}"]`);
+    const statusUrl = `/settings/assistants/status?${new URLSearchParams({ key_id: keyId })}`;
+    async function checkFirstUse() {
+        try {
+            const response = await fetch(statusUrl, { cache: 'no-store' });
+            if (response.status === 401 || response.status === 404) {
+                statusText.textContent = 'This key is no longer available on this page.';
+                return;
+            }
+            if (response.ok && (await response.json()).last_used !== null) {
+                assistantNotice.classList.add('arrived');
+                statusText.textContent = `It works. ${assistantNotice.dataset.assistantClient} reached Finchvox.`;
+                if (lastUsed) lastUsed.textContent = 'Last used just now';
+                return;
+            }
+        } catch {
+            // A brief network failure needn't stop the status check.
+        }
+        setTimeout(checkFirstUse, 3000);
+    }
+    checkFirstUse();
+}

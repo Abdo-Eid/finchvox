@@ -65,8 +65,8 @@ class AnalysisClient:
             raise AnalysisClientError(422, "Invalid session ID.")
         return f"/sessions/{session_id}"
 
-    async def get_catalog(self) -> dict:
-        return await self._request("/catalog")
+    async def get_catalog(self, dataset: str | None = None) -> dict:
+        return await self._request("/catalog", params={"dataset": dataset} if dataset is not None else None)
 
     async def query(self, body: dict) -> dict:
         return await self._request("/query", body=body)

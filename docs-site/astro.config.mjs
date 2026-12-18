@@ -7,7 +7,7 @@ import starlight from '@astrojs/starlight';
 // the head link below are plain strings that Astro doesn't rewrite.
 const site = process.env.DOCS_SITE || 'https://abdo-eid.github.io';
 const base = process.env.DOCS_SITE ? (process.env.DOCS_BASE ?? '') : '/finchvox';
-const replyRecipe = `${base}/reference/analysis/#find-and-cite-a-slow-reply`;
+const replyRecipe = `${base}/guides/ask-across-calls/#find-and-cite-a-slow-reply`;
 
 export default defineConfig({
   site,
@@ -21,14 +21,13 @@ export default defineConfig({
   integrations: [
     starlight({
       title: 'Finchvox Docs',
-      description: 'Replay and debug LiveKit agent sessions on your own machine.',
+      description: 'Open-source observability for LiveKit voice agents: replay any call, ask questions across calls, and let your coding assistant investigate.',
       disable404Route: true,
       logo: { src: '../ui/images/finchvox-logo.png' },
       favicon: '/favicon.svg',
       pagination: false,
       head: [{ tag: 'link', attrs: { rel: 'describedby', href: `${base}/llms.txt` } }],
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/Abdo-Eid/finchvox' }],
-      editLink: { baseUrl: 'https://github.com/Abdo-Eid/finchvox/edit/main/docs-site/' },
       customCss: ['./src/styles/finchvox.css'],
       components: { Hero: './src/components/HomeHero.astro' },
       sidebar: [
@@ -36,6 +35,11 @@ export default defineConfig({
           label: 'Get started',
           items: ['start/overview', 'start/install', 'start/connect', 'start/replay'],
         },
+        {
+          label: 'Ask across calls',
+          items: ['guides/ask-across-calls', 'guides/read-a-call', 'guides/label-and-measure'],
+        },
+        'guides/connect-an-assistant',
         {
           label: 'Setup & troubleshooting',
           items: ['guides/python-integration', 'examples/docker', 'guides/troubleshooting'],

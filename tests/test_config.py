@@ -22,7 +22,7 @@ def test_empty_and_partial_configs_inherit_defaults(tmp_path):
     assert partial.version == 1
     assert partial.server.http_port == 8080
     assert partial.server.data_dir == defaults.server.data_dir
-    assert partial.collector == defaults.collector
+    assert partial.server.max_import_mb == defaults.server.max_import_mb
     assert sources["server.http_port"] == "yaml"
     assert sources["server.host"] == "default"
 
@@ -59,13 +59,13 @@ def test_precedence_includes_false_and_resolves_paths_from_their_source(tmp_path
     ("server: {port: 8080}", "server.port"),
     ("server: {http_port: '8080'}", "server.http_port"),
     ("server: {http_port: 0}", "server.http_port"),
-    ("server: {grpc_port: 4317}", "grpc_port was removed"),
+    ("server: {grpc_port: 4317}", "server.grpc_port"),
     ("server: {host: 'http://localhost'}", "server.host"),
-    ("collector: {max_workers: 10}", "collector.max_workers"),
+    ("collector: {max_upload_mb: 10}", "collector"),
     ("server: {host: 0.0.0.0}", "access.origin is required"),
     ("access: {origin: 'http://192.168.1.20:3000'}", "must use a loopback host"),
-    ("shared: {origin: 'https://127.0.0.1:3443'}", "shared section was renamed to access"),
-    ("collector: {max_upload_mb: 4097}", "collector.max_upload_mb"),
+    ("shared: {origin: 'https://127.0.0.1:3443'}", "shared"),
+    ("server: {max_import_mb: 4097}", "server.max_import_mb"),
     ("version: 2", "version"),
     ("version: true", "version"),
     ("recording_store: {local: {root: other}}", "recording_store.local"),
@@ -148,9 +148,9 @@ def test_first_admin_password_file_is_relative_to_the_yaml_and_the_password_neve
     assert json.loads(shown)["config"]["access"]["first_admin_password"] == "<redacted>"
 
 
-def test_old_shared_environment_variables_name_their_replacement(monkeypatch):
+def test_an_unknown_environment_variable_stops_startup(monkeypatch):
     monkeypatch.setenv("FINCHVOX_SHARED__ORIGIN", "https://127.0.0.1:3443")
-    with pytest.raises(ConfigurationError, match="renamed to FINCHVOX_ACCESS__ORIGIN"):
+    with pytest.raises(ConfigurationError, match="FINCHVOX_SHARED__ORIGIN: unknown"):
         resolve_config()
 
 

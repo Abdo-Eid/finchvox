@@ -106,7 +106,7 @@ def test_metrics_by_release_with_totals_coverage_and_links(releases):
     assert r1["metrics"]["timed"] == {"share": 2 / 3, "matching": 2, "of": 3}
     # Out of the timed replies only: an untimed reply is not counted as "under 3 s".
     assert r1["metrics"]["over_3s"] == {"share": 0.5, "matching": 1, "of": 2}
-    assert r1["metrics"]["p50_reply_latency_ms"] == 1000  # A real reply, not an interpolated value.
+    assert r1["metrics"]["p50_reply_latency_ms"] == {"value": 1000, "measured": 2, "of": 3}
     assert [(example["span_id"], example["value"], example["url"])
             for example in r1["metrics"]["slowest_reply_latency_ms"]] == [
         ("a4", 4000, "/sessions/call-a#trace?span=a4"), ("a2", 1000, "/sessions/call-a#trace?span=a2"),
@@ -121,9 +121,11 @@ def test_metrics_by_release_with_totals_coverage_and_links(releases):
     ]
     assert totals["coverage"] == {"calls_with_rows": 2, "calls_active": 3}
     assert result["coverage"] == {"calls_active": 3, "calls_with_rows": 2}
-    assert answer(releases, "turns", filters=HEARD, group_by=["service_version"], totals=True, metrics=[
+    examples_only = answer(releases, "turns", filters=HEARD, group_by=["service_version"], totals=True, metrics=[
         {"function": "slowest", "field": "reply_latency_ms", "n": 2},
-    ])["totals"] == {**totals, "metrics": {"slowest_reply_latency_ms": totals["metrics"]["slowest_reply_latency_ms"]}}
+    ])["totals"]
+    assert examples_only["coverage"] == totals["coverage"]
+    assert examples_only["metrics"] == {"slowest_reply_latency_ms": totals["metrics"]["slowest_reply_latency_ms"]}
 
 
 def test_one_group_without_group_by_and_ranked_calls(releases):
@@ -134,6 +136,42 @@ def test_one_group_without_group_by_and_ranked_calls(releases):
     assert [(group["values"]["session_id"], group["metrics"]["heard"]) for group in ranked["groups"]] == [
         ("call-a", 3), ("call-b", 2),
     ]
+
+
+def test_aggregate_values_include_counts_and_keep_numeric_order(releases):
+    result = answer(
+        releases, "turns", filters=HEARD, group_by=["service_version"], totals=True,
+        sort={"field": "avg_reply_latency_ms"}, metrics=[
+            {"function": function, "field": "reply_latency_ms"}
+            for function in ("sum", "avg", "min", "max", "p95")
+        ],
+    )
+    assert result["period"] == WINDOW
+    r2, r1 = result["groups"]
+    assert r2["values"]["service_version"] == "r2"
+    assert r1["metrics"] == {
+        f"{name}_reply_latency_ms": {"value": value, "measured": 2, "of": 3}
+        for name, value in {"sum": 5000, "avg": 2500, "min": 1000, "max": 4000, "p95": 4000}.items()
+    }
+    assert r1["warnings"] and result["totals"]["warnings"]
+    [empty] = answer(releases, "turns", filters=[*HEARD, {
+        "field": "reply_latency_ms", "op": "is_null",
+    }], metrics=[{"function": "avg", "field": "reply_latency_ms"}])["groups"]
+    assert empty["metrics"]["avg_reply_latency_ms"] == {"value": None, "measured": 0, "of": 1}
+    assert empty["warnings"]
+
+
+def test_catalog_subset_and_field_suggestions(releases):
+    response = releases.get(f"{PREFIX}/catalog", params={"dataset": "turns"})
+    assert response.status_code == 200
+    catalog = response.json()
+    assert catalog["version"] == 3
+    assert list(catalog["datasets"]) == ["turns"]
+    assert catalog["examples"] and all(example["dataset"] == "turns" for example in catalog["examples"].values())
+    response = ask(releases, "turns", filters=[{"field": "model_name", "op": "eq", "value": "private value"}])
+    assert response.status_code == 400
+    assert "request_model" in response.json()["detail"] and "spans" in response.json()["detail"]
+    assert "private value" not in response.text
 
 
 @pytest.mark.parametrize(("request_body", "status"), [
@@ -154,7 +192,20 @@ def test_one_group_without_group_by_and_ranked_calls(releases):
     ({"metrics": [{"function": "count"}], "group_by": ["role"], "sort": {"field": "reply_latency_ms"}}, 400),
 ])
 def test_questions_outside_the_catalog_are_refused(releases, request_body, status):
-    assert ask(releases, "turns", **request_body).status_code == status
+    response = ask(releases, "turns", **request_body)
+    assert response.status_code == status
+    assert response.json()["code"] == {400: "invalid_question", 422: "invalid_request"}[status]
+
+
+def test_a_question_past_the_time_limit_says_so_in_its_code(releases, monkeypatch):
+    def too_slow(*_, **__):
+        raise QueryTooSlow
+
+    monkeypatch.setattr(analysis_query.SQLAnalysisReader, "query", too_slow)
+    response = ask(releases, "turns")
+    assert response.status_code == 422  # Same status as a malformed request; the code tells them apart.
+    assert response.json()["code"] == "query_too_slow"
+    assert "shorter time window" in response.json()["detail"]
 
 
 def test_an_unlinked_timing_is_an_example_without_a_link(tmp_path):
@@ -186,7 +237,7 @@ def test_the_catalog_example_counts_replies_as_replay_does(tmp_path):
         assert group["metrics"]["heard_replies"] == replay["reply_count"] == 2
         assert group["metrics"]["timed"]["matching"] == replay["timed_reply_count"] == 1
         [untimed] = answer(client, **{**catalog["examples"]["untimed_replies"], **WINDOW})["groups"]
-        assert round(untimed["metrics"]["max_estimated_reply_latency_ms"]) == 2500
+        assert round(untimed["metrics"]["max_estimated_reply_latency_ms"]["value"]) == 2500
 
 
 def otlp_call():
@@ -249,7 +300,11 @@ def test_every_catalog_example_answers_a_call_with_a_separate_shutdown_trace(tmp
 
         [model] = question(**catalog["examples"]["tokens_by_model"])["groups"]
         assert model["values"]["request_model"] == "synthetic-model"
-        assert model["metrics"] == {"requests": 1, "sum_input_tokens": 120, "sum_output_tokens": 30}
+        assert model["metrics"] == {
+            "requests": 1,
+            "sum_input_tokens": {"value": 120, "measured": 1, "of": 1},
+            "sum_output_tokens": {"value": 30, "measured": 1, "of": 1},
+        }
         outcomes = question(**catalog["examples"]["tool_outcomes_by_name"])["groups"]
         assert [(group["values"], group["metrics"]["count"]) for group in outcomes] == [
             ({"tool_name": "place_order", "is_error": False}, 1),

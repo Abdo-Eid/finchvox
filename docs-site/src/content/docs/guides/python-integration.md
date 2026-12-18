@@ -43,7 +43,7 @@ async def entrypoint(ctx: JobContext):
     ...
 ```
 
-The first hook sends traces and Python logs to Finchvox over OTLP/HTTP (`/ingest/otlp/v1/...`). The second sends the session report and any available finished recording to `/ingest/livekit/session-report`, where Finchvox keeps them until the job's traces arrive. A trace does not contain any audio on its own.
+The first hook sends traces and Python logs to Finchvox over OTLP/HTTP (`/ingest/otlp/v1/...`). The second sends the session report and any available finished recording to `/ingest/v1/livekit/session-report`, where Finchvox keeps them until the job's traces arrive. A trace does not contain any audio on its own.
 
 ## Keep an existing session-end callback
 
@@ -69,7 +69,7 @@ from finchvox.livekit import record_measurement
 record_measurement("booking_confirmed", 1, id=order.id, labels={"branch": "nasr-city"})
 ```
 
-It returns `False` and logs a warning instead of raising when the measurement breaks a rule or no span is recording. The same event works without this package. See [Count what your agent confirms](../../reference/analysis/#count-what-your-agent-confirms) for the rules and the questions to ask.
+It returns `False` and logs a warning instead of raising when the measurement breaks a rule or no span is recording. The same event works without this package. See [Count what your agent confirms](../label-and-measure/#count-what-your-agent-confirms) for the rules and the questions to ask.
 
 ## Pipecat and other frameworks
 
@@ -95,4 +95,4 @@ Keep your existing Cloud observability and recording settings, and leave `LIVEKI
 
 ## Decide what to capture
 
-Log capture and span content are on by default. Use `capture_logs=False` to turn off Finchvox's Python log export, or `allow_pii=False` to omit LiveKit conversation content from exported spans. That option does **not** redact logs, session reports, or recordings. You can also pass `metadata` to `finchvox.livekit.init()` to add attributes to every span. Keys named `finchvox.label.<key>`, such as `{"finchvox.label.prompt_version": "3"}`, become [labels](../../reference/analysis/#label-calls) that analysis can group by; other keys stay plain span attributes. See [Data and privacy](../../reference/data-and-privacy/) before using a real call, or look up the [session upload endpoints](../../reference/livekit-capture/#python-exporter-and-session-uploads).
+Log capture and span content are on by default. Use `capture_logs=False` to turn off Finchvox's Python log export, or `allow_pii=False` to omit LiveKit conversation content from exported spans. That option does **not** redact logs, session reports, or recordings. You can also pass `metadata` to `finchvox.livekit.init()` to add attributes to every span. Keys named `finchvox.label.<key>`, such as `{"finchvox.label.prompt_version": "3"}`, become [labels](../label-and-measure/#label-calls) that analysis can group by; other keys stay plain span attributes. See [Data and privacy](../../reference/data-and-privacy/) before using a real call, or look up the [session upload endpoints](../../reference/livekit-capture/#python-exporter-and-session-uploads).

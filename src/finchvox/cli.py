@@ -38,7 +38,7 @@ START_OVERRIDES = (
     ("--host", "server", "host", str, "Bind address"),
     ("--port", "server", "http_port", int, "Listener port"),
     ("--data-dir", "server", "data_dir", str, "Finchvox data directory"),
-    ("--max-upload-mb", "collector", "max_upload_mb", int, "Maximum UI ZIP request size in MiB"),
+    ("--max-import-mb", "server", "max_import_mb", int, "Largest session ZIP the Sessions page imports, in MiB"),
 )
 
 
@@ -222,7 +222,7 @@ def cmd_start(args):
     print(f"Uploads:       {server.origin}/ingest (add a deployment in Settings -> Team)")
     print(f"Data Directory: {settings.data_dir}")
     print(f"Recordings:   {config.recording_store.backend}")
-    print(f"Max Upload: {config.collector.max_upload_mb} MiB")
+    print(f"Max Import: {config.server.max_import_mb} MiB")
     # Without a terminal, stdout is block-buffered: flush so the setup code shows
     # in a log or process manager while the server runs, not after it stops.
     print("=" * 50, flush=True)
@@ -260,11 +260,11 @@ def _run_read_command(args: argparse.Namespace) -> None:
 
     try:
         origin = AnalysisClient(args.url).origin
-        token = os.environ.get("FINCHVOX_TIMING_TOKEN") or saved_token(origin)
+        token = os.environ.get("FINCHVOX_API_KEY") or saved_token(origin)
         client = AnalysisClient(origin, token=token, ca_file=args.ca_file)
         match args.command:
             case "catalog":
-                result = asyncio.run(client.get_catalog())
+                result = asyncio.run(client.get_catalog(args.dataset))
             case "query":
                 result = asyncio.run(client.query(_read_query(args.file)))
             case "spans":
@@ -418,7 +418,7 @@ Examples:
   finchvox start                           # Start with defaults
   finchvox start --port 8000               # Custom port
   finchvox start --data-dir ./my-data      # Custom data directory
-  finchvox start --max-upload-mb 4096      # Allow session uploads up to 4 GB
+  finchvox start --max-import-mb 4096      # Allow session ZIP imports up to 4 GB
         """,
     )
     _add_config_arguments(start_parser)
@@ -443,6 +443,7 @@ Examples:
     version_parser.set_defaults(func=cmd_version)
 
     catalog = subparsers.add_parser("catalog", help="Discover datasets, fields and example queries")
+    catalog.add_argument("--dataset", help="Show only one dataset and its example queries")
     query = subparsers.add_parser("query", help="Ask a question across calls from a JSON file: rows, or metrics by group")
     query.add_argument("file", nargs="?", default="-", help="Query JSON file (default: stdin)")
     spans = subparsers.add_parser("spans", help="List a page of timing-only spans in a session")

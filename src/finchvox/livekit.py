@@ -198,10 +198,10 @@ async def upload_session_artifacts(
         if recording is not None and recording.is_file():
             with recording.open("rb") as audio:
                 form.add_field("audio", audio, filename=recording.name, content_type="application/octet-stream")
-                async with session.post(f"{target.url}/ingest/livekit/session-report", data=form) as response:
+                async with session.post(f"{target.url}/ingest/v1/livekit/session-report", data=form) as response:
                     response.raise_for_status()
         else:
-            async with session.post(f"{target.url}/ingest/livekit/session-report", data=form) as response:
+            async with session.post(f"{target.url}/ingest/v1/livekit/session-report", data=form) as response:
                 response.raise_for_status()
 
 

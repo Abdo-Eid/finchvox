@@ -168,11 +168,11 @@ def test_port_check_sees_a_listening_socket():
 def test_max_upload_flag_reaches_server(module, argv, monkeypatch):
     unified_server = mock_server()
     monkeypatch.setattr(cli_module, "UnifiedServer", unified_server)
-    monkeypatch.setattr(sys, "argv", [*argv, "--max-upload-mb", "5"])
+    monkeypatch.setattr(sys, "argv", [*argv, "--max-import-mb", "5"])
 
     module.main()
 
-    assert unified_server.call_args.kwargs["config"].collector.max_upload_bytes == 5 * 1024 * 1024
+    assert unified_server.call_args.kwargs["config"].server.max_import_bytes == 5 * 1024 * 1024
 
 
 @pytest.mark.parametrize(("module", "argv"), ENTRY_POINTS)
@@ -183,7 +183,7 @@ def test_max_upload_defaults_to_one_gigabyte(module, argv, monkeypatch):
 
     module.main()
 
-    assert unified_server.call_args.kwargs["config"].collector.max_upload_bytes == 1024 * 1024 * 1024
+    assert unified_server.call_args.kwargs["config"].server.max_import_bytes == 1024 * 1024 * 1024
 
 
 def test_module_exposes_the_same_read_command_as_the_installed_cli(monkeypatch, capsys):
@@ -199,7 +199,7 @@ def test_module_exposes_the_same_read_command_as_the_installed_cli(monkeypatch, 
 def test_max_upload_flag_rejects_non_positive_values(value, monkeypatch):
     monkeypatch.setattr(cli_module, "UnifiedServer", Mock())
     monkeypatch.setattr(
-        sys, "argv", ["finchvox", "start", "--max-upload-mb", value]
+        sys, "argv", ["finchvox", "start", "--max-import-mb", value]
     )
 
     with pytest.raises(SystemExit):
@@ -246,7 +246,7 @@ def test_cli_sign_in_without_the_cli_extra_explains_how_to_install_it(monkeypatc
     from finchvox import cli_access
 
     monkeypatch.setattr(cli_access, "keyring", None)
-    # Scripts still read with FINCHVOX_TIMING_TOKEN; there is simply no saved sign-in.
+    # Scripts still read with FINCHVOX_API_KEY; there is simply no saved sign-in.
     assert cli_access.saved_token("http://127.0.0.1:3000") is None
     for action in (lambda: cli_access.login(Mock(origin="http://127.0.0.1:3000")),
                    lambda: cli_access.logout("http://127.0.0.1:3000", None)):
@@ -268,7 +268,7 @@ def test_a_server_runs_one_lifespan_and_refuses_overlap_or_reuse(tmp_path):
 def test_network_bind_without_an_origin_is_refused(tmp_path):
     with pytest.raises(ValueError, match="requires access.origin"):
         UnifiedServer(host="0.0.0.0", data_dir=tmp_path)
-    assert not (tmp_path / "evidence.duckdb").exists()
+    assert not (tmp_path / "finchvox.duckdb").exists()
 
 
 def test_one_listener_serves_uploads_ui_and_health(tmp_path):

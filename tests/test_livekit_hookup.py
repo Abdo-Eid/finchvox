@@ -128,7 +128,7 @@ class TestOnSessionEnd:
 
         async def run():
             app = web.Application()
-            app.router.add_post("/ingest/livekit/session-report", session_report)
+            app.router.add_post("/ingest/v1/livekit/session-report", session_report)
             runner = web.AppRunner(app)
             await runner.setup()
             site = web.TCPSite(runner, "127.0.0.1", 0)

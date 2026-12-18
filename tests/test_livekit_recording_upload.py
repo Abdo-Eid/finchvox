@@ -90,7 +90,7 @@ def wait_until_idle(unified):
 
 
 def audio_url(trace_id=TRACE_ID):
-    return f"/api/sessions/{session_id(trace_id)}/audio"
+    return f"/api/v1/sessions/{session_id(trace_id)}/audio"
 
 
 def write_span(
@@ -134,7 +134,7 @@ def session_report(client, report, audio=b"original"):
     files = {"report": ("report.json", json.dumps(report), "application/json")}
     if audio is not None:
         files["audio"] = ("recording.ogg", audio, "audio/ogg")
-    return client.post("/ingest/livekit/session-report", files=files)
+    return client.post("/ingest/v1/livekit/session-report", files=files)
 
 
 def test_the_report_and_recording_are_attached_to_the_matching_trace(server):
@@ -254,7 +254,7 @@ def test_concurrent_python_reports_keep_ambiguous_jobs_unmatched(tmp_path):
 
 def test_audio_status_distinguishes_missing_pending_retrying_and_attached(server, monkeypatch):
     unified, client = server
-    status = f"{audio_url()}/status"
+    status = f"/api/sessions/{session_id(TRACE_ID)}/audio/status"
     assert "attachment_status" not in client.get(status).json()
     assert upload(client, header_bytes=header("AJ_unrelated")).status_code == 202
     assert "attachment_status" not in client.get(status).json()
@@ -449,7 +449,7 @@ def test_no_credential_is_stored_with_the_report(tmp_path):
         ).status_code == 202
         stored = json.dumps(wait_for_report(client))
         assert token not in stored and "do-not-store-me" not in stored
-    for path in tmp_path.glob("evidence.duckdb*"):
+    for path in tmp_path.glob("finchvox.duckdb*"):
         assert token.encode() not in path.read_bytes()
         assert b"do-not-store-me" not in path.read_bytes()
 

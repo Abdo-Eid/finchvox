@@ -13,7 +13,7 @@ services:
         INSTALL_FFMPEG: ${FINCHVOX_INSTALL_FFMPEG:-false}
     image: finchvox:local
     environment:
-      - FINCHVOX_COLLECTOR__MAX_UPLOAD_MB
+      - FINCHVOX_SERVER__MAX_IMPORT_MB
       # The container binds 0.0.0.0; this is the address people open. It has to
       # match the published port, because Finchvox answers only on its origin.
       - FINCHVOX_ACCESS__ORIGIN=http://127.0.0.1:${FINCHVOX_HTTP_PORT:-3000}

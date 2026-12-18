@@ -113,7 +113,7 @@
 
                     <div class="chunk-rail" x-show="getTurnChunks().length > 0">
                         <template x-for="chunk in getTurnChunks()" :key="chunk.span_id_hex + '-u'">
-                            <button x-show="chunk.humanText" class="chunk-pill chunk-pill-user"
+                            <button x-show="chunk.humanText" class="chunk-pill chunk-pill-user" dir="auto"
                                     :style="`left:${chunk.style.left};max-width:${chunk.style.width}`"
                                     @mouseenter="chunk.message ? showAudioMarker(Number(getMessageTimestamp(chunk.message)) / 1_000_000, 'conversation') : highlightSpanFromChunk(chunk.span)"
                                     @mouseleave="hideConversationMarker(); unhighlightSpanFromChunk()"
@@ -122,7 +122,7 @@
                     </div>
                     <div class="chunk-rail" x-show="getTurnChunks().length > 0">
                         <template x-for="chunk in getTurnChunks()" :key="chunk.span_id_hex + '-a'">
-                            <button x-show="chunk.botText" class="chunk-pill chunk-pill-agent"
+                            <button x-show="chunk.botText" class="chunk-pill chunk-pill-agent" dir="auto"
                                     :style="`left:${chunk.style.left};max-width:${chunk.style.width}`"
                                     @mouseenter="chunk.message ? showAudioMarker(Number(getMessageTimestamp(chunk.message)) / 1_000_000, 'conversation') : highlightSpanFromChunk(chunk.span)"
                                     @mouseleave="hideConversationMarker(); unhighlightSpanFromChunk()"
@@ -164,8 +164,8 @@
                                         <svg class="icon" aria-hidden="true"><use :href="`/images/icons.svg#${['tool', 'handoff', 'config'].includes(item.event.kind) ? item.event.kind : 'alert'}`"/></svg>
                                     </div>
                                     <div class="min-w-0 flex-1 text-left">
-                                        <div class="truncate font-medium" x-text="item.event.title"></div>
-                                        <div x-show="item.event.subtitle" class="truncate text-white/35 mt-0.5" x-text="item.event.subtitle"></div>
+                                        <div class="truncate font-medium" dir="auto" x-text="item.event.title"></div>
+                                        <div x-show="item.event.subtitle" class="truncate text-white/35 mt-0.5" dir="auto" x-text="item.event.subtitle"></div>
                                     </div>
                                     <time class="event-time" x-text="formatConversationTime(item.timestamp)"></time>
                                 </button>
@@ -186,7 +186,7 @@
                                                 <span class="interrupted-badge" :title="messageStatusTitle(item.message)" x-text="messageStatusLabel(item.message)"></span>
                                             </template>
                                         </div>
-                                        <div class="message-content" x-text="item.message.content"></div>
+                                        <div class="message-content" dir="auto" x-text="item.message.content"></div>
                                         <div class="message-metadata" x-show="formatTranscriptConfidence(item.message) || getMessageMetrics(item.message).length">
                                             <span x-show="formatTranscriptConfidence(item.message)" class="message-meta-text">STT-reported confidence <strong x-text="formatTranscriptConfidence(item.message)"></strong></span>
                                             <template x-for="metric in getMessageMetrics(item.message)" :key="metric.key">
@@ -240,8 +240,8 @@
                              <button class="trace-label-button" @click="selectSpan(span, true)">
                                  <span class="span-status-dot" :class="hasException(span) ? 'error' : (span._normalized?.category || 'other')"></span>
                                  <span class="min-w-0">
-                                     <span class="block truncate text-white/80" x-text="getSpanDisplayName(span)"></span>
-                                     <span x-show="getSpanSubtitle(span)" class="block truncate text-[12px] text-white/30 mt-0.5" x-text="getSpanSubtitle(span)"></span>
+                                     <span class="block truncate text-white/80" dir="auto" x-text="getSpanDisplayName(span)"></span>
+                                     <span x-show="getSpanSubtitle(span)" class="block truncate text-[12px] text-white/30 mt-0.5" dir="auto" x-text="getSpanSubtitle(span)"></span>
                                  </span>
                              </button>
                          </div>
@@ -251,7 +251,7 @@
                             <div class="timeline-bar trace-bar"
                                  :class="`${span._normalized?.css_class || 'bar-default'} ${hasException(span) ? 'bar-error' : ''}`"
                                  :style="`left:${getTimelineBarStyle(span).left};width:${getTimelineBarStyle(span).width}`">
-                                <span x-show="parseFloat(getTimelineBarStyle(span).width) > 5" class="trace-bar-label" x-text="getSpanDisplayName(span)"></span>
+                                <span x-show="parseFloat(getTimelineBarStyle(span).width) > 5" class="trace-bar-label" dir="auto" x-text="getSpanDisplayName(span)"></span>
                             </div>
                         </div>
                         <button class="trace-duration-col trace-duration-button" @click="selectSpan(span, true)" x-text="formatSpanDuration(span)"></button>
@@ -292,7 +292,7 @@
                             <td class="font-mono text-white/35" x-text="formatLogRelativeTime(log.time_unix_nano)"></td>
                             <td class="font-mono" :class="getLogLevelClass(log.severity_text)" x-text="log.severity_text || 'INFO'"></td>
                             <td class="font-mono text-white/38 truncate log-logger-col" x-text="getLogLogger(log)"></td>
-                            <td class="font-mono text-white/75 truncate max-w-0" x-text="getLogPreview(log)"></td>
+                            <td class="font-mono text-white/75 truncate max-w-0" dir="auto" x-text="getLogPreview(log)"></td>
                         </tr>
                     </template>
                     </tbody>
@@ -395,7 +395,7 @@
              @pointerdown.prevent="startInspectorResize($event)"
              @keydown.left.prevent="nudgeInspector(1)" @keydown.right.prevent="nudgeInspector(-1)"></div>
         <div class="inspector-header">
-            <div class="min-w-0"><div class="text-[12px] uppercase tracking-[0.15em] text-white/30 mb-1" x-text="selectedSpan?._normalized?.report_only ? 'Inspect session event' : 'Inspect span'"></div><h2 class="truncate" x-text="getSpanDisplayName(selectedSpan)"></h2></div>
+            <div class="min-w-0"><div class="text-[12px] uppercase tracking-[0.15em] text-white/30 mb-1" x-text="selectedSpan?._normalized?.report_only ? 'Inspect session event' : 'Inspect span'"></div><h2 class="truncate" dir="auto" x-text="getSpanDisplayName(selectedSpan)"></h2></div>
             <button @click="closePanel()" class="inspector-close" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="/images/icons.svg#close"/></svg></button>
         </div>
         <div class="inspector-content" x-show="selectedSpan">
@@ -408,7 +408,7 @@
 
             <div x-show="getSpanErrors(selectedSpan).length" class="inspector-section error-box">
                 <div class="inspector-section-title text-red-300">Errors</div>
-                <template x-for="error in getSpanErrors(selectedSpan)" :key="error"><div class="font-mono text-[13px] whitespace-pre-wrap text-red-200/85" x-text="error"></div></template>
+                <template x-for="error in getSpanErrors(selectedSpan)" :key="error"><div class="font-mono text-[13px] whitespace-pre-wrap text-red-200/85" dir="auto" x-text="error"></div></template>
             </div>
 
             <div x-show="getChildErrors(selectedSpan).length" class="inspector-section error-box">
@@ -416,8 +416,8 @@
                 <div class="space-y-2">
                     <template x-for="item in getChildErrors(selectedSpan)" :key="item.span_id">
                         <button class="child-error-row" @click="selectSpanById(item.span_id)">
-                            <span class="child-error-name" x-text="item.name"></span>
-                            <span class="child-error-message" x-text="item.message"></span>
+                            <span class="child-error-name" dir="auto" x-text="item.name"></span>
+                            <span class="child-error-message" dir="auto" x-text="item.message"></span>
                         </button>
                     </template>
                 </div>
@@ -434,7 +434,7 @@
 
             <div x-show="getPrimarySpanText(selectedSpan)" class="inspector-section">
                 <div class="inspector-section-title">Content</div>
-                <pre class="inspector-pre content" x-text="formatInspectorValue(getPrimarySpanText(selectedSpan))"></pre>
+                <pre class="inspector-pre content" dir="auto" x-text="formatInspectorValue(getPrimarySpanText(selectedSpan))"></pre>
             </div>
             <div x-show="isSpeechRequestWithoutText(selectedSpan)" class="inspector-section">
                 <div class="inspector-section-title">Content</div>
@@ -445,7 +445,7 @@
                 <div class="inspector-section-title">Key attributes</div>
                 <div class="attribute-list">
                     <template x-for="item in getImportantAttributes(selectedSpan)" :key="item.key">
-                        <div class="attribute-row"><span x-text="item.key"></span><code x-text="formatInspectorValue(item.value)"></code></div>
+                        <div class="attribute-row"><span x-text="item.key"></span><code dir="auto" x-text="formatInspectorValue(item.value)"></code></div>
                     </template>
                 </div>
             </div>
@@ -477,7 +477,7 @@
                 <div><span>Severity</span><strong x-text="selectedLog?.severity_text || 'INFO'"></strong></div>
                 <div class="col-span-2"><span>Logger</span><strong x-text="getLogLogger(selectedLog)"></strong></div>
             </div>
-            <div class="inspector-section"><div class="inspector-section-title">Message</div><pre class="inspector-pre content" x-text="getLogBody(selectedLog)"></pre></div>
+            <div class="inspector-section"><div class="inspector-section-title">Message</div><pre class="inspector-pre content" dir="auto" x-text="getLogBody(selectedLog)"></pre></div>
             <div class="inspector-section"><div class="inspector-section-title flex justify-between">Raw <button class="copy-button" @click="copyLogToClipboard()" x-text="logCopied ? 'Copied' : 'Copy'"></button></div><pre class="inspector-pre" x-text="getRawLogJSON(selectedLog)"></pre></div>
             <button x-show="logHasSpan()" class="w-full chrome-button py-2.5" @click="jumpToSpanFromLog()">Open correlated trace span <svg class="icon" aria-hidden="true"><use href="/images/icons.svg#arrow-right"/></svg></button>
         </div>

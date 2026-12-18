@@ -19,6 +19,10 @@ const pages = [
   'examples/terminal-recording/',
   'guides/python-integration/',
   'guides/troubleshooting/',
+  'guides/ask-across-calls/',
+  'guides/read-a-call/',
+  'guides/label-and-measure/',
+  'guides/connect-an-assistant/',
   'reference/analysis/',
   'reference/settings/',
   'reference/data-and-privacy/',
@@ -40,15 +44,15 @@ test('the full site is generated under the Pages project path', async () => {
 });
 
 test('former analysis guides and first replay lead to the slow-reply recipe', async () => {
-  const recipe = 'reference/analysis/#find-and-cite-a-slow-reply';
+  const recipe = 'guides/ask-across-calls/#find-and-cite-a-slow-reply';
   for (const route of ['guides/analyze-reply-times/', 'guides/analyze-saved-sessions/']) {
     const html = await getPage(route);
     const refresh = html.match(/<meta http-equiv="refresh" content="0;\s*url=([^"]+)"/i);
     assert.ok(refresh, `static redirect for ${route}`);
     assert.equal(new URL(refresh[1], `${origin}${base}${route}`).href, `${origin}${base}${recipe}`);
   }
-  assert.match(await getPage('reference/analysis/'), /id="find-and-cite-a-slow-reply"/);
-  assert.match(await getPage('start/replay/'), /href="[^"]*reference\/analysis\/#find-and-cite-a-slow-reply"/);
+  assert.match(await getPage('guides/ask-across-calls/'), /id="find-and-cite-a-slow-reply"/);
+  assert.match(await getPage('start/replay/'), /href="[^"]*guides\/ask-across-calls\/#find-and-cite-a-slow-reply"/);
 });
 
 test('the previous Python install URL redirects to the quickstart alternative', async () => {
@@ -112,7 +116,7 @@ test('the site covers LiveKit uploads and Docker operations beyond the quickstar
 
   const docker = await getPage('examples/docker/');
   for (const detail of [
-    'FINCHVOX_COLLECTOR__MAX_UPLOAD_MB',
+    'FINCHVOX_SERVER__MAX_IMPORT_MB',
     'FINCHVOX_INSTALL_FFMPEG',
     'id="notes-for-windows"',
     'id="back-up-or-move-sessions"',
@@ -121,10 +125,10 @@ test('the site covers LiveKit uploads and Docker operations beyond the quickstar
   }
 });
 
-test('the homepage has one button, linking to the quickstart', async () => {
+test('the homepage has one main button, linking to the quickstart', async () => {
   const home = await getPage('');
   const setupLink = `href="${base}start/overview/"`;
-  assert.equal(home.match(/class="sl-link-button\b/g)?.length, 1, 'one main button');
+  assert.equal(home.match(/class="sl-link-button not-content primary\b/g)?.length, 1, 'one main button');
   assert.equal(home.split(setupLink).length - 1, 1, 'one link to the quickstart');
   assert.match(home, new RegExp(`${setupLink}[^>]*>Start here`));
   assert.ok(!home.includes('Analyze saved sessions'), 'no separate analysis action on the homepage');

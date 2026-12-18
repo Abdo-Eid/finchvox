@@ -30,7 +30,7 @@ pytest.importorskip("livekit.agents")
 
 from finchvox.call_catalog import deployment_storage_id
 from finchvox.server import UnifiedServer
-from tests.auth_helpers import http_client, livekit_url
+from tests.auth_helpers import audio_url, http_client, livekit_url
 
 UPLOADER = Path(__file__).with_name("livekit_cloud_uploader.py")
 JOB_ID = "AJ_compat"
@@ -142,7 +142,7 @@ def test_the_sdks_own_uploads_become_a_complete_session(finchvox, tmp_path):
         conversation = client.get(f"{session_url}/conversation").json()
         assert "مرحبا" in str(conversation)
 
-        assert client.get(f"{session_url}/audio").content == AUDIO
+        assert client.get(audio_url(session_url)).content == AUDIO
         trace = client.get(f"{session_url}/trace").json()
         assert trace["audio_start_time_unix_nano"] == int(
             report["audio_recording_started_at"] * 1_000_000_000
@@ -234,7 +234,7 @@ def test_large_recording_round_trips_over_http(finchvox):
             files={"audio": ("test.ogg", recording, "audio/ogg")},
         )
         assert response.status_code == 204
-        assert client.get(f"/api/sessions/{session_id}/audio").status_code == 404
+        assert client.get(f"/api/v1/sessions/{session_id}/audio").status_code == 404
 
         traces = ExportTraceServiceRequest()
         traces.resource_spans.add().scope_spans.add().spans.add(
@@ -245,4 +245,4 @@ def test_large_recording_round_trips_over_http(finchvox):
             headers={"Content-Type": "application/x-protobuf"},
         )
         assert response.content == b""
-        assert client.get(f"/api/sessions/{session_id}/audio").content == recording
+        assert client.get(f"/api/v1/sessions/{session_id}/audio").content == recording
