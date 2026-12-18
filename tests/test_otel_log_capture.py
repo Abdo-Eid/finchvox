@@ -28,6 +28,7 @@ def isolated_log_capture(monkeypatch):
 
     root = logging.getLogger()
     monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(livekit_helpers, "_logger_provider", None)
     monkeypatch.setattr(root, "level", logging.DEBUG)
     exporter = InMemoryLogRecordExporter()
     exporter_kwargs = []

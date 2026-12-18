@@ -96,11 +96,14 @@ def test_report_and_recording_are_posted_with_the_bearer_credential(tmp_path):
     ]
 
 
-def test_report_without_a_recording_is_still_posted():
-    error, received = _run_upload_against(202)
+def test_report_without_a_recording_is_still_posted_with_its_events():
+    """The events keep the interim transcripts, which nothing else stores."""
+    interim = {"type": "user_input_transcribed", "transcript": "zero one", "is_final": False}
+    report = {**REPORT, "events": [interim]}
+    error, received = _run_upload_against(202, report=report)
 
     assert error is None
-    assert received[0]["report"] == REPORT
+    assert received[0]["report"] == report
     assert received[0]["audio"] is None
     assert received[0]["authorization"] == f"Bearer {TOKEN}"
 

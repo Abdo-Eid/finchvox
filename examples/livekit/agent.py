@@ -12,7 +12,6 @@ load_dotenv()
 # service.version. finchvox.label.<key> metadata labels every call in code, so
 # Finchvox can group by it, for example to compare prompt versions.
 finchvox.livekit.init(
-    service_name="livekit-agent",
     metadata={"finchvox.label.prompt_version": "1"},
     allow_pii=True,  # Local replay: transcript/tool/response content is visible.
 )

@@ -5,6 +5,15 @@ All notable changes to **Finchvox** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking:** `finchvox.livekit.init()` names the service `livekit-agents` by default, as LiveKit's own uploads do, instead of `livekit-agent`. Calls from both LiveKit routes now group together by `service_name` in analysis; pass `service_name=` to keep a name of your own.
+- `finchvox.livekit.init()` leaves `allow_pii` to LiveKit when you don't pass it, so `LIVEKIT_TELEMETRY_ALLOW_PII=0` now strips conversation content from spans. Without that setting, content is kept as before.
+- `finchvox.livekit.init()` stamps the job and room IDs on every span, as LiveKit does when it uploads. Before, a self-hosted or terminal call on the Python route carried them only on the few spans that set them explicitly.
+- **Connect a LiveKit agent** has a table of what differs between the no-code and Python routes.
+
 ## [0.1.0] - 2026-12-18 — Assistants over MCP and a stable API
 
 ### Added

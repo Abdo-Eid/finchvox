@@ -43,12 +43,12 @@ def livekit_setup(monkeypatch):
     return telemetry, provider, exporter_class
 
 
-@pytest.mark.parametrize("allow_pii", [False, True])
-def test_init_passes_explicit_privacy_policy(livekit_setup, allow_pii):
+@pytest.mark.parametrize("allow_pii", [False, True, None])
+def test_init_passes_the_privacy_policy_to_livekit(livekit_setup, allow_pii):
+    """Left unset, LiveKit applies LIVEKIT_TELEMETRY_ALLOW_PII, as on the no-code path."""
     telemetry, provider, _ = livekit_setup
-    result = livekit_helpers.init(
-        capture_logs=False, allow_pii=allow_pii, metadata={"environment": "test"}
-    )
+    policy = {} if allow_pii is None else {"allow_pii": allow_pii}
+    result = livekit_helpers.init(capture_logs=False, metadata={"environment": "test"}, **policy)
 
     assert result is provider
     telemetry.set_tracer_provider.assert_called_once_with(
@@ -66,6 +66,32 @@ def test_init_keeps_the_release_from_the_build_stamp(livekit_setup, monkeypatch)
 
     attributes = sdk_trace.TracerProvider.call_args.kwargs["resource"].attributes
     assert (attributes["service.name"], attributes["service.version"]) == ("kebab-voice", "r42")
+
+
+def test_spans_carry_the_job_id_without_livekit_cloud(monkeypatch):
+    """LiveKit stamps the job only for Cloud; the 1.9 shutdown trace needs it to join its call."""
+    import livekit.agents
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(livekit_helpers._JobSpanProcessor())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    job = Mock()
+    job.job.id, job.job.room.sid = "AJ_synthetic", "RM_synthetic"
+    tracer = provider.get_tracer("test")
+
+    tracer.start_span("outside_a_job").end()
+    monkeypatch.setattr(livekit.agents, "get_job_context", lambda required=True: job)
+    tracer.start_span("job_shutdown").end()
+
+    outside, shutdown = exporter.get_finished_spans()
+    assert "job_id" not in outside.attributes
+    assert (shutdown.attributes["job_id"], shutdown.attributes["room_id"]) == ("AJ_synthetic", "RM_synthetic")
 
 
 def test_init_warns_when_the_no_code_hookup_is_also_set(livekit_setup, monkeypatch, caplog):

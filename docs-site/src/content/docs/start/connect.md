@@ -45,6 +45,17 @@ Pick one:
 While `LIVEKIT_OBSERVABILITY_URL` is set, LiveKit Cloud's dashboard does not receive a second copy. The call's media and model requests still go where you configured them. To keep a Cloud copy, use the Python integration. Don't use both at once: spans can arrive twice.
 :::
 
+The two LiveKit routes send the same call, with these differences:
+
+| | No code change | Python integration |
+|---|---|---|
+| LiveKit Cloud keeps its copy | No | Yes |
+| Audio | When `record` allows audio | When `record` allows audio |
+| Transcript | When `record` allows transcripts | Always, so you can keep transcripts out of Cloud and still replay them here |
+| Interim transcripts (the recognizer's in-progress guesses, in the session report) | Not sent | Stored, not shown yet |
+| Conversation content in traces | Kept, unless LiveKit redaction is on for the project | Kept, unless `allow_pii=False` or `LIVEKIT_TELEMETRY_ALLOW_PII=0` |
+| **Environment** tab (OS, Python and package versions) | Empty | Filled |
+
 ## Enable recording and traces
 
 On LiveKit Cloud, enable Agent observability in the project. The agent's `record` option cannot override a project-wide off setting. On self-hosted LiveKit, turn recording on in the `session.start()` call instead of relying on a Cloud project setting:

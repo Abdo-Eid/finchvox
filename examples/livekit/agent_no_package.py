@@ -19,7 +19,7 @@ load_dotenv()
 # LIVEKIT_OBSERVABILITY_URL. The release itself comes from the build: the
 # Dockerfile stamps the commit as service.version.
 set_tracer_provider(
-    TracerProvider(resource=Resource.create({"service.name": "livekit-agent"})),
+    TracerProvider(resource=Resource.create({"service.name": "livekit-agents"})),
     metadata={"finchvox.label.prompt_version": "1"},
 )
 

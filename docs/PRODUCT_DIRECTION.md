@@ -175,6 +175,14 @@ An assistant connected over MCP returns replay links: the developer opens the mo
 - The host still handles the bytes. Check with synthetic markers what ends up in its context, conversation history, logs and sync before using real calls.
 - Test playback before building anything richer inside the chat, such as a comparison chart.
 
+### The recognizer's in-progress guesses next to each caller turn
+
+While a caller speaks, the speech recognizer sends guesses and corrects them: «زيرو واحد», then «زيرو واحد صفر», then the final `01012345678` (an invented number). Replay shows only the final text, so a misheard phone number shows what came out, not where it went wrong. Show the guesses beside the caller's turn when phone-number and address mistakes need that evidence.
+
+- **Already stored on the Python route.** LiveKit's session report keeps them as `user_input_transcribed` events with `is_final: false`, and the Python integration sends the report whole. Nothing reads them yet.
+- **The no-code route needs code in the agent.** LiveKit's own upload leaves the report's events out, and that route runs no Finchvox code in the agent. An agent could add a few lines that log each guess, which LiveKit's uploader then sends with the logs. Document that as an optional step, tested on a real call, rather than adding Finchvox code to that route.
+- **Same access as the transcript.** They are several unconfirmed versions of each caller sentence, digits included.
+
 ### Standalone analysis CLI
 
 The CLI ships in the Finchvox package. Offer a separate client install when someone needs to query a shared server without installing the server. Signing in from the CLI through the browser doesn't depend on splitting the package.

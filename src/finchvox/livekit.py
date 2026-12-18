@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
+from opentelemetry.sdk.trace import SpanProcessor
 
 from finchvox import labels as label_rules
 from finchvox import measurements
@@ -34,6 +35,7 @@ from finchvox.client import Connection
 from finchvox.environment import EnvironmentSpanProcessor, capture_environment
 
 if TYPE_CHECKING:
+    from opentelemetry.sdk._logs import LoggerProvider
     from opentelemetry.sdk.trace import TracerProvider
 
 logger = logging.getLogger(__name__)
@@ -45,28 +47,49 @@ _OTLP_TIMEOUT_SECONDS = 1.0
 _UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=300, connect=3, sock_read=5)
 
 _tracer_provider: TracerProvider | None = None
+_logger_provider: LoggerProvider | None = None
 _connection: Connection | None = None
 
 
+class _JobSpanProcessor(SpanProcessor):
+    """Stamp the job's IDs on every span, as LiveKit does when it uploads.
+
+    LiveKit stamps ``job_id`` and ``room_id`` only when it uploads somewhere (Cloud,
+    or ``LIVEKIT_OBSERVABILITY_URL``), so without this a self-hosted or terminal call
+    on this path would carry them only on the spans that set them explicitly.
+    """
+
+    def on_start(self, span, parent_context=None) -> None:
+        try:
+            from livekit.agents import get_job_context
+
+            if (ctx := get_job_context(required=False)) is not None:
+                span.set_attributes({"job_id": ctx.job.id, "room_id": ctx.job.room.sid})
+        except Exception:
+            # Runs as each span starts in the live call, so it must never raise into it.
+            logger.exception("Could not add the job ID to a Finchvox span")
+
+
 def init(
-    service_name: str = "livekit-agent",
+    service_name: str = "livekit-agents",
     *,
     url: str | None = None,
     token: str | None = None,
     metadata: dict[str, str] | None = None,
     capture_logs: bool = True,
-    allow_pii: bool = True,
+    allow_pii: bool | None = None,
 ) -> TracerProvider:
     """Send this agent's traces and logs to Finchvox.
 
-    ``allow_pii=True`` is intentionally the default for the local replay UX so
-    transcripts, tool arguments/results and response text can be displayed.
-    Set it to ``False`` to strip span content. This does not redact separately
-    exported logs, uploaded session reports, or recordings. Requires the
-    supported LiveKit Agents baseline (1.8.9+) with ``allow_pii`` support.
+    Span content (transcripts, tool arguments and results, response text) is
+    kept by default, so replay can show it. ``allow_pii=False``, or
+    ``LIVEKIT_TELEMETRY_ALLOW_PII=0`` when ``allow_pii`` isn't passed, strips it.
+    This does not redact separately exported logs, uploaded session reports, or
+    recordings.
 
     Args:
-        service_name: Name identifying this agent in traces.
+        service_name: Name identifying this agent in traces. The default matches
+            the one LiveKit uses for its own uploads.
         url: Finchvox origin. Defaults to ``FINCHVOX_URL``, then http://127.0.0.1:3000.
         token: Upload credential. Defaults to ``FINCHVOX_UPLOAD_TOKEN``.
         metadata: Extra attributes LiveKit adds to its spans. Keys named
@@ -74,7 +97,8 @@ def init(
             ``{"finchvox.label.prompt_version": "3"}``. The release itself is
             ``service.version``, best stamped by the build in ``OTEL_RESOURCE_ATTRIBUTES``.
         capture_logs: Also export stdlib logs, with their active trace context.
-        allow_pii: Keep transcripts and tool payloads in spans.
+        allow_pii: Keep transcripts and tool payloads in spans. ``None`` follows
+            ``LIVEKIT_TELEMETRY_ALLOW_PII``, and keeps them when it's unset.
 
     Returns:
         The tracer provider, for callers that flush or shut it down themselves.
@@ -96,6 +120,7 @@ def init(
 
     target = Connection.resolve(url, token)
     tracer_provider = TracerProvider(resource=Resource.create({SERVICE_NAME: service_name}))
+    tracer_provider.add_span_processor(_JobSpanProcessor())
     tracer_provider.add_span_processor(BatchSpanProcessor(target.span_exporter(timeout=_OTLP_TIMEOUT_SECONDS)))
 
     # Feeds the Environment tab: OS, Python and installed package versions.
@@ -105,8 +130,7 @@ def init(
     set_tracer_provider(tracer_provider, metadata=metadata, allow_pii=allow_pii)
 
     if capture_logs:
-        # Keep a reference so flush() can flush both signal providers.
-        tracer_provider._finchvox_logger_provider = _setup_log_export(service_name, target)
+        _setup_log_export(service_name, target)
 
     _tracer_provider = tracer_provider
     _connection = target
@@ -125,16 +149,16 @@ def _setup_log_export(service_name: str, target: Connection):
     time, so logs produced while LiveKit spans are active arrive at Finchvox
     with matching trace/span IDs and can be synchronized with the replay UI.
     """
-    root_logger = logging.getLogger()
-    for handler in root_logger.handlers:
-        if getattr(handler, "_finchvox_livekit_handler", False):
-            return getattr(handler, "_finchvox_logger_provider", None)
+    global _logger_provider
 
-    handler, logger_provider = target.log_handler(service_name, timeout=_OTLP_TIMEOUT_SECONDS)
+    root_logger = logging.getLogger()
+    if any(getattr(handler, "_finchvox_livekit_handler", False) for handler in root_logger.handlers):
+        return _logger_provider
+
+    handler, _logger_provider = target.log_handler(service_name, timeout=_OTLP_TIMEOUT_SECONDS)
     handler._finchvox_livekit_handler = True
-    handler._finchvox_logger_provider = logger_provider
     root_logger.addHandler(handler)
-    return logger_provider
+    return _logger_provider
 
 
 def flush(tracer_provider: TracerProvider | None = None, timeout_millis: int = 30000) -> bool:
@@ -147,8 +171,7 @@ def flush(tracer_provider: TracerProvider | None = None, timeout_millis: int = 3
     if tracer_provider is None:
         return True
     trace_ok = tracer_provider.force_flush(timeout_millis=timeout_millis)
-    log_provider = getattr(tracer_provider, "_finchvox_logger_provider", None)
-    log_ok = log_provider.force_flush(timeout_millis=timeout_millis) if log_provider is not None else True
+    log_ok = _logger_provider.force_flush(timeout_millis=timeout_millis) if _logger_provider is not None else True
     return bool(trace_ok and log_ok)
 
 

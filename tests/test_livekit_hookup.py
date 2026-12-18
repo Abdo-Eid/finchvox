@@ -35,6 +35,7 @@ class FakeJobContext:
 @pytest.fixture(autouse=True)
 def fresh_state(monkeypatch):
     monkeypatch.setattr(livekit_helpers, "_tracer_provider", None)
+    monkeypatch.setattr(livekit_helpers, "_logger_provider", None)
     monkeypatch.setattr(livekit_helpers, "_connection", None)
     monkeypatch.delenv("FINCHVOX_URL", raising=False)
     monkeypatch.setenv("FINCHVOX_UPLOAD_TOKEN", TOKEN)
